@@ -17,6 +17,8 @@ import {
 } from './tools.ts';
 import { createTextMessage, ValdevraAiError, type AiMessage } from './types.ts';
 
+const UNSAFE_DELTA_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export interface CreateAgentToolOptions<TInput = { request: string; state?: Record<string, unknown> }> {
   agent: AiAgent;
   name?: string;
@@ -133,13 +135,22 @@ export function createAgentTool<
       const events: AiEvent[] = [];
       let lastText = '';
       const mergedDelta: Record<string, unknown> = {};
+      const setSafeDelta = (key: string, value: unknown) => {
+        if (UNSAFE_DELTA_KEYS.has(key)) return;
+        Object.defineProperty(mergedDelta, key, {
+          value,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+        ctx.setState(key, value);
+      };
 
       for await (const ev of agent.runAsync(childInv, message)) {
         events.push(ev);
         if (ev.actions.stateDelta) {
           for (const [k, val] of Object.entries(ev.actions.stateDelta)) {
-            mergedDelta[k] = val;
-            ctx.setState(k, val);
+            setSafeDelta(k, val);
           }
         }
         const txt = extractEventText(ev);
@@ -149,8 +160,7 @@ export function createAgentTool<
       }
 
       for (const [k, val] of Object.entries(childInv.state.getDelta())) {
-        mergedDelta[k] = val;
-        ctx.setState(k, val);
+        setSafeDelta(k, val);
       }
 
       return {
@@ -213,6 +223,11 @@ function createAbortRace<T>(
   const onParentAbort = () => controller.abort();
   signal.addEventListener('abort', onParentAbort, { once: true });
 
+  const safeTimeoutMs =
+    timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Math.min(2_147_483_647, Math.max(1, Math.floor(timeoutMs)))
+      : undefined;
+
   return new Promise<T>((resolve, reject) => {
     const cleanup = () => {
       if (timer !== undefined) clearTimeout(timer);
@@ -226,7 +241,7 @@ function createAbortRace<T>(
         new ValdevraAiError(
           timedOut ? 'TIMEOUT' : 'CANCELLED',
           timedOut
-            ? `Tool "${toolName}" timed out after ${timeoutMs}ms`
+            ? `Tool "${toolName}" timed out after ${safeTimeoutMs ?? timeoutMs}ms`
             : `Tool "${toolName}" execution cancelled`,
           { retryable: timedOut }
         )
@@ -234,11 +249,11 @@ function createAbortRace<T>(
     };
 
     controller.signal.addEventListener('abort', onAbort, { once: true });
-    if (timeoutMs !== undefined && timeoutMs > 0) {
+    if (safeTimeoutMs !== undefined) {
       timer = setTimeout(() => {
         timedOut = true;
         controller.abort();
-      }, timeoutMs);
+      }, safeTimeoutMs);
     }
 
     work.then(
@@ -266,7 +281,10 @@ export function createToolExecutor(options: CreateToolExecutorOptions = {}) {
 
   const allowedSet = options.allowedTools ? new Set(options.allowedTools) : null;
   const deniedSet = new Set(options.deniedTools ?? []);
-  const maxConcurrentTotal = Math.max(1, options.maxConcurrentTotal ?? 32);
+  const maxConcurrentTotal =
+    typeof options.maxConcurrentTotal === 'number' && Number.isFinite(options.maxConcurrentTotal)
+      ? Math.max(1, Math.floor(options.maxConcurrentTotal))
+      : 32;
   const perToolActive = new Map<string, number>();
   let totalActive = 0;
 
@@ -279,8 +297,10 @@ export function createToolExecutor(options: CreateToolExecutorOptions = {}) {
     });
   }
 
+  let callSeq = 0;
+
   async function execute(input: ExecuteToolCallInput): Promise<ExecuteToolCallResult> {
-    const callId = input.callId ?? `call_${Date.now().toString(36)}`;
+    const callId = input.callId ?? `call_${Date.now().toString(36)}_${(++callSeq).toString(36)}`;
     const inv = input.invocation;
 
     if (deniedSet.has(input.name) || (allowedSet && !allowedSet.has(input.name))) {
@@ -332,7 +352,11 @@ export function createToolExecutor(options: CreateToolExecutorOptions = {}) {
           toolName: tool.name,
           callId,
           invocationId: inv.invocationId,
-          args: (typeof input.args === 'object' && input.args !== null ? input.args : {}) as Record<string, unknown>,
+          args: (
+            typeof input.args === 'object' && input.args !== null && !Array.isArray(input.args)
+              ? input.args
+              : {}
+          ) as Record<string, unknown>,
           actorId: inv.actorId,
           reason,
         });
@@ -439,10 +463,14 @@ export function createToolExecutor(options: CreateToolExecutorOptions = {}) {
         `Global tool executor concurrency limit (${maxConcurrentTotal}) exceeded`
       );
     }
-    if (tool.maxConcurrent !== undefined && activeForTool >= tool.maxConcurrent) {
+    const toolMaxConcurrent =
+      typeof tool.maxConcurrent === 'number' && Number.isFinite(tool.maxConcurrent)
+        ? Math.max(1, Math.floor(tool.maxConcurrent))
+        : undefined;
+    if (toolMaxConcurrent !== undefined && activeForTool >= toolMaxConcurrent) {
       throw new ValdevraAiError(
         'BUDGET_EXCEEDED',
-        `Tool "${tool.name}" concurrency limit (${tool.maxConcurrent}) exceeded`
+        `Tool "${tool.name}" concurrency limit (${toolMaxConcurrent}) exceeded`
       );
     }
 
@@ -451,6 +479,9 @@ export function createToolExecutor(options: CreateToolExecutorOptions = {}) {
     const startPerf = performance.now();
 
     try {
+      if (inv.signal.aborted) {
+        throw new ValdevraAiError('CANCELLED', `Tool "${tool.name}" cancelled before execution`);
+      }
       const rawOut = await createAbortRace(
         Promise.resolve(tool.run(validatedArgs, toolCtx)),
         inv.signal,
@@ -510,7 +541,12 @@ export function createToolExecutor(options: CreateToolExecutorOptions = {}) {
     } finally {
       totalActive = Math.max(0, totalActive - 1);
       const curr = perToolActive.get(tool.name) ?? 1;
-      perToolActive.set(tool.name, Math.max(0, curr - 1));
+      const next = curr - 1;
+      if (next <= 0) {
+        perToolActive.delete(tool.name);
+      } else {
+        perToolActive.set(tool.name, next);
+      }
       if (tool.cleanup) {
         try {
           await tool.cleanup(toolCtx);

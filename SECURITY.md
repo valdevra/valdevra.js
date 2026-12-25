@@ -4,6 +4,7 @@
 
 | Version | Supported |
 | --- | --- |
+| `1.1.x` | Prepared in the source workspace; support begins when published |
 | `1.0.x` | Yes |
 | `< 1.0.0` | No |
 
@@ -11,8 +12,9 @@
 
 Please **do not** report security vulnerabilities through public GitHub issues.
 
-- Report privately via **GitHub Security Advisories** (`https://github.com/valdevra/valdevra.js/security/advisories/new`) or email `valdevra.com@gmail.com`.
+- Report privately via **GitHub Security Advisories** (`https://github.com/valdevra-studio/valdevra.js/security/advisories/new`) or email `valdevra.com@gmail.com`.
 - Include affected package(s), reproduction steps, and impact assessment.
+- Do not include production credentials, personal data, or live exploit targets in the report. Use a minimal local reproduction and redact sensitive logs.
 
 ## Implemented Runtime Safeguards
 
@@ -29,6 +31,14 @@ Please **do not** report security vulnerabilities through public GitHub issues.
 3. **Production-Safe Error Boundaries (`src/valdevra/telemetry.ts`)**
    - `errorBoundary({ exposeDetails: false })` redacts internal `500` error messages and stack traces from HTTP responses while retaining correlation via `traceId`.
 
-4. **XSS & Preload Injection Defense (`src/valdevra/ssr.ts`, `src/valdevra/streaming.ts`)**
+4. **RSC Server Actions (`src/valdevra/rsc.ts`)**
+   - Action requests reject cross-origin `Origin` headers unless explicitly allowlisted, and action bodies are stream-limited to 1 MiB by default (`maxActionBodyBytes` is configurable).
+   - Duplicate action IDs fail during handler setup instead of silently replacing an action.
+
+5. **XSS & Preload Injection Defense (`src/valdevra/ssr.ts`, `src/valdevra/streaming.ts`)**
    - `escapeHtml()` escapes all dynamic SSR titles, routes, island attributes, and `<script>` terminators (`\u003c`).
    - `buildPreloadLinks()` permits only relative `/path` (excluding `//`) and `http:` / `https:` URLs, filtering out `javascript:` and `data:` schemes.
+
+## Application Responsibilities
+
+Framework safeguards do not replace application-specific security controls. Validate and authorize every state-changing operation, keep provider/database credentials out of client bundles, configure session and CSRF policies for the deployment origin, and review optional adapters and middleware before exposing them publicly. See the [Getting Started guide](./docs/GETTING_STARTED.md) and [compatibility matrix](./COMPATIBILITY.md).

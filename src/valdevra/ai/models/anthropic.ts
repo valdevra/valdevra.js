@@ -15,13 +15,17 @@ import {
   type AiUsage,
 } from '../types.ts';
 import {
+  assertNotModelRedirect,
   isRetryableHttpStatus,
+  normalizeModelBaseUrl,
   readHttpErrorDetail,
+  readSafeModelJson,
   resolveApiKey,
+  sanitizeModelHeaders,
   type ApiKeySource,
   type FetchLike,
 } from './resilience.ts';
-import { parseSseStream } from './sse.ts';
+import { parseSseStream, sanitizeModelJson } from './sse.ts';
 
 export interface AnthropicModelOptions {
   model: string;
@@ -117,10 +121,15 @@ function mapMessagesToAnthropic(request: AiModelRequest): {
   };
 }
 
+function toFiniteTokenCount(val: unknown): number {
+  const n = Number(val ?? 0);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
 function mapUsage(raw: Record<string, unknown> | undefined, pricing?: AiModelPricing): AiUsage {
-  const inputTokens = Number(raw?.input_tokens ?? 0);
-  const outputTokens = Number(raw?.output_tokens ?? 0);
-  const cachedInputTokens = Number(raw?.cache_read_input_tokens ?? 0);
+  const inputTokens = toFiniteTokenCount(raw?.input_tokens);
+  const outputTokens = toFiniteTokenCount(raw?.output_tokens);
+  const cachedInputTokens = toFiniteTokenCount(raw?.cache_read_input_tokens);
   const usage: AiUsage = {
     inputTokens,
     outputTokens,
@@ -170,7 +179,11 @@ function buildPayload(
 export function createAnthropicModel(options: AnthropicModelOptions): AiModelAdapter {
   const provider = 'anthropic';
   const id = options.id ?? `anthropic:${options.model}`;
-  const baseUrl = (options.baseUrl ?? 'https://api.anthropic.com/v1').replace(/\/+$/, '');
+  const baseUrl = normalizeModelBaseUrl(
+    options.baseUrl,
+    'https://api.anthropic.com/v1',
+    provider
+  );
   const version = options.anthropicVersion ?? '2023-06-01';
   const fetchFn: FetchLike = options.fetch ?? globalThis.fetch;
 
@@ -178,15 +191,20 @@ export function createAnthropicModel(options: AnthropicModelOptions): AiModelAda
     const apiKey = await resolveApiKey(options.apiKey, provider, true);
     const res = await fetchFn(`${baseUrl}/messages`, {
       method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-api-key': apiKey,
-        'anthropic-version': version,
-        ...(options.headers ?? {}),
-      },
+      headers: sanitizeModelHeaders(
+        {
+          'content-type': 'application/json',
+          'x-api-key': apiKey,
+          'anthropic-version': version,
+        },
+        options.headers,
+        provider
+      ),
       body: JSON.stringify(buildPayload(options, request, stream)),
       signal: request.signal,
+      redirect: 'manual',
     });
+    await assertNotModelRedirect(res, provider);
     if (!res.ok) {
       const detail = await readHttpErrorDetail(res);
       throw new ValdevraAiError(
@@ -213,7 +231,7 @@ export function createAnthropicModel(options: AnthropicModelOptions): AiModelAda
 
     async generate(request: AiModelRequest): Promise<AiModelResponse> {
       const res = await postMessages(request, false);
-      const json = (await res.json()) as {
+      const json = await readSafeModelJson<{
         model?: string;
         stop_reason?: string | null;
         content?: Array<{
@@ -225,7 +243,7 @@ export function createAnthropicModel(options: AnthropicModelOptions): AiModelAda
           input?: Record<string, unknown>;
         }>;
         usage?: Record<string, unknown>;
-      };
+      }>(res, provider);
 
       const parts: AiPart[] = [];
       for (const block of json.content ?? []) {
@@ -272,7 +290,7 @@ export function createAnthropicModel(options: AnthropicModelOptions): AiModelAda
 
       for await (const frame of parseSseStream(res.body, { signal: request.signal, stopOnDone: false })) {
         if (!frame.data.trim()) continue;
-        const ev = JSON.parse(frame.data) as {
+        let ev: {
           type?: string;
           index?: number;
           message?: { model?: string; usage?: Record<string, unknown> };
@@ -286,6 +304,14 @@ export function createAnthropicModel(options: AnthropicModelOptions): AiModelAda
           };
           usage?: Record<string, unknown>;
         };
+        try {
+          ev = sanitizeModelJson(JSON.parse(frame.data));
+        } catch (err) {
+          throw new ValdevraAiError(
+            'MODEL_ERROR',
+            `Malformed ${provider} SSE JSON frame: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
 
         if (ev.type === 'message_start') {
           if (ev.message?.model) modelName = ev.message.model;
@@ -348,7 +374,11 @@ export function createAnthropicModel(options: AnthropicModelOptions): AiModelAda
           let args: Record<string, unknown> = {};
           if (blk.jsonRaw.trim()) {
             try {
-              args = JSON.parse(blk.jsonRaw) as Record<string, unknown>;
+              const parsed = sanitizeModelJson(JSON.parse(blk.jsonRaw));
+              args =
+                parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+                  ? (parsed as Record<string, unknown>)
+                  : { value: parsed };
             } catch {
               args = { _rawArguments: blk.jsonRaw };
             }

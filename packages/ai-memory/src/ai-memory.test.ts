@@ -240,3 +240,94 @@ test('@valdevra/ai-memory: Runner + LlmAgent integration with memory, artifact, 
   const stored = await artifacts.load('brief.md');
   assert.equal(new TextDecoder().decode(stored!.data), 'eu-west-2 / 99.99%');
 });
+
+test('@valdevra/ai-memory Phase 58: RAG NaN/Infinity option normalization', async () => {
+  const chunks = chunkDocument(
+    {
+      id: 'rag-nan',
+      content: 'Valdevra supports edge streaming and reliable RAG indexing across workspaces. '.repeat(25),
+    },
+    {
+      maxChars: Number.NaN,
+      overlapChars: Number.POSITIVE_INFINITY,
+      strategy: 'fixed',
+    }
+  );
+  assert.equal(chunks.length >= 2, true);
+
+  const store = createInMemoryVectorStore({ vectorWeight: Number.NaN });
+  await store.upsertChunks(chunks);
+
+  const hybrid = createHybridRetriever({
+    retrievers: [store],
+    weights: [Number.NaN],
+    rrfK: Number.NaN,
+  });
+  const hits = await hybrid.retrieve('edge streaming', {
+    topK: Number.NaN,
+    minScore: Number.NaN,
+  });
+  assert.equal(hits.length >= 1, true);
+  assert.ok(Number.isFinite(hits[0].score));
+});
+
+test('@valdevra/ai-memory ADR-091: chunkDocument wraps non-cloneable metadata & retrieve filter enforces own-property', async () => {
+  assert.throws(
+    () =>
+      chunkDocument({
+        id: 'bad-meta',
+        content: 'Some valid document content.',
+        metadata: { fn: () => 'nope' },
+      }),
+    /structured-cloneable/i
+  );
+
+  const store = createInMemoryVectorStore();
+  await store.upsertDocuments([
+    { id: 'd1', content: 'Valdevra rendering engine documentation', metadata: { topic: 'render' } },
+  ]);
+  const protoHits = await store.retrieve('Valdevra', {
+    filter: { toString: Object.prototype.toString },
+  });
+  assert.equal(protoHits.length, 0);
+
+  const ownHits = await store.retrieve('Valdevra', {
+    filter: { topic: 'render' },
+  });
+  assert.equal(ownHits.length, 1);
+});
+
+test('@valdevra/ai-memory ADR-137: createMemoryService normalizes NaN maxEntries and vectorWeight', async () => {
+  const svc = createMemoryService({
+    maxEntries: Number.NaN,
+    vectorWeight: Number.NaN,
+  });
+  await svc.addEntry({
+    appName: 'app',
+    userId: 'u1',
+    content: 'Valdevra hybrid memory check',
+  });
+  const hits = await svc.search('Valdevra hybrid memory', {
+    appName: 'app',
+    userId: 'u1',
+  });
+  assert.equal(hits.length, 1);
+  assert.equal(Number.isFinite(hits[0].score), true);
+  assert.ok(hits[0].score > 0);
+});
+
+test('@valdevra/ai-memory ADR-225: addEntry rejects invalid or out-of-range ttlSeconds cleanly', async () => {
+  const svc = createMemoryService();
+  for (const badTtl of [Number.NaN, Number.POSITIVE_INFINITY, -1, 1e16]) {
+    await assert.rejects(
+      () =>
+        svc.addEntry({
+          appName: 'app',
+          userId: 'u1',
+          content: 'ttl validation',
+          ttlSeconds: badTtl,
+        }),
+      /ttlSeconds/i
+    );
+  }
+});

@@ -1,4 +1,5 @@
 import type { AuditLog } from '../governance.ts';
+import { isIsoExpired } from '../runtimeInternals.ts';
 import type { AiTool, AiToolContext, AiToolDefinition } from './tools.ts';
 import { defineTool } from './tools.ts';
 import { ValdevraAiError } from './types.ts';
@@ -23,6 +24,7 @@ export interface AiApprovalTicket {
 
 export interface CreateApprovalManagerOptions {
   defaultTtlMs?: number;
+  maxTickets?: number;
   auditLog?: AuditLog;
 }
 
@@ -58,13 +60,32 @@ export function createApprovalManager(
 ): AiApprovalManager {
   const tickets = new Map<string, AiApprovalTicket>();
   const defaultTtlMs = options.defaultTtlMs ?? 15 * 60_000;
+  if (!Number.isFinite(defaultTtlMs) || defaultTtlMs < 0) {
+    throw new ValdevraAiError('INVALID_CONFIG', 'Approval manager defaultTtlMs must be a finite non-negative number');
+  }
+  const maxTickets = options.maxTickets ?? 1_000;
+  if (!Number.isFinite(maxTickets) || maxTickets < 1) {
+    throw new ValdevraAiError('INVALID_CONFIG', 'Approval manager maxTickets must be a positive finite number');
+  }
+
+  function pruneIfNeeded(): void {
+    if (tickets.size < maxTickets) return;
+    for (const [id, raw] of tickets.entries()) {
+      const current = refreshExpiry(raw);
+      if (current.status !== 'pending') {
+        tickets.delete(id);
+        if (tickets.size < maxTickets) return;
+      }
+    }
+    while (tickets.size >= maxTickets) {
+      const oldest = tickets.keys().next().value;
+      if (!oldest) break;
+      tickets.delete(oldest);
+    }
+  }
 
   function refreshExpiry(ticket: AiApprovalTicket): AiApprovalTicket {
-    if (
-      ticket.status === 'pending' &&
-      ticket.expiresAt !== null &&
-      Date.now() >= Date.parse(ticket.expiresAt)
-    ) {
+    if (ticket.status === 'pending' && isIsoExpired(ticket.expiresAt)) {
       const expired: AiApprovalTicket = { ...ticket, status: 'expired' };
       tickets.set(ticket.ticketId, expired);
       return expired;
@@ -76,17 +97,33 @@ export function createApprovalManager(
     request(input) {
       const ticketId = nextTicketId();
       const ttl = input.ttlMs ?? defaultTtlMs;
-      const expiresAt = ttl > 0 ? new Date(Date.now() + ttl).toISOString() : null;
+      if (!Number.isFinite(ttl) || ttl < 0) {
+        throw new ValdevraAiError('INVALID_CONFIG', 'Approval ticket ttlMs must be a finite non-negative number');
+      }
+      let clonedArgs: Record<string, unknown>;
+      try {
+        clonedArgs = structuredClone(input.args);
+      } catch (err) {
+        throw new ValdevraAiError(
+          'INVALID_CONFIG',
+          `Approval ticket args must be structured-cloneable: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+      pruneIfNeeded();
+      const MAX_HITL_DATE_MS = 8_640_000_000_000_000;
+      const now = Date.now();
+      const expiresMs = Math.min(MAX_HITL_DATE_MS, now + ttl);
+      const expiresAt = ttl > 0 ? new Date(expiresMs).toISOString() : null;
       const ticket: AiApprovalTicket = {
         ticketId,
         toolName: input.toolName,
         callId: input.callId,
         invocationId: input.invocationId,
-        args: structuredClone(input.args),
+        args: clonedArgs,
         actorId: input.actorId,
         reason: input.reason ?? `Human approval required before running "${input.toolName}"`,
         status: 'pending',
-        createdAt: new Date().toISOString(),
+        createdAt: new Date(now).toISOString(),
         expiresAt,
       };
       tickets.set(ticketId, ticket);

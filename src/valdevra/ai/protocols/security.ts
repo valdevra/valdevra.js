@@ -1,3 +1,4 @@
+import { CONTROL_CHAR_RE, UNSAFE_KEYS as DANGEROUS_KEYS } from '../../htmlInternals.ts';
 import { ValdevraAiError } from '../types.ts';
 
 export interface ProtocolUrlValidationOptions {
@@ -29,14 +30,32 @@ function isPrivateIpv4(host: string): boolean {
   return false;
 }
 
+function hexGroupsToIpv4(highHex: string, lowHex: string): string | null {
+  if (!/^[0-9a-f]{1,4}$/.test(highHex) || !/^[0-9a-f]{1,4}$/.test(lowHex)) {
+    return null;
+  }
+  const hi = parseInt(highHex, 16);
+  const lo = parseInt(lowHex, 16);
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
 function isPrivateIpv6(host: string): boolean {
   const normalized = host.replace(/^\[|\]$/g, '').toLowerCase();
   if (normalized === '::1' || normalized === '::') return true;
-  if (normalized.startsWith('fe80:')) return true;
+  if (/^fe[89ab][0-9a-f]:/.test(normalized)) return true;
+  if (/^ff[0-9a-f]{2}:/.test(normalized)) return true;
   if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true;
-  if (normalized.startsWith('::ffff:')) {
-    const mapped = normalized.slice(7);
-    if (isPrivateIpv4(mapped)) return true;
+  const embeddedPrefixes = ['::ffff:', '64:ff9b::', '::'];
+  for (const prefix of embeddedPrefixes) {
+    if (!normalized.startsWith(prefix)) continue;
+    const suffix = normalized.slice(prefix.length);
+    if (!suffix || suffix === '1') continue;
+    if (isPrivateIpv4(suffix)) return true;
+    const hexPair = suffix.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (hexPair) {
+      const mapped = hexGroupsToIpv4(hexPair[1], hexPair[2]);
+      if (mapped && isPrivateIpv4(mapped)) return true;
+    }
   }
   return false;
 }
@@ -48,10 +67,17 @@ export function validateProtocolUrl(
   rawUrl: string,
   options: ProtocolUrlValidationOptions = {}
 ): URL {
+  if (typeof rawUrl !== 'string' || CONTROL_CHAR_RE.test(rawUrl)) {
+    throw new ValdevraAiError('INVALID_CONFIG', `Invalid protocol URL: "${rawUrl}"`);
+  }
+  const trimmed = rawUrl.trim();
   let parsed: URL;
   try {
-    parsed = new URL(rawUrl);
+    parsed = new URL(trimmed);
   } catch {
+    throw new ValdevraAiError('INVALID_CONFIG', `Invalid protocol URL: "${rawUrl}"`);
+  }
+  if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && !/^https?:\/\//i.test(trimmed)) {
     throw new ValdevraAiError('INVALID_CONFIG', `Invalid protocol URL: "${rawUrl}"`);
   }
 
@@ -78,13 +104,24 @@ export function validateProtocolUrl(
   }
 
   const hostname = parsed.hostname.toLowerCase();
-  if (!hostname) {
+  const normalizedHostname = hostname.replace(/\.+$/, '');
+  if (!normalizedHostname) {
     throw new ValdevraAiError('INVALID_CONFIG', 'Protocol URL missing hostname');
   }
 
   if (options.allowedHosts && options.allowedHosts.length > 0) {
-    const allowed = new Set(options.allowedHosts.map((h) => h.toLowerCase()));
-    if (!allowed.has(hostname) && !allowed.has(parsed.host.toLowerCase())) {
+    const allowed = new Set(
+      options.allowedHosts.map((h) => {
+        if (typeof h !== 'string' || CONTROL_CHAR_RE.test(h)) {
+          throw new ValdevraAiError('INVALID_CONFIG', 'Invalid control characters in allowedHosts entry');
+        }
+        return h.trim().toLowerCase().replace(/\.+$/, '');
+      })
+    );
+    const normalizedHostWithPort = parsed.port
+      ? `${normalizedHostname}:${parsed.port}`
+      : normalizedHostname;
+    if (!allowed.has(normalizedHostname) && !allowed.has(normalizedHostWithPort)) {
       throw new ValdevraAiError(
         'TOOL_PERMISSION_DENIED',
         `Host "${hostname}" is not in the configured allowedHosts list`
@@ -94,11 +131,11 @@ export function validateProtocolUrl(
 
   if (!options.allowPrivateNetwork) {
     if (
-      PRIVATE_HOSTNAME_EXACT.has(hostname) ||
-      hostname.endsWith('.localhost') ||
-      hostname.endsWith('.local') ||
-      isPrivateIpv4(hostname) ||
-      isPrivateIpv6(hostname)
+      PRIVATE_HOSTNAME_EXACT.has(normalizedHostname) ||
+      normalizedHostname.endsWith('.localhost') ||
+      normalizedHostname.endsWith('.local') ||
+      isPrivateIpv4(normalizedHostname) ||
+      isPrivateIpv6(normalizedHostname)
     ) {
       throw new ValdevraAiError(
         'TOOL_PERMISSION_DENIED',
@@ -110,6 +147,8 @@ export function validateProtocolUrl(
   return parsed;
 }
 
+const HTTP_HEADER_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
 const RESTRICTED_HEADER_NAMES = new Set([
   'host',
   'content-length',
@@ -118,6 +157,17 @@ const RESTRICTED_HEADER_NAMES = new Set([
   'upgrade',
 ]);
 
+const DEFAULT_SENSITIVE_REDIRECT_HEADERS = new Set([
+  'authorization',
+  'proxy-authorization',
+  'cookie',
+  'x-api-key',
+  'api-key',
+  'mcp-session-id',
+]);
+
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+
 export function sanitizeProtocolHeaders(
   headers: Record<string, string> | undefined,
   options: { allowRestricted?: boolean } = {}
@@ -125,58 +175,272 @@ export function sanitizeProtocolHeaders(
   const out: Record<string, string> = {};
   if (!headers) return out;
   for (const [rawKey, rawVal] of Object.entries(headers)) {
-    const key = rawKey.trim();
-    if (!key) continue;
-    if (/[\r\n]/.test(key) || /[\r\n]/.test(String(rawVal))) {
+    const valueStr = String(rawVal);
+    if (CONTROL_CHAR_RE.test(rawKey) || CONTROL_CHAR_RE.test(valueStr)) {
       throw new ValdevraAiError(
         'TOOL_VALIDATION_ERROR',
-        `Invalid CR/LF characters in header "${key}"`
+        `Invalid control characters in header "${rawKey.trim()}"`
+      );
+    }
+    const key = rawKey.trim();
+    if (!key || DANGEROUS_KEYS.has(key.toLowerCase())) continue;
+    if (!HTTP_HEADER_TOKEN_RE.test(key)) {
+      throw new ValdevraAiError(
+        'TOOL_VALIDATION_ERROR',
+        `Invalid HTTP header name "${key}"`
       );
     }
     if (!options.allowRestricted && RESTRICTED_HEADER_NAMES.has(key.toLowerCase())) {
       continue;
     }
-    out[key] = String(rawVal);
+    Object.defineProperty(out, key, {
+      value: valueStr,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return out;
 }
 
-const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+export interface ProtocolRedirectFetchOptions extends ProtocolUrlValidationOptions {
+  maxRedirects?: number;
+  sameOriginOnly?: boolean;
+  sensitiveHeaders?: readonly string[];
+}
 
-export function sanitizeJsonValue<T = unknown>(value: T, depth = 0): T {
+/**
+ * Executes an outbound protocol fetch with manual redirect handling so every
+ * redirect hop is re-validated against SSRF/origin rules and sensitive auth
+ * headers are stripped before crossing origins.
+ */
+export async function fetchProtocolWithRedirects(
+  fetchFn: typeof fetch,
+  initialUrl: string,
+  init: RequestInit & { headers?: Record<string, string> },
+  options: ProtocolRedirectFetchOptions = {}
+): Promise<Response> {
+  const initialValidated = validateProtocolUrl(initialUrl, options);
+  const rawMax = options.maxRedirects;
+  const maxRedirects =
+    typeof rawMax === 'number' && Number.isFinite(rawMax)
+      ? Math.max(0, Math.min(10, Math.floor(rawMax)))
+      : 3;
+
+  const sensitive = new Set(DEFAULT_SENSITIVE_REDIRECT_HEADERS);
+  if (options.sensitiveHeaders) {
+    for (const h of options.sensitiveHeaders) {
+      if (typeof h === 'string') {
+        const clean = h.trim().toLowerCase();
+        if (clean) sensitive.add(clean);
+      }
+    }
+  }
+
+  let currentUrl = initialValidated;
+  let method = (init.method ?? 'GET').toUpperCase();
+  let body = init.body;
+  let headers: Record<string, string> = {};
+  if (init.headers) {
+    for (const [k, v] of Object.entries(init.headers)) {
+      if (DANGEROUS_KEYS.has(k.toLowerCase())) continue;
+      Object.defineProperty(headers, k, {
+        value: v,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+  }
+
+  for (let hop = 0; ; hop++) {
+    const res = await fetchFn(currentUrl.toString(), {
+      ...init,
+      method,
+      headers,
+      ...(body !== undefined ? { body } : {}),
+      redirect: 'manual',
+    });
+
+    if (!REDIRECT_STATUS_CODES.has(res.status)) {
+      return res;
+    }
+
+    const location = res.headers.get('location');
+    try {
+      await res.body?.cancel();
+    } catch {
+      // Best-effort cancellation of redirect body
+    }
+
+    if (hop >= maxRedirects) {
+      throw new ValdevraAiError(
+        'TOOL_EXECUTION_ERROR',
+        `Protocol redirect limit exceeded (${maxRedirects})`
+      );
+    }
+    if (typeof location !== 'string' || !location.trim()) {
+      throw new ValdevraAiError(
+        'TOOL_EXECUTION_ERROR',
+        `Protocol redirect (${res.status}) missing Location header`
+      );
+    }
+    if (CONTROL_CHAR_RE.test(location)) {
+      throw new ValdevraAiError(
+        'TOOL_PERMISSION_DENIED',
+        'Protocol redirect Location header contains control characters'
+      );
+    }
+
+    let resolved: URL;
+    try {
+      resolved = new URL(location, currentUrl);
+    } catch {
+      throw new ValdevraAiError(
+        'TOOL_EXECUTION_ERROR',
+        `Protocol redirect (${res.status}) contained invalid Location URL`
+      );
+    }
+    const nextUrl = validateProtocolUrl(resolved.toString(), options);
+    if (options.sameOriginOnly && nextUrl.origin !== initialValidated.origin) {
+      throw new ValdevraAiError(
+        'TOOL_PERMISSION_DENIED',
+        `Protocol redirect escaped allowed origin "${initialValidated.origin}"`
+      );
+    }
+
+    const crossOrigin = nextUrl.origin !== currentUrl.origin;
+    const dropBody =
+      res.status === 303 ||
+      ((res.status === 301 || res.status === 302) && method !== 'GET' && method !== 'HEAD');
+
+    const nextHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(headers)) {
+      const lower = k.toLowerCase();
+      if (crossOrigin && sensitive.has(lower)) continue;
+      if (dropBody && (lower === 'content-type' || lower === 'content-length')) continue;
+      Object.defineProperty(nextHeaders, k, {
+        value: v,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+
+    if (dropBody) {
+      method = 'GET';
+      body = undefined;
+    }
+    headers = nextHeaders;
+    currentUrl = nextUrl;
+  }
+}
+
+export function sanitizeJsonValue<T = unknown>(
+  value: T,
+  depth = 0,
+  seen: WeakSet<object> = new WeakSet()
+): T {
   if (depth > 32) {
     throw new ValdevraAiError('TOOL_VALIDATION_ERROR', 'Maximum JSON nesting depth exceeded');
   }
   if (value === null || typeof value !== 'object') {
     return value;
   }
-  if (Array.isArray(value)) {
-    return value.map((item) => sanitizeJsonValue(item, depth + 1)) as unknown as T;
+  const obj = value as object;
+  if (seen.has(obj)) {
+    throw new ValdevraAiError('TOOL_VALIDATION_ERROR', 'Circular reference detected in JSON value');
   }
-  const clean: Record<string, unknown> = {};
-  for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
-    if (DANGEROUS_KEYS.has(key)) continue;
-    clean[key] = sanitizeJsonValue(val, depth + 1);
+  seen.add(obj);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => sanitizeJsonValue(item, depth + 1, seen)) as unknown as T;
+    }
+    const clean: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+      if (DANGEROUS_KEYS.has(key)) continue;
+      Object.defineProperty(clean, key, {
+        value: sanitizeJsonValue(val, depth + 1, seen),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return clean as T;
+  } finally {
+    seen.delete(obj);
   }
-  return clean as T;
+}
+
+export class ProtocolBodyLimitError extends ValdevraAiError {
+  readonly maxBytes: number;
+
+  constructor(message: string, maxBytes: number) {
+    super('TOOL_EXECUTION_ERROR', message);
+    this.name = 'ProtocolBodyLimitError';
+    this.maxBytes = maxBytes;
+  }
 }
 
 export async function readBoundedText(
-  response: Response,
-  maxBytes = 2_097_152
+  source: Pick<Response, 'headers' | 'body' | 'text'>,
+  maxBytes = 2_097_152,
+  label = 'Protocol response'
 ): Promise<string> {
-  const contentLength = Number(response.headers.get('content-length'));
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
+    throw new ValdevraAiError('INVALID_CONFIG', `${label} maxBytes must be a positive finite number`);
+  }
+  const contentLength = Number(source.headers.get('content-length'));
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-    throw new ValdevraAiError(
-      'TOOL_EXECUTION_ERROR',
-      `Protocol response size ${contentLength} exceeds maxResponseBytes (${maxBytes})`
+    try {
+      await source.body?.cancel();
+    } catch {
+      // Best-effort cancellation
+    }
+    throw new ProtocolBodyLimitError(
+      `${label} size ${contentLength} exceeds maxBytes (${maxBytes})`,
+      maxBytes
     );
   }
-  const text = await response.text();
+  if (source.body && typeof source.body.getReader === 'function') {
+    const reader = source.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {
+            // Best-effort cancellation
+          }
+          throw new ProtocolBodyLimitError(
+            `${label} body exceeds maxBytes (${maxBytes})`,
+            maxBytes
+          );
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return new TextDecoder().decode(merged);
+  }
+  const text = await source.text();
   if (new TextEncoder().encode(text).length > maxBytes) {
-    throw new ValdevraAiError(
-      'TOOL_EXECUTION_ERROR',
-      `Protocol response body exceeds maxResponseBytes (${maxBytes})`
+    throw new ProtocolBodyLimitError(
+      `${label} body exceeds maxBytes (${maxBytes})`,
+      maxBytes
     );
   }
   return text;
@@ -197,10 +461,11 @@ export function combineAbortSignals(
       external.addEventListener('abort', onExternal, { once: true });
     }
   }
-  if (timeoutMs !== undefined && timeoutMs > 0) {
+  if (timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    const safeTimeoutMs = Math.min(2_147_483_647, Math.max(1, Math.floor(timeoutMs)));
     timer = setTimeout(() => {
-      controller.abort(new ValdevraAiError('TIMEOUT', `Protocol request timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
+      controller.abort(new ValdevraAiError('TIMEOUT', `Protocol request timed out after ${safeTimeoutMs}ms`));
+    }, safeTimeoutMs);
   }
 
   return {

@@ -3,6 +3,7 @@ import { defineTool, type AiTool, type AiToolset } from '../tools.ts';
 import { ValdevraAiError } from '../types.ts';
 import {
   combineAbortSignals,
+  fetchProtocolWithRedirects,
   readBoundedText,
   sanitizeJsonValue,
   sanitizeProtocolHeaders,
@@ -64,6 +65,8 @@ export interface OpenApiToolsetOptions extends ProtocolUrlValidationOptions {
 
 const HTTP_METHODS = new Set(['get', 'post', 'put', 'patch', 'delete', 'head', 'options']);
 
+const UNSAFE_POINTER_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function resolveJsonPointer(doc: OpenApiDocumentLike, ref: string): unknown {
   if (!ref.startsWith('#/')) return undefined;
   const segments = ref
@@ -72,7 +75,9 @@ function resolveJsonPointer(doc: OpenApiDocumentLike, ref: string): unknown {
     .map((s) => s.replace(/~1/g, '/').replace(/~0/g, '~'));
   let cursor: unknown = doc;
   for (const seg of segments) {
+    if (UNSAFE_POINTER_KEYS.has(seg)) return undefined;
     if (cursor === null || typeof cursor !== 'object') return undefined;
+    if (!Object.prototype.hasOwnProperty.call(cursor, seg)) return undefined;
     cursor = (cursor as Record<string, unknown>)[seg];
   }
   return cursor;
@@ -99,21 +104,35 @@ function derefSchema(
 
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(obj)) {
+    if (UNSAFE_POINTER_KEYS.has(k)) continue;
+    let nextVal: unknown;
     if (k === 'properties' && v && typeof v === 'object') {
       const props: Record<string, JsonSchemaNode> = {};
       for (const [pk, pv] of Object.entries(v as Record<string, unknown>)) {
-        props[pk] = derefSchema(doc, pv, seenRefs);
+        if (UNSAFE_POINTER_KEYS.has(pk)) continue;
+        Object.defineProperty(props, pk, {
+          value: derefSchema(doc, pv, seenRefs),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       }
-      out.properties = props;
+      nextVal = props;
     } else if (k === 'items' && v && typeof v === 'object') {
-      out.items = derefSchema(doc, v, seenRefs);
+      nextVal = derefSchema(doc, v, seenRefs);
     } else if ((k === 'oneOf' || k === 'anyOf' || k === 'allOf') && Array.isArray(v)) {
-      out[k] = v.map((item) => derefSchema(doc, item, seenRefs));
+      nextVal = v.map((item) => derefSchema(doc, item, seenRefs));
     } else if (k === 'additionalProperties' && v && typeof v === 'object') {
-      out.additionalProperties = derefSchema(doc, v, seenRefs);
+      nextVal = derefSchema(doc, v, seenRefs);
     } else {
-      out[k] = v;
+      nextVal = v;
     }
+    Object.defineProperty(out, k, {
+      value: nextVal,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return out as JsonSchemaNode;
 }
@@ -153,7 +172,7 @@ function validateAgainstJsonSchemaNode(
     }
     const obj = value as Record<string, unknown>;
     for (const reqKey of schema.required ?? []) {
-      if (obj[reqKey] === undefined) {
+      if (!Object.prototype.hasOwnProperty.call(obj, reqKey) || obj[reqKey] === undefined) {
         throw new ValdevraAiError(
           'TOOL_VALIDATION_ERROR',
           `Missing required field "${path}.${reqKey}"`
@@ -162,7 +181,8 @@ function validateAgainstJsonSchemaNode(
     }
     if (schema.properties) {
       for (const [k, propSchema] of Object.entries(schema.properties)) {
-        if (obj[k] !== undefined) {
+        if (UNSAFE_POINTER_KEYS.has(k)) continue;
+        if (Object.prototype.hasOwnProperty.call(obj, k) && obj[k] !== undefined) {
           validateAgainstJsonSchemaNode(obj[k], propSchema, `${path}.${k}`);
         }
       }
@@ -266,7 +286,13 @@ export function createOpenApiToolset(options: OpenApiToolsetOptions): OpenApiToo
       const required: string[] = [];
 
       for (const param of resolvedParams) {
-        properties[param.name] = param.schema ?? { type: 'string' };
+        if (UNSAFE_POINTER_KEYS.has(param.name)) continue;
+        Object.defineProperty(properties, param.name, {
+          value: param.schema ?? { type: 'string' },
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
         if (param.required && !required.includes(param.name)) {
           required.push(param.name);
         }
@@ -345,13 +371,21 @@ export function createOpenApiToolset(options: OpenApiToolsetOptions): OpenApiToo
           const paramHeaders: Record<string, string> = {};
 
           for (const param of resolvedParams) {
-            const val = args[param.name];
+            if (UNSAFE_POINTER_KEYS.has(param.name)) continue;
+            const val = Object.prototype.hasOwnProperty.call(args, param.name)
+              ? args[param.name]
+              : undefined;
             if (val === undefined) continue;
             if (param.in === 'path') {
-              renderedPath = renderedPath.replace(
-                `{${param.name}}`,
-                encodeURIComponent(String(val))
-              );
+              const strVal = String(val);
+              if (strVal === '.' || strVal === '..') {
+                throw new ValdevraAiError(
+                  'TOOL_VALIDATION_ERROR',
+                  `Invalid dot-segment path parameter "${param.name}"`
+                );
+              }
+              const encoded = encodeURIComponent(strVal);
+              renderedPath = renderedPath.replace(`{${param.name}}`, () => encoded);
             } else if (param.in === 'query') {
               if (Array.isArray(val)) {
                 for (const entry of val) searchParams.append(param.name, String(entry));
@@ -359,7 +393,12 @@ export function createOpenApiToolset(options: OpenApiToolsetOptions): OpenApiToo
                 searchParams.set(param.name, String(val));
               }
             } else if (param.in === 'header') {
-              paramHeaders[param.name] = String(val);
+              Object.defineProperty(paramHeaders, param.name, {
+                value: String(val),
+                enumerable: true,
+                writable: true,
+                configurable: true,
+              });
             }
           }
 
@@ -399,21 +438,30 @@ export function createOpenApiToolset(options: OpenApiToolsetOptions): OpenApiToo
           );
 
           try {
-            const response = await fetchFn(targetUrl.toString(), {
-              method: methodUpper,
-              headers: mergedHeaders,
-              ...(hasBody && args.body !== undefined
-                ? { body: JSON.stringify(args.body) }
-                : {}),
-              signal,
-            });
+            const response = await fetchProtocolWithRedirects(
+              fetchFn,
+              targetUrl.toString(),
+              {
+                method: methodUpper,
+                headers: mergedHeaders,
+                ...(hasBody && args.body !== undefined
+                  ? { body: JSON.stringify(args.body) }
+                  : {}),
+                signal,
+              },
+              {
+                ...options,
+                sameOriginOnly: true,
+                ...(options.apiKey ? { sensitiveHeaders: [options.apiKey.header] } : {}),
+              }
+            );
 
             const bodyText = await readBoundedText(response, options.maxResponseBytes);
             let parsedBody: unknown = bodyText;
             const ctype = (response.headers.get('content-type') ?? '').toLowerCase();
             if (ctype.includes('application/json') || (bodyText.trim().startsWith('{') || bodyText.trim().startsWith('['))) {
               try {
-                parsedBody = JSON.parse(bodyText);
+                parsedBody = sanitizeJsonValue(JSON.parse(bodyText));
               } catch {
                 parsedBody = bodyText;
               }

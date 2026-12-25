@@ -1,0 +1,108 @@
+/**
+ * Internal shared object, header, timer, numeric, and hash helpers for Valdevra core modules.
+ * Kept separate from `htmlInternals.ts` so `@valdevra/core/view` stays minimal, and kept out
+ * of public package barrels.
+ */
+
+import { UNSAFE_KEYS } from './htmlInternals.ts';
+
+export const utf8 = new TextEncoder();
+export const utf8Dec = new TextDecoder();
+export const own = Object.prototype.hasOwnProperty;
+export const toSafeIso = (ms: number | null): string | null =>
+  ms !== null && Number.isFinite(ms) && Math.abs(ms) <= 8_640_000_000_000_000
+    ? new Date(ms).toISOString()
+    : null;
+
+export function isIsoExpired(expiresAt: string | null | undefined, nowMs = Date.now()): boolean {
+  if (!expiresAt) return false;
+  const expMs = Date.parse(expiresAt);
+  return !Number.isFinite(expMs) || nowMs >= expMs;
+}
+
+export function setOwn(target: object, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+export function readHeaderCI(
+  headers: Record<string, string | undefined> | undefined,
+  lowerName: string
+): string | undefined {
+  if (!headers) return undefined;
+  if (Object.prototype.hasOwnProperty.call(headers, lowerName)) return headers[lowerName];
+  const key = Object.keys(headers).find((h) => h.toLowerCase() === lowerName);
+  return key ? headers[key] : undefined;
+}
+
+export const MAX_SAFE_TIMER_MS = 2_147_483_647;
+
+export function sanitizeFiniteInt(value: unknown, fallback: number, min = 0): number {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.max(min, Math.floor(value))
+    : fallback;
+}
+
+export function sanitizeFiniteNumber(value: unknown, fallback: number, min = 0): number {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.max(min, value)
+    : fallback;
+}
+
+export function sanitizeSafeTimeoutMs(value: unknown, fallback: number, min = 10): number {
+  return Math.min(MAX_SAFE_TIMER_MS, sanitizeFiniteInt(value, fallback, min));
+}
+
+export function fnv1aHex(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+export const B64_ALPHA = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+export function encodeBytesToBase64(bytes: Uint8Array): string {
+  if (typeof btoa === 'function') {
+    let binary = '';
+    for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+    return btoa(binary);
+  }
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i];
+    const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    const t = (a << 16) | (b << 8) | c;
+    out += B64_ALPHA[(t >> 18) & 63] + B64_ALPHA[(t >> 12) & 63];
+    out += i + 1 < bytes.length ? B64_ALPHA[(t >> 6) & 63] : '=';
+    out += i + 2 < bytes.length ? B64_ALPHA[t & 63] : '=';
+  }
+  return out;
+}
+
+export function sanitizeShallowRecord(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!UNSAFE_KEYS.has(k)) setOwn(out, k, v);
+  }
+  return out;
+}
+
+export function sanitizeJsonTree<T>(value: T, depth = 0): T {
+  if (depth > 32) throw new RangeError('JSON max depth');
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map((item) => sanitizeJsonTree(item, depth + 1)) as unknown as T;
+  const clean: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (!UNSAFE_KEYS.has(k)) setOwn(clean, k, sanitizeJsonTree(v, depth + 1));
+  }
+  return clean as T;
+}

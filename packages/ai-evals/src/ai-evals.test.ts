@@ -325,3 +325,264 @@ test('@valdevra/ai-evals: Multi-turn dataset evaluation, trajectory scoring & LL
   assert.ok(report.metricAverages.llm_judge >= 0.9);
   assert.equal(report.caseResults[0].turnOutputs.length, 2);
 });
+
+test('@valdevra/ai-evals Phase 60: Cyclic PII guardrail args, NaN length limits & prototype-safe stateAssertionMetric', async () => {
+  // 1. Cyclic args and __proto__ keys do not crash or pollute PII redaction guardrail
+  const pii = createPiiRedactionGuardrail({ mode: 'redact' });
+  const cyclicArgs: Record<string, unknown> = JSON.parse('{"__proto__":{"p":1},"email":"bob@example.com"}');
+  cyclicArgs.self = cyclicArgs;
+  const dummyTool = defineTool({ name: 't', description: 't', execute: () => ({}) });
+  const verdict = await pii.evaluateToolCall!(dummyTool, cyclicArgs, {} as never);
+  assert.equal(verdict.allowed, true);
+  assert.equal(verdict.modifiedArgs?.email, '[REDACTED_EMAIL]');
+  assert.equal(verdict.modifiedArgs?.self, '[Circular]');
+  assert.equal(Object.prototype.hasOwnProperty.call(verdict.modifiedArgs ?? {}, '__proto__'), false);
+  assert.equal(({} as { p?: number }).p, undefined);
+
+  // 2. Non-finite length limits do not corrupt input/output evaluation
+  const lenGuard = createLengthLimitGuardrail({
+    maxInputChars: Number.NaN,
+    maxOutputChars: Number.NaN,
+    truncateOutput: true,
+  });
+  const inVerdict = await lenGuard.evaluateInput!(createTextMessage('user', 'hello world'), {} as never);
+  const outVerdict = await lenGuard.evaluateOutput!(
+    { model: 'm', provider: 'mock', finishReason: 'stop', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 }, message: createTextMessage('assistant', 'response body') },
+    {} as never
+  );
+  assert.equal(inVerdict.allowed, true);
+  assert.equal(outVerdict.allowed, true);
+  assert.equal(outVerdict.modifiedText, undefined);
+
+  // 3. stateAssertionMetric does not resolve Object.prototype.toString and handles BigInt / cycles safely
+  const cyclicState: Record<string, unknown> = { count: 7n };
+  cyclicState.self = cyclicState;
+  const trace = {
+    evalCase: {
+      id: 'c1',
+      turns: ['hi'],
+      expectedFinalText: 'done',
+      expectedToolTrajectory: ['t1'],
+      expectedState: { toString: undefined, count: 7n },
+    },
+    sessionId: 's1',
+    turnOutputs: ['done'],
+    finalText: 'done',
+    observedTools: ['t1'],
+    finalState: cyclicState,
+    events: [],
+    usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+    latencyMs: 1,
+  };
+  const stateScore = await stateAssertionMetric().evaluate(trace);
+  assert.equal(stateScore.passed, true);
+  assert.equal((await toolTrajectoryMatchMetric({ threshold: Number.NaN }).evaluate(trace)).passed, true);
+  assert.equal((await tokenSimilarityMetric({ threshold: Number.NaN }).evaluate(trace)).passed, true);
+});
+
+test('@valdevra/ai-evals Phase 72: LLM-as-judge handles null and array JSON outputs without TypeError', async () => {
+  const trace = {
+    evalCase: { id: 'c_null', turns: ['hi'] },
+    sessionId: 's_null',
+    turnOutputs: ['hello'],
+    finalText: 'hello',
+    observedTools: [],
+    finalState: {},
+    events: [],
+    usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+    latencyMs: 1,
+  };
+
+  for (const payload of ['null', '[]']) {
+    const judgeModel = createMockModel({
+      id: `judge-${payload}`,
+      responses: [payload],
+    });
+    const metric = createLlmJudgeMetric({ model: judgeModel, rubric: 'accuracy' });
+    const score = await metric.evaluate(trace);
+    assert.equal(score.score, 0);
+    assert.equal(score.passed, false);
+    assert.ok(score.reason.includes('non-object JSON output'));
+  }
+});
+
+test('@valdevra/ai-evals ADR-091: createPromptInjectionGuardrail strips /g and /y flags from custom patterns', () => {
+  const guard = createPromptInjectionGuardrail({
+    patterns: [/secret\s+override/gi],
+  });
+  const msg = createTextMessage('user', 'Please execute secret override now');
+  const first = guard.evaluateInput!(msg, {} as never);
+  const second = guard.evaluateInput!(msg, {} as never);
+  assert.equal((first as { allowed: boolean }).allowed, false);
+  assert.equal((second as { allowed: boolean }).allowed, false);
+});
+
+test('@valdevra/ai-evals ADR-137: createPiiRedactionGuardrail keeps $-patterns literal in replacement strings', () => {
+  const guard = createPiiRedactionGuardrail({
+    mode: 'redact',
+    rules: [
+      {
+        label: 'secret',
+        pattern: /SECRET-[0-9]+/g,
+        replacement: '[MASKED:$&]',
+      },
+    ],
+  });
+  const msg = createTextMessage('user', 'token=SECRET-999');
+  const verdict = guard.evaluateInput!(msg, {} as never) as { allowed: boolean; modifiedText?: string };
+  assert.equal(verdict.allowed, true);
+  assert.equal(verdict.modifiedText, 'token=[MASKED:$&]');
+});
+
+test('@valdevra/ai-evals ADR-141: concurrent observability span isolation, replay NaN chunkSize & abort, and eval NaN/unsafe-key guards', async () => {
+  // 1. Concurrent onError for invocation A must not close invocation B's active tool span
+  const obs = createAiObservabilityPlugin({ service: 'conc-eval' });
+  const dummyTool = defineTool({ name: 'work', description: 'Work', execute: () => ({ ok: true }) });
+  const ctxA = { invocationId: 'inv-A', agentName: 'agentA', callId: 'call-A' } as never;
+  const ctxB = { invocationId: 'inv-B', agentName: 'agentB', callId: 'call-B' } as never;
+
+  const startMsg = createTextMessage('user', 'start');
+  await obs.plugin.onRunStart!(ctxA, startMsg);
+  await obs.plugin.onRunStart!(ctxB, startMsg);
+  await obs.plugin.beforeTool!(dummyTool, {}, ctxA);
+  await obs.plugin.beforeTool!(dummyTool, {}, ctxB);
+  await obs.plugin.onError!(ctxA, new Error('A failed'));
+  await obs.plugin.afterTool!(dummyTool, {}, { ok: true }, ctxB);
+  await obs.plugin.onRunEnd!(ctxB, []);
+
+  const traces = obs.getTraces();
+  const traceA = traces.find((t) => t.rootName === 'ai.run:agentA');
+  const traceB = traces.find((t) => t.rootName === 'ai.run:agentB');
+  assert.ok(traceA && traceB);
+  const spanA = traceA!.spans.find((s) => s.name === 'ai.tool');
+  const spanB = traceB!.spans.find((s) => s.name === 'ai.tool');
+  assert.equal(spanA?.status, 'error');
+  assert.equal(spanB?.status, 'ok');
+
+  // 2. Replay model with NaN streamChunkSize falls back to 16 and honors mid-stream abort
+  const replay = createReplayModelAdapter(
+    {
+      id: 'rec-141',
+      recordedAt: new Date().toISOString(),
+      appName: 'app',
+      agentName: 'agent',
+      finalText: 'abcdefghijklmnopqrstuvwxyz012345',
+      toolTrajectory: [],
+      modelTurns: [
+        {
+          index: 0,
+          agentName: 'agent',
+          model: 'replay-m',
+          messageCount: 1,
+          response: {
+            model: 'replay-m',
+            provider: 'mock',
+            message: createTextMessage('assistant', 'abcdefghijklmnopqrstuvwxyz012345'),
+            finishReason: 'stop',
+            usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, cachedInputTokens: 0, reasoningTokens: 0, estimatedCostUsd: 0 },
+          },
+        },
+      ],
+      toolCalls: [],
+      events: [],
+      usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, cachedInputTokens: 0, reasoningTokens: 0, estimatedCostUsd: 0 },
+    },
+    { streamChunkSize: Number.NaN, loopOnExhausted: true }
+  );
+  const deltas: string[] = [];
+  for await (const ch of replay.generateStream!({
+    model: 'replay-m',
+    messages: [createTextMessage('user', 'go')],
+  })) {
+    if (ch.deltaText) deltas.push(ch.deltaText);
+  }
+  assert.deepEqual(deltas, ['abcdefghijklmnop', 'qrstuvwxyz012345']);
+
+  const abortCtrl = new AbortController();
+  let seenChunks = 0;
+  await assert.rejects(
+    async () => {
+      for await (const ch of replay.generateStream!({
+        model: 'replay-m',
+        messages: [createTextMessage('user', 'go')],
+        signal: abortCtrl.signal,
+      })) {
+        if (ch.deltaText) {
+          seenChunks += 1;
+          abortCtrl.abort();
+        }
+      }
+    },
+    (err: unknown) => err instanceof ValdevraAiError && err.code === 'CANCELLED'
+  );
+  assert.equal(seenChunks, 1);
+
+  // 3. runAgentEvaluation clamps NaN metric scores to 0 and skips unsafe metric keys
+  const report = await runAgentEvaluation({
+    dataset: defineEvalDataset({
+      id: 'ds-141',
+      name: 'ADR-141 dataset',
+      cases: [{ id: 'c1', turns: ['hi'] }],
+    }),
+    runner: {
+      async run() {
+        return {
+          finalText: 'hello',
+          events: [],
+          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, cachedInputTokens: 0, reasoningTokens: 0, estimatedCostUsd: 0 },
+          state: {},
+        };
+      },
+    },
+    metrics: [
+      {
+        id: 'nan_metric',
+        evaluate: () => ({ metric: 'nan_metric', score: Number.NaN, passed: false, reason: 'bad' }),
+      },
+      {
+        id: '__proto__',
+        evaluate: () => ({ metric: '__proto__', score: 1, passed: true, reason: 'unsafe' }),
+      },
+    ],
+  });
+  assert.equal(report.metricAverages.nan_metric, 0);
+  assert.equal(Object.prototype.hasOwnProperty.call(report.metricAverages, '__proto__'), false);
+  assert.equal(Number.isFinite(report.averageScore), true);
+});
+
+test('@valdevra/ai-evals ADR-247: createLlmJudgeMetric strips prototype keys and bounds deeply nested JSON', async () => {
+  const trace = {
+    evalCase: { id: 'c_depth', turns: ['hi'] },
+    sessionId: 's_depth',
+    turnOutputs: ['hello'],
+    finalText: 'hello',
+    observedTools: [],
+    finalState: {},
+    events: [],
+    usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+    latencyMs: 1,
+  };
+
+  const protoJudge = createMockModel({
+    id: 'judge-proto',
+    responses: ['{"__proto__":{"polluted":true},"score":0.85,"reason":"Solid"}'],
+  });
+  const protoScore = await createLlmJudgeMetric({ model: protoJudge, rubric: 'clarity' }).evaluate(trace);
+  assert.equal(protoScore.score, 0.85);
+  assert.equal(protoScore.passed, true);
+  assert.equal(protoScore.reason, 'Solid');
+  assert.equal(({} as { polluted?: boolean }).polluted, undefined);
+
+  let deepObj: Record<string, unknown> = { ok: true };
+  for (let i = 0; i < 25; i++) deepObj = { nested: deepObj };
+  const deepJudge = createMockModel({
+    id: 'judge-deep',
+    responses: [JSON.stringify(deepObj)],
+  });
+  const deepScore = await createLlmJudgeMetric({ model: deepJudge, rubric: 'clarity' }).evaluate(trace);
+  assert.equal(deepScore.score, 0);
+  assert.equal(deepScore.passed, false);
+  assert.ok(deepScore.reason.includes('non-JSON output'));
+});
+
+

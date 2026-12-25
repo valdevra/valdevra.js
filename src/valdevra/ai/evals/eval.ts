@@ -2,6 +2,69 @@ import { extractEventText, type AiEvent } from '../events.ts';
 import type { AiModelAdapter } from '../models.ts';
 import { emptyAiUsage, mergeAiUsage, type AiMessage, type AiUsage } from '../types.ts';
 
+const UNSAFE_EVAL_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function sanitizeUnitThreshold(value: number | undefined, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.min(1, Math.max(0, value));
+}
+
+function sanitizeJudgeJson(value: unknown, depth = 0): unknown {
+  if (depth > 16) {
+    throw new RangeError('Judge JSON exceeds maximum nesting depth');
+  }
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map((item) => sanitizeJudgeJson(item, depth + 1));
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (UNSAFE_EVAL_KEYS.has(k)) continue;
+    Object.defineProperty(out, k, {
+      value: sanitizeJudgeJson(v, depth + 1),
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  return out;
+}
+
+function safeCompareStringify(value: unknown): string {
+  try {
+    return JSON.stringify(value) ?? 'undefined';
+  } catch {
+    const ancestors = new Set<object>();
+    const normalize = (node: unknown, depth: number): unknown => {
+      if (typeof node === 'bigint') return `${node.toString()}n`;
+      if (node === null || typeof node !== 'object' || depth >= 64) return node;
+      if (ancestors.has(node)) return '[Circular]';
+      ancestors.add(node);
+      try {
+        if (Array.isArray(node)) {
+          return node.map((item) => normalize(item, depth + 1));
+        }
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+          if (UNSAFE_EVAL_KEYS.has(k)) continue;
+          Object.defineProperty(out, k, {
+            value: normalize(v, depth + 1),
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        }
+        return out;
+      } finally {
+        ancestors.delete(node);
+      }
+    };
+    try {
+      return JSON.stringify(normalize(value, 0)) ?? 'undefined';
+    } catch {
+      return '[Unserializable]';
+    }
+  }
+}
+
 export type TrajectoryMatchMode = 'exact' | 'in_order' | 'subset';
 
 export interface AiEvalCase {
@@ -183,7 +246,7 @@ export function toolTrajectoryMatchMetric(
   options: { defaultMode?: TrajectoryMatchMode; threshold?: number } = {}
 ): AiEvalMetric {
   const defaultMode = options.defaultMode ?? 'in_order';
-  const threshold = options.threshold ?? 1;
+  const threshold = sanitizeUnitThreshold(options.threshold, 1);
   return {
     id: 'tool_trajectory',
     evaluate(trace) {
@@ -248,7 +311,7 @@ export function responseContainsMetric(options: { caseSensitive?: boolean } = {}
 }
 
 export function tokenSimilarityMetric(options: { threshold?: number } = {}): AiEvalMetric {
-  const threshold = options.threshold ?? 0.5;
+  const threshold = sanitizeUnitThreshold(options.threshold, 0.5);
   const tokenize = (s: string) =>
     s
       .toLowerCase()
@@ -311,7 +374,17 @@ export function stateAssertionMetric(): AiEvalMetric {
       let matched = 0;
       const mismatches: string[] = [];
       for (const key of keys) {
-        if (JSON.stringify(trace.finalState[key]) === JSON.stringify(expected[key])) {
+        if (UNSAFE_EVAL_KEYS.has(key)) {
+          mismatches.push(key);
+          continue;
+        }
+        const hasOwnFinal = Object.prototype.hasOwnProperty.call(trace.finalState, key);
+        const actualVal = hasOwnFinal ? trace.finalState[key] : undefined;
+        const expectedVal = expected[key];
+        if (
+          (hasOwnFinal || expectedVal === undefined) &&
+          safeCompareStringify(actualVal) === safeCompareStringify(expectedVal)
+        ) {
           matched += 1;
         } else {
           mismatches.push(key);
@@ -338,7 +411,7 @@ export function createLlmJudgeMetric(options: {
   threshold?: number;
 }): AiEvalMetric {
   const metricId = options.id ?? 'llm_judge';
-  const threshold = options.threshold ?? 0.7;
+  const threshold = sanitizeUnitThreshold(options.threshold, 0.7);
 
   return {
     id: metricId,
@@ -380,12 +453,17 @@ export function createLlmJudgeMetric(options: {
       let reason = rawText;
       try {
         const cleaned = rawText.replace(/^```(?:json)?\s*|\s*```$/gi, '').trim();
-        const parsed = JSON.parse(cleaned) as { score?: unknown; reason?: unknown };
-        if (typeof parsed.score === 'number' && Number.isFinite(parsed.score)) {
-          score = Math.min(1, Math.max(0, Number(parsed.score.toFixed(4))));
-        }
-        if (typeof parsed.reason === 'string') {
-          reason = parsed.reason;
+        const parsed = sanitizeJudgeJson(JSON.parse(cleaned));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const obj = parsed as { score?: unknown; reason?: unknown };
+          if (typeof obj.score === 'number' && Number.isFinite(obj.score)) {
+            score = Math.min(1, Math.max(0, Number(obj.score.toFixed(4))));
+          }
+          if (typeof obj.reason === 'string') {
+            reason = obj.reason;
+          }
+        } else {
+          reason = `Judge returned non-object JSON output: ${rawText.slice(0, 120)}`;
         }
       } catch {
         reason = `Judge returned non-JSON output: ${rawText.slice(0, 120)}`;
@@ -460,11 +538,15 @@ export async function runAgentEvaluation(options: {
       const scores: AiEvalMetricScore[] = [];
       for (const m of metrics) {
         const sc = await m.evaluate(trace);
-        scores.push(sc);
-        const bucket = metricTotals.get(sc.metric) ?? { sum: 0, count: 0 };
-        bucket.sum += sc.score;
-        bucket.count += 1;
-        metricTotals.set(sc.metric, bucket);
+        const safeScore = Number.isFinite(sc.score) ? sc.score : 0;
+        const normalized = safeScore === sc.score ? sc : { ...sc, score: safeScore };
+        scores.push(normalized);
+        if (!UNSAFE_EVAL_KEYS.has(normalized.metric)) {
+          const bucket = metricTotals.get(normalized.metric) ?? { sum: 0, count: 0 };
+          bucket.sum += normalized.score;
+          bucket.count += 1;
+          metricTotals.set(normalized.metric, bucket);
+        }
       }
 
       const avgCaseScore =
@@ -516,7 +598,13 @@ export async function runAgentEvaluation(options: {
 
   const metricAverages: Record<string, number> = {};
   for (const [metric, bucket] of metricTotals.entries()) {
-    metricAverages[metric] = Number((bucket.sum / Math.max(1, bucket.count)).toFixed(4));
+    if (UNSAFE_EVAL_KEYS.has(metric)) continue;
+    Object.defineProperty(metricAverages, metric, {
+      value: Number((bucket.sum / Math.max(1, bucket.count)).toFixed(4)),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
 
   return {

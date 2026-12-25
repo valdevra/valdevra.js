@@ -20,14 +20,95 @@ export interface GeneratedScaffoldFile {
   content: string;
 }
 
+const UNSAFE_OR_RESERVED_IDENTIFIERS = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+  'break',
+  'case',
+  'catch',
+  'class',
+  'const',
+  'continue',
+  'debugger',
+  'default',
+  'delete',
+  'do',
+  'else',
+  'enum',
+  'export',
+  'extends',
+  'false',
+  'finally',
+  'for',
+  'function',
+  'if',
+  'import',
+  'in',
+  'instanceof',
+  'let',
+  'new',
+  'null',
+  'return',
+  'super',
+  'switch',
+  'this',
+  'throw',
+  'true',
+  'try',
+  'typeof',
+  'var',
+  'void',
+  'while',
+  'with',
+  'yield',
+]);
+
 function sanitizeIdentifier(raw: string, fallback: string): string {
   const cleaned = raw.trim().replace(/[^a-zA-Z0-9_]/g, '_');
   if (!cleaned || /^[0-9]/.test(cleaned)) return fallback;
+  if (UNSAFE_OR_RESERVED_IDENTIFIERS.has(cleaned)) {
+    return `${fallback}_${cleaned === '__proto__' ? 'proto' : cleaned}`;
+  }
   return cleaned;
 }
 
+function normalizeUniqueFields(
+  fields: ScaffoldFieldSpec[] | undefined,
+  defaultFields: ScaffoldFieldSpec[],
+  fallbackName: string
+): ScaffoldFieldSpec[] {
+  const source = fields && fields.length > 0 ? fields : defaultFields;
+  const seen = new Set<string>();
+  return source.map((f) => {
+    const base = sanitizeIdentifier(f.name, fallbackName);
+    let candidate = base;
+    let suffix = 2;
+    while (seen.has(candidate)) {
+      candidate = `${base}_${suffix++}`;
+    }
+    seen.add(candidate);
+    return { ...f, name: candidate };
+  });
+}
+
+function escapeSingleQuoted(raw: string): string {
+  return raw
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'")
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
 function toCamelCase(raw: string): string {
-  const clean = sanitizeIdentifier(raw.toLowerCase(), 'resource');
+  const split = raw
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .toLowerCase();
+  const clean = sanitizeIdentifier(split, 'resource');
   return clean.replace(/_+([a-z0-9])/g, (_, ch: string) => ch.toUpperCase());
 }
 
@@ -40,6 +121,8 @@ function toKebabCase(raw: string): string {
   return (
     raw
       .trim()
+      .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1-$2')
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-+|-+$/g, '') || 'resource'
@@ -61,19 +144,19 @@ function fieldToValidatorExpression(field: ScaffoldFieldSpec): string {
   let expr = 'v.string()';
   if (field.type === 'string') {
     expr = 'v.string().trim()';
-    if (field.min !== undefined) expr += `.min(${Math.floor(field.min)})`;
-    if (field.max !== undefined) expr += `.max(${Math.floor(field.max)})`;
+    if (field.min !== undefined && Number.isFinite(field.min)) expr += `.min(${Math.floor(field.min)})`;
+    if (field.max !== undefined && Number.isFinite(field.max)) expr += `.max(${Math.floor(field.max)})`;
   } else if (field.type === 'number') {
     expr = 'v.number()';
-    if (field.min !== undefined) expr += `.min(${field.min})`;
-    if (field.max !== undefined) expr += `.max(${field.max})`;
+    if (field.min !== undefined && Number.isFinite(field.min)) expr += `.min(${field.min})`;
+    if (field.max !== undefined && Number.isFinite(field.max)) expr += `.max(${field.max})`;
   } else if (field.type === 'boolean') {
     expr = 'v.boolean()';
   } else if (field.type === 'enum') {
     const vals = (field.enumValues && field.enumValues.length > 0
       ? field.enumValues
       : ['active', 'archived']
-    ).map((val) => `'${val.replace(/'/g, '')}'`);
+    ).map((val) => `'${escapeSingleQuoted(val)}'`);
     expr = `v.enum([${vals.join(', ')}])`;
   }
 
@@ -86,14 +169,39 @@ function fieldToValidatorExpression(field: ScaffoldFieldSpec): string {
 function sampleValueForField(field: ScaffoldFieldSpec): string {
   if (field.type === 'string') {
     const base = `sample_${sanitizeIdentifier(field.name, 'field')}`;
-    const minLen = field.min !== undefined ? Math.floor(field.min) : 0;
-    const padded = base.length < minLen ? base.padEnd(minLen, 'x') : base;
-    return `'${padded}'`;
+    const minLen =
+      field.min !== undefined && Number.isFinite(field.min) ? Math.max(0, Math.floor(field.min)) : 0;
+    const maxLen =
+      field.max !== undefined && Number.isFinite(field.max) ? Math.max(0, Math.floor(field.max)) : undefined;
+    let out = base.length < minLen ? base.padEnd(minLen, 'x') : base;
+    if (maxLen !== undefined && out.length > maxLen) {
+      out = out.slice(0, maxLen);
+    }
+    return `'${out}'`;
   }
-  if (field.type === 'number') return String(field.min !== undefined ? Math.max(field.min, 10) : 10);
+  if (field.type === 'number') {
+    const min = field.min !== undefined && Number.isFinite(field.min) ? field.min : undefined;
+    const max = field.max !== undefined && Number.isFinite(field.max) ? field.max : undefined;
+    let num = min !== undefined ? Math.max(min, 10) : 10;
+    if (max !== undefined && num > max) {
+      num = min !== undefined ? min : max;
+    }
+    return String(num);
+  }
   if (field.type === 'boolean') return 'true';
   const firstEnum = field.enumValues?.[0] ?? 'active';
-  return `'${firstEnum.replace(/'/g, '')}'`;
+  return `'${escapeSingleQuoted(firstEnum)}'`;
+}
+
+function tsTypeForField(field: ScaffoldFieldSpec): string {
+  if (field.type === 'number') return 'number';
+  if (field.type === 'boolean') return 'boolean';
+  if (field.type === 'enum') {
+    return (field.enumValues?.length ? field.enumValues : ['active', 'archived'])
+      .map((x) => `'${escapeSingleQuoted(x)}'`)
+      .join(' | ');
+  }
+  return 'string';
 }
 
 export function generateResourceScaffold(spec: ResourceScaffoldSpec): GeneratedScaffoldFile[] {
@@ -101,34 +209,20 @@ export function generateResourceScaffold(spec: ResourceScaffoldSpec): GeneratedS
   const tableName = sanitizeIdentifier(slug.replace(/-/g, '_'), 'items');
   const pascal = toPascalCase(tableName);
   const camel = toCamelCase(tableName);
-  const coreImport = spec.coreImportPath ?? '../lib/valdevra-core.ts';
+  const coreImport = escapeSingleQuoted(spec.coreImportPath ?? '../lib/valdevra-core.ts');
 
-  const normalizedFields =
-    spec.fields.length > 0
-      ? spec.fields.map((f) => ({
-          ...f,
-          name: sanitizeIdentifier(f.name, 'label'),
-        }))
-      : [{ name: 'title', type: 'string' as const, required: true, min: 2 }];
+  const normalizedFields = normalizeUniqueFields(
+    spec.fields,
+    [{ name: 'title', type: 'string' as const, required: true, min: 2 }],
+    'label'
+  );
 
   const schemaFieldsCode = normalizedFields
     .map((f) => `  ${f.name}: ${fieldToValidatorExpression(f)},`)
     .join('\n');
 
   const tsInterfaceFields = normalizedFields
-    .map((f) => {
-      const tsType =
-        f.type === 'number'
-          ? 'number'
-          : f.type === 'boolean'
-          ? 'boolean'
-          : f.type === 'enum'
-          ? (f.enumValues?.length ? f.enumValues : ['active', 'archived'])
-              .map((x) => `'${x.replace(/'/g, '')}'`)
-              .join(' | ')
-          : 'string';
-      return `  ${f.name}${f.required === false ? '?' : ''}: ${tsType};`;
-    })
+    .map((f) => `  ${f.name}${f.required === false ? '?' : ''}: ${tsTypeForField(f)};`)
     .join('\n');
 
   const schemaFileContent = `import { v } from '${coreImport}';
@@ -274,17 +368,19 @@ export function generatePluginScaffold(spec: PluginScaffoldSpec): GeneratedScaff
   const slug = toKebabCase(spec.pluginId);
   const camel = toCamelCase(slug.replace(/-/g, '_'));
   const pascal = toPascalCase(slug.replace(/-/g, '_'));
-  const coreImport = spec.coreImportPath ?? '@valdevra/core';
-  const sdkVersion = spec.sdkVersion ?? '^1.0.0';
+  const coreImport = escapeSingleQuoted(spec.coreImportPath ?? '@valdevra/core');
+  const sdkVersion = escapeSingleQuoted(spec.sdkVersion ?? '^1.0.0');
+  const safeName = escapeSingleQuoted(spec.name);
+  const safeAuthor = escapeSingleQuoted(spec.author ?? 'Valdevra SDK Developer');
   const permissions = spec.permissions && spec.permissions.length > 0 ? spec.permissions : ['telemetry:read'];
-  const extensionPointId = spec.extensionPointId?.trim() || 'vwf:middleware';
-  const permissionsLiteral = permissions.map((p) => `'${p.replace(/'/g, '')}'`).join(', ');
+  const extensionPointId = escapeSingleQuoted(spec.extensionPointId?.trim() || 'vwf:middleware');
+  const permissionsLiteral = permissions.map((p) => `'${escapeSingleQuoted(p)}'`).join(', ');
 
   const manifestContent = `import { v, VALDEVRA_SDK_VERSION } from '${coreImport}';
 
 export const ${pascal}OptionsSchema = v.object({
   enabled: v.boolean().default(true),
-  label: v.string().trim().min(2).default('${spec.name.replace(/'/g, '')}'),
+  label: v.string().trim().min(2).default('${safeName}'),
 });
 
 export type ${pascal}Options = {
@@ -294,10 +390,10 @@ export type ${pascal}Options = {
 
 export const ${camel}Manifest = {
   id: '${slug}',
-  name: '${spec.name.replace(/'/g, '')}',
+  name: '${safeName}',
   version: '1.0.0',
   sdkVersion: '${sdkVersion}',
-  author: '${(spec.author ?? 'Valdevra SDK Developer').replace(/'/g, '')}',
+  author: '${safeAuthor}',
   permissions: [${permissionsLiteral}],
   targetRuntimeSdk: VALDEVRA_SDK_VERSION,
 } as const;
@@ -308,7 +404,7 @@ import { ${camel}Manifest, ${pascal}OptionsSchema, type ${pascal}Options } from 
 
 export const ${camel}ExtensionPoint = defineExtensionPoint<{ pluginId: string; label: string }>(
   '${extensionPointId}',
-  'Extension point contributed by ${spec.name.replace(/'/g, '')}'
+  'Extension point contributed by ${safeName}'
 );
 
 export const ${camel}Plugin = definePlugin<${pascal}Options>({
@@ -319,9 +415,9 @@ export const ${camel}Plugin = definePlugin<${pascal}Options>({
   author: ${camel}Manifest.author,
   permissions: [...${camel}Manifest.permissions],
   optionsSchema: ${pascal}OptionsSchema,
-  defaultOptions: { enabled: true, label: '${spec.name.replace(/'/g, '')}' },
+  defaultOptions: { enabled: true, label: '${safeName}' },
   setup(ctx, options) {
-    ctx.assertPermission('${permissions[0].replace(/'/g, '')}');
+    ctx.assertPermission('${escapeSingleQuoted(permissions[0])}');
     if (!options.enabled) return;
     ctx.contribute(${camel}ExtensionPoint, {
       pluginId: ctx.pluginId,
@@ -337,7 +433,7 @@ import assert from 'node:assert/strict';
 import { createValdevraApp } from '${coreImport}';
 import { ${camel}ExtensionPoint, ${camel}Plugin } from './index.ts';
 
-test('${spec.name.replace(/'/g, '')} plugin SDK lifecycle & extension contribution', async () => {
+test('${safeName} plugin SDK lifecycle & extension contribution', async () => {
   const app = createValdevraApp({
     config: { appName: 'plugin-test' },
     allowedPluginPermissions: [${permissionsLiteral}],
@@ -374,12 +470,15 @@ export function generateRouteScaffold(spec: RouteScaffoldSpec): GeneratedScaffol
   const slug = toKebabCase(spec.routeName);
   const camel = toCamelCase(slug.replace(/-/g, '_'));
   const pascal = toPascalCase(slug.replace(/-/g, '_'));
-  const serverImport = spec.serverImportPath ?? spec.coreImportPath ?? '@valdevra/server';
+  const serverImport = escapeSingleQuoted(spec.serverImportPath ?? spec.coreImportPath ?? '@valdevra/server');
   const groupSeg = spec.group ? `(${toKebabCase(spec.group)})/` : '';
-  const routePath = spec.routePath?.trim() || (spec.group ? `/(${toKebabCase(spec.group)})/${slug}` : `/${slug}`);
+  const routePath = escapeSingleQuoted(
+    spec.routePath?.trim() || (spec.group ? `/(${toKebabCase(spec.group)})/${slug}` : `/${slug}`)
+  );
 
   if (spec.isr) {
-    const revalidate = Math.max(1, spec.revalidateSeconds ?? 60);
+    const rawRevalidate = spec.revalidateSeconds ?? 60;
+    const revalidate = Number.isFinite(rawRevalidate) ? Math.max(1, Math.floor(rawRevalidate)) : 60;
     const staticRouteFile = `import { defineStaticRoute, escapeHtml } from '${serverImport}';
 
 export interface ${pascal}StaticData {
@@ -473,8 +572,8 @@ export interface ComponentScaffoldSpec {
 export function generateComponentScaffold(spec: ComponentScaffoldSpec): GeneratedScaffoldFile[] {
   const slug = toKebabCase(spec.componentName);
   const pascal = toPascalIdentifier(spec.componentName);
-  const coreImport = spec.coreImportPath ?? '@valdevra/core';
-  const reactImport = spec.reactImportPath ?? '@valdevra/react';
+  const coreImport = escapeSingleQuoted(spec.coreImportPath ?? '@valdevra/core');
+  const reactImport = escapeSingleQuoted(spec.reactImportPath ?? '@valdevra/react');
 
   const componentFile = `import React from 'react';
 import { signal } from '${coreImport}';
@@ -535,8 +634,8 @@ export function generateApiScaffold(spec: ApiScaffoldSpec): GeneratedScaffoldFil
   const camel = toCamelCase(slug.replace(/-/g, '_'));
   const pascal = toPascalCase(slug.replace(/-/g, '_'));
   const method = spec.method ?? 'POST';
-  const apiPath = spec.apiPath?.trim() || `/api/${slug}`;
-  const coreImport = spec.coreImportPath ?? '../../lib/valdevra-core.ts';
+  const apiPath = escapeSingleQuoted(spec.apiPath?.trim() || `/api/${slug}`);
+  const coreImport = escapeSingleQuoted(spec.coreImportPath ?? '../../lib/valdevra-core.ts');
 
   const apiFile = `import { defineEndpoint, v } from '${coreImport}';
 
@@ -594,30 +693,19 @@ export interface SchemaScaffoldSpec {
 export function generateSchemaScaffold(spec: SchemaScaffoldSpec): GeneratedScaffoldFile[] {
   const slug = toKebabCase(spec.schemaName);
   const pascal = toPascalCase(slug.replace(/-/g, '_'));
-  const coreImport = spec.coreImportPath ?? '../lib/valdevra-core.ts';
-  const normalizedFields =
-    spec.fields && spec.fields.length > 0
-      ? spec.fields.map((f) => ({ ...f, name: sanitizeIdentifier(f.name, 'field') }))
-      : [{ name: 'name', type: 'string' as const, required: true, min: 2 }];
+  const coreImport = escapeSingleQuoted(spec.coreImportPath ?? '../lib/valdevra-core.ts');
+  const normalizedFields = normalizeUniqueFields(
+    spec.fields,
+    [{ name: 'name', type: 'string' as const, required: true, min: 2 }],
+    'field'
+  );
 
   const schemaFields = normalizedFields
     .map((f) => `  ${f.name}: ${fieldToValidatorExpression(f)},`)
     .join('\n');
 
   const tsFields = normalizedFields
-    .map((f) => {
-      const t =
-        f.type === 'number'
-          ? 'number'
-          : f.type === 'boolean'
-          ? 'boolean'
-          : f.type === 'enum'
-          ? (f.enumValues?.length ? f.enumValues : ['active', 'archived'])
-              .map((x) => `'${x.replace(/'/g, '')}'`)
-              .join(' | ')
-          : 'string';
-      return `  ${f.name}${f.required === false ? '?' : ''}: ${t};`;
-    })
+    .map((f) => `  ${f.name}${f.required === false ? '?' : ''}: ${tsTypeForField(f)};`)
     .join('\n');
 
   const sampleFields = normalizedFields
@@ -663,7 +751,7 @@ export function generateMiddlewareScaffold(spec: MiddlewareScaffoldSpec): Genera
   const slug = toKebabCase(spec.middlewareName);
   const camel = toCamelCase(slug.replace(/-/g, '_'));
   const pascal = toPascalCase(slug.replace(/-/g, '_'));
-  const serverImport = spec.coreImportPath ?? '@valdevra/server';
+  const serverImport = escapeSingleQuoted(spec.coreImportPath ?? '@valdevra/server');
 
   const mwFile = `import type { NamedMiddleware } from '${serverImport}';
 
@@ -672,14 +760,33 @@ export interface ${pascal}Options {
   headerValue?: string;
 }
 
+const HEADER_NAME_RE = /^[!#$%&'*+\\-.^_\`|~0-9A-Za-z]+$/;
+const CONTROL_CHAR_RE = /[\\x00-\\x1f\\x7f]/;
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype', 'host']);
+
 export function ${camel}Middleware(options: ${pascal}Options = {}): NamedMiddleware {
-  const headerName = (options.headerName ?? 'x-valdevra-${slug}').toLowerCase();
+  const rawName = options.headerName ?? 'x-valdevra-${slug}';
+  if (typeof rawName !== 'string' || CONTROL_CHAR_RE.test(rawName)) {
+    throw new Error('${camel}Middleware: headerName must not contain control characters');
+  }
+  const headerName = rawName.trim().toLowerCase();
+  if (!headerName || UNSAFE_KEYS.has(headerName) || !HEADER_NAME_RE.test(headerName)) {
+    throw new Error(\`${camel}Middleware: invalid headerName "\${headerName}"\`);
+  }
   const headerValue = options.headerValue ?? 'active';
+  if (typeof headerValue !== 'string' || CONTROL_CHAR_RE.test(headerValue)) {
+    throw new Error('${camel}Middleware: headerValue must not contain control characters');
+  }
 
   return {
     name: '${camel}',
     handler: async (ctx, next) => {
-      ctx.res.headers[headerName] = headerValue;
+      Object.defineProperty(ctx.res.headers, headerName, {
+        value: headerValue,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
       await next();
     },
   };
@@ -722,15 +829,15 @@ export function generateAgentScaffold(spec: AgentScaffoldSpec): GeneratedScaffol
   const slug = toKebabCase(spec.agentName);
   const camel = toCamelCase(slug.replace(/-/g, '_'));
   const pascal = toPascalCase(slug.replace(/-/g, '_'));
-  const modelId = (spec.model ?? 'openai:gpt-4o-mini').replace(/'/g, '');
-  const instruction = (
+  const modelId = escapeSingleQuoted(spec.model ?? 'openai:gpt-4o-mini');
+  const instruction = escapeSingleQuoted(
     spec.instruction ?? `You are ${pascal}, a concise and accurate Valdevra AI agent.`
-  ).replace(/'/g, "\\'");
+  );
   const includeTool = spec.withTool !== false;
-  const aiAgentsImport = spec.aiAgentsImportPath ?? '@valdevra/ai-agents';
-  const aiCoreImport = spec.aiCoreImportPath ?? '@valdevra/ai-core';
-  const aiModelsImport = spec.aiModelsImportPath ?? '@valdevra/ai-models';
-  const coreImport = spec.coreImportPath ?? '@valdevra/core';
+  const aiAgentsImport = escapeSingleQuoted(spec.aiAgentsImportPath ?? '@valdevra/ai-agents');
+  const aiCoreImport = escapeSingleQuoted(spec.aiCoreImportPath ?? '@valdevra/ai-core');
+  const aiModelsImport = escapeSingleQuoted(spec.aiModelsImportPath ?? '@valdevra/ai-models');
+  const coreImport = escapeSingleQuoted(spec.coreImportPath ?? '@valdevra/core');
 
   const agentFile = `import { v } from '${coreImport}';
 import { defineTool } from '${aiCoreImport}';
@@ -823,14 +930,15 @@ export function generateAiToolScaffold(spec: AiToolScaffoldSpec): GeneratedScaff
   const snake = sanitizeIdentifier(slug.replace(/-/g, '_'), 'custom_tool');
   const camel = toCamelCase(snake);
   const pascal = toPascalCase(snake);
-  const aiCoreImport = spec.aiCoreImportPath ?? '@valdevra/ai-core';
-  const coreImport = spec.coreImportPath ?? '@valdevra/core';
-  const description = (spec.description ?? `Execute ${pascal} tool action`).replace(/'/g, "\\'");
+  const aiCoreImport = escapeSingleQuoted(spec.aiCoreImportPath ?? '@valdevra/ai-core');
+  const coreImport = escapeSingleQuoted(spec.coreImportPath ?? '@valdevra/core');
+  const description = escapeSingleQuoted(spec.description ?? `Execute ${pascal} tool action`);
 
-  const normalizedFields =
-    spec.fields && spec.fields.length > 0
-      ? spec.fields.map((f) => ({ ...f, name: sanitizeIdentifier(f.name, 'input') }))
-      : [{ name: 'query', type: 'string' as const, required: true, min: 1 }];
+  const normalizedFields = normalizeUniqueFields(
+    spec.fields,
+    [{ name: 'query', type: 'string' as const, required: true, min: 1 }],
+    'input'
+  );
 
   const schemaFields = normalizedFields
     .map((f) => `    ${f.name}: ${fieldToValidatorExpression(f)},`)
@@ -896,8 +1004,8 @@ export function generateWorkflowScaffold(spec: WorkflowScaffoldSpec): GeneratedS
   const camel = toCamelCase(slug.replace(/-/g, '_'));
   const pascal = toPascalCase(slug.replace(/-/g, '_'));
   const mode = spec.mode ?? 'sequential';
-  const aiAgentsImport = spec.aiAgentsImportPath ?? '@valdevra/ai-agents';
-  const aiModelsImport = spec.aiModelsImportPath ?? '@valdevra/ai-models';
+  const aiAgentsImport = escapeSingleQuoted(spec.aiAgentsImportPath ?? '@valdevra/ai-agents');
+  const aiModelsImport = escapeSingleQuoted(spec.aiModelsImportPath ?? '@valdevra/ai-models');
 
   const body =
     mode === 'parallel'
@@ -1011,9 +1119,9 @@ export function generateEvalScaffold(spec: EvalScaffoldSpec): GeneratedScaffoldF
   const slug = toKebabCase(spec.evalName);
   const camel = toCamelCase(slug.replace(/-/g, '_'));
   const pascal = toPascalCase(slug.replace(/-/g, '_'));
-  const aiEvalsImport = spec.aiEvalsImportPath ?? '@valdevra/ai-evals';
-  const aiAgentsImport = spec.aiAgentsImportPath ?? '@valdevra/ai-agents';
-  const aiModelsImport = spec.aiModelsImportPath ?? '@valdevra/ai-models';
+  const aiEvalsImport = escapeSingleQuoted(spec.aiEvalsImportPath ?? '@valdevra/ai-evals');
+  const aiAgentsImport = escapeSingleQuoted(spec.aiAgentsImportPath ?? '@valdevra/ai-agents');
+  const aiModelsImport = escapeSingleQuoted(spec.aiModelsImportPath ?? '@valdevra/ai-models');
 
   const evalFile = `import {
   defineEvalDataset,
@@ -1083,9 +1191,9 @@ export function generateMcpServerScaffold(spec: McpServerScaffoldSpec): Generate
   const slug = toKebabCase(spec.serverName);
   const camel = toCamelCase(slug.replace(/-/g, '_'));
   const pascal = toPascalCase(slug.replace(/-/g, '_'));
-  const aiProtocolsImport = spec.aiProtocolsImportPath ?? '@valdevra/ai-protocols/mcp';
-  const aiCoreImport = spec.aiCoreImportPath ?? '@valdevra/ai-core';
-  const coreImport = spec.coreImportPath ?? '@valdevra/core';
+  const aiProtocolsImport = escapeSingleQuoted(spec.aiProtocolsImportPath ?? '@valdevra/ai-protocols/mcp');
+  const aiCoreImport = escapeSingleQuoted(spec.aiCoreImportPath ?? '@valdevra/ai-core');
+  const coreImport = escapeSingleQuoted(spec.coreImportPath ?? '@valdevra/core');
 
   const mcpFile = `import { v } from '${coreImport}';
 import { defineTool } from '${aiCoreImport}';
@@ -1145,7 +1253,7 @@ export function generateGraphqlScaffold(spec: GraphqlScaffoldSpec): GeneratedSca
   const slug = toKebabCase(spec.schemaName);
   const camel = toCamelCase(slug.replace(/-/g, '_'));
   const pascal = toPascalCase(slug.replace(/-/g, '_'));
-  const serverImport = spec.serverImportPath ?? '@valdevra/server';
+  const serverImport = escapeSingleQuoted(spec.serverImportPath ?? '@valdevra/server');
 
   const schemaFile = `import {
   createDataLoader,
@@ -1219,7 +1327,7 @@ export interface RscScaffoldSpec {
 export function generateRscScaffold(spec: RscScaffoldSpec): GeneratedScaffoldFile[] {
   const slug = toKebabCase(spec.componentName);
   const pascal = toPascalCase(slug.replace(/-/g, '_'));
-  const serverImport = spec.serverImportPath ?? '@valdevra/server';
+  const serverImport = escapeSingleQuoted(spec.serverImportPath ?? '@valdevra/server');
 
   const rscFile = `import {
   createRscHandler,
@@ -1280,7 +1388,7 @@ export interface ViewScaffoldSpec {
 export function generateViewScaffold(spec: ViewScaffoldSpec): GeneratedScaffoldFile[] {
   const slug = toKebabCase(spec.viewName);
   const pascal = toPascalCase(slug.replace(/-/g, '_'));
-  const coreImport = spec.coreImportPath ?? '@valdevra/core';
+  const coreImport = escapeSingleQuoted(spec.coreImportPath ?? '@valdevra/core');
 
   const viewFile = `import {
   defineComponent,
@@ -1358,27 +1466,26 @@ export interface FormScaffoldSpec {
 export function generateFormScaffold(spec: FormScaffoldSpec): GeneratedScaffoldFile[] {
   const slug = toKebabCase(spec.formName);
   const pascal = toPascalCase(slug.replace(/-/g, '_'));
-  const coreImport = spec.coreImportPath ?? '@valdevra/core';
-  const fields: ScaffoldFieldSpec[] =
-    spec.fields && spec.fields.length > 0
-      ? spec.fields
-      : [
-          { name: 'workspaceName', type: 'string', required: true, min: 2 },
-          { name: 'replicas', type: 'number', required: true, min: 1 },
-        ];
-  const actionUrl = spec.actionUrl ?? `/api/forms/${slug}`;
+  const coreImport = escapeSingleQuoted(spec.coreImportPath ?? '@valdevra/core');
+  const fields = normalizeUniqueFields(
+    spec.fields,
+    [
+      { name: 'workspaceName', type: 'string', required: true, min: 2 },
+      { name: 'replicas', type: 'number', required: true, min: 1 },
+    ],
+    'field'
+  );
+  const actionUrl = escapeSingleQuoted(spec.actionUrl ?? `/api/forms/${slug}`);
 
   const schemaFields = fields
-    .map((f) => `  ${sanitizeIdentifier(f.name, 'field')}: ${fieldToValidatorExpression(f)},`)
+    .map((f) => `  ${f.name}: ${fieldToValidatorExpression(f)},`)
     .join('\n');
 
   const initialDefaults = fields
     .map((f) => {
-      const key = sanitizeIdentifier(f.name, 'field');
-      if (f.type === 'number') return `  ${key}: 1,`;
-      if (f.type === 'boolean') return `  ${key}: true,`;
-      if (f.type === 'enum') return `  ${key}: ${JSON.stringify(f.enumValues?.[0] ?? 'edge')},`;
-      return `  ${key}: '',`;
+      if (f.type === 'number' || f.type === 'enum') return `  ${f.name}: ${sampleValueForField(f)},`;
+      if (f.type === 'boolean') return `  ${f.name}: true,`;
+      return `  ${f.name}: '',`;
     })
     .join('\n');
 
@@ -1390,12 +1497,7 @@ ${schemaFields}
 
 export type ${pascal}Values = {
 ${fields
-  .map((f) => {
-    const key = sanitizeIdentifier(f.name, 'field');
-    const tsType =
-      f.type === 'number' ? 'number' : f.type === 'boolean' ? 'boolean' : 'string';
-    return `  ${key}: ${tsType};`;
-  })
+  .map((f) => `  ${sanitizeIdentifier(f.name, 'field')}${f.required === false ? '?' : ''}: ${tsTypeForField(f)};`)
   .join('\n')}
   tags: Array<{ label: string }>;
 };
@@ -1433,13 +1535,7 @@ test('${pascal} form validates fields, manages arrays, and submits cleanly', asy
   assert.equal(tags.fields.get().length, 2);
 
   const firstField = form.register(${JSON.stringify(sanitizeIdentifier(fields[0].name, 'field'))});
-  ${
-    fields[0].type === 'number'
-      ? 'firstField.onInput(5);'
-      : fields[0].type === 'boolean'
-        ? 'firstField.onInput(true);'
-        : "firstField.onInput('valdevra-app');"
-  }
+  firstField.onInput(${sampleValueForField(fields[0])});
 
   const res = await form.handleSubmit();
   assert.equal(res.ok, true);
@@ -1464,28 +1560,30 @@ export function generateI18nScaffold(spec: I18nScaffoldSpec): GeneratedScaffoldF
   const slug = toKebabCase(spec.catalogName);
   const pascal = toPascalCase(slug.replace(/-/g, '_'));
   const camel = toCamelCase(slug.replace(/-/g, '_'));
-  const coreImport = spec.coreImportPath ?? '@valdevra/core';
+  const coreImport = escapeSingleQuoted(spec.coreImportPath ?? '@valdevra/core');
   const locales =
     spec.locales && spec.locales.length > 0
       ? Array.from(new Set(spec.locales.map((l) => l.trim()).filter(Boolean)))
       : ['en', 'es', 'ar'];
   const defaultLocale = locales[0] ?? 'en';
+  const safeDefaultLocale = escapeSingleQuoted(defaultLocale);
 
   const localeEntries = locales
     .map((loc) => {
+      const safeLoc = escapeSingleQuoted(loc);
       if (loc.startsWith('es')) {
-        return `    '${loc}': {
+        return `    '${safeLoc}': {
       hero: { title: 'Bienvenido a {{app}}', subtitle: 'Listo para borde y Node.js' },
       deployments: { zero: 'Sin despliegues', one: '1 despliegue activo', other: '{{count}} despliegues activos' },
     },`;
       }
       if (loc.startsWith('ar')) {
-        return `    '${loc}': {
+        return `    '${safeLoc}': {
       hero: { title: 'مرحباً بك في {{app}}', subtitle: 'جاهز للعمل بسرعة عالية' },
       deployments: { zero: 'لا توجد عمليات نشر', one: 'عملية نشر واحدة', two: 'عمليتا نشر', few: '{{count}} عمليات نشر', many: '{{count}} عملية نشر', other: '{{count}} نشر' },
     },`;
       }
-      return `    '${loc}': {
+      return `    '${safeLoc}': {
       hero: { title: 'Welcome to {{app}}', subtitle: 'Built for Edge and Node.js' },
       deployments: { zero: 'No deployments', one: '1 active deployment', other: '{{count}} active deployments' },
     },`;
@@ -1494,9 +1592,9 @@ export function generateI18nScaffold(spec: I18nScaffoldSpec): GeneratedScaffoldF
 
   const catalogFile = `import { createI18n, detectLocaleFromRequest } from '${coreImport}';
 
-export function create${pascal}I18n(initialLocale = '${defaultLocale}') {
+export function create${pascal}I18n(initialLocale = '${safeDefaultLocale}') {
   return createI18n({
-    defaultLocale: '${defaultLocale}',
+    defaultLocale: '${safeDefaultLocale}',
     initialLocale,
     supportedLocales: ${JSON.stringify(locales)},
     messages: {
@@ -1508,10 +1606,22 @@ ${localeEntries}
 export function negotiate${pascal}Locale(requestOrHeaders: Parameters<typeof detectLocaleFromRequest>[0]) {
   return detectLocaleFromRequest(requestOrHeaders, {
     supportedLocales: ${JSON.stringify(locales)},
-    defaultLocale: '${defaultLocale}',
+    defaultLocale: '${safeDefaultLocale}',
   });
 }
 `;
+
+  const expectedGreeting = defaultLocale.startsWith('es')
+    ? 'Bienvenido a Valdevra'
+    : defaultLocale.startsWith('ar')
+      ? 'مرحباً بك في Valdevra'
+      : 'Welcome to Valdevra';
+  const expectedPlural = defaultLocale.startsWith('es')
+    ? '3 despliegues activos'
+    : defaultLocale.startsWith('ar')
+      ? '3 عمليات نشر'
+      : '3 active deployments';
+  const expectedDir = /^(?:ar|he|fa|ur)(?:[-_]|$)/i.test(defaultLocale) ? 'rtl' : 'ltr';
 
   const testFile = `import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -1519,14 +1629,14 @@ import { create${pascal}I18n, negotiate${pascal}Locale } from '../i18n/${slug}.i
 
 test('${pascal} i18n translates, pluralizes, detects RTL, and validates catalog parity', () => {
   const ${camel} = create${pascal}I18n();
-  assert.equal(${camel}.t('hero.title', { app: 'Valdevra' }), 'Welcome to Valdevra');
-  assert.equal(${camel}.t('deployments', { count: 3 }), '3 active deployments');
-  assert.equal(${camel}.direction.get(), 'ltr');
+  assert.equal(${camel}.t('hero.title', { app: 'Valdevra' }), '${expectedGreeting}');
+  assert.equal(${camel}.t('deployments', { count: 3 }), '${expectedPlural}');
+  assert.equal(${camel}.direction.get(), '${expectedDir}');
 
   const audit = ${camel}.validateCatalogCompleteness();
-  assert.equal(audit.defaultLocale, '${defaultLocale}');
+  assert.equal(audit.defaultLocale, '${safeDefaultLocale}');
 
-  const neg = negotiate${pascal}Locale({ headers: { 'accept-language': '${locales[locales.length - 1] ?? defaultLocale};q=0.9,en;q=0.5' } });
+  const neg = negotiate${pascal}Locale({ headers: { 'accept-language': '${escapeSingleQuoted(locales[locales.length - 1] ?? defaultLocale)};q=0.9,en;q=0.5' } });
   assert.ok(neg.locale.length > 0);
 });
 `;
@@ -1537,3 +1647,85 @@ test('${pascal} i18n translates, pluralizes, detects RTL, and validates catalog 
   ];
 }
 
+export interface ModuleScaffoldSpec {
+  moduleName: string;
+  version?: string;
+  dependencies?: readonly string[];
+  coreImportPath?: string;
+}
+
+export function generateModuleScaffold(spec: ModuleScaffoldSpec): GeneratedScaffoldFile[] {
+  const slug = toKebabCase(spec.moduleName);
+  const camel = toCamelCase(slug.replace(/-/g, '_'));
+  const pascal = toPascalCase(slug.replace(/-/g, '_'));
+  const coreImport = escapeSingleQuoted(spec.coreImportPath ?? '@valdevra/core');
+  const version = escapeSingleQuoted(spec.version ?? '1.0.0');
+  const dependencies = (spec.dependencies ?? [])
+    .map((d) => d.trim())
+    .filter(Boolean);
+  const depsArrayLiteral = dependencies.map((d) => `'${escapeSingleQuoted(d)}'`).join(', ');
+
+  const moduleFile = `import { createToken, defineModule } from '${coreImport}';
+
+export interface ${pascal}Service {
+  readonly moduleId: string;
+  readonly startedAt: string;
+  status(): { moduleId: string; healthy: boolean; startedAt: string };
+}
+
+export const ${pascal}ServiceToken = createToken<${pascal}Service>('${slug}:service');
+
+export const ${camel}Module = defineModule({
+  id: '${slug}',
+  version: '${version}',
+  sdkVersion: '^1.0.0',${
+    dependencies.length > 0 ? `\n  dependencies: [${depsArrayLiteral}],` : ''
+  }
+  provides: [${pascal}ServiceToken],
+  onInit(ctx) {
+    const startedAt = new Date().toISOString();
+    ctx.container.registerValue(${pascal}ServiceToken, {
+      moduleId: '${slug}',
+      startedAt,
+      status: () => ({ moduleId: '${slug}', healthy: true, startedAt }),
+    });
+    ctx.registerCapability('module:${slug}', { version: '${version}', provider: '${slug}' });
+  },
+  onReady(ctx) {
+    ctx.logger.info('Module ready', { moduleId: '${slug}', version: '${version}' });
+  },
+  onDestroy(ctx) {
+    ctx.logger.info('Module stopped', { moduleId: '${slug}' });
+  },
+});
+`;
+
+  const testFile = `import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createValdevraApp${dependencies.length > 0 ? ', defineModule' : ''} } from '${coreImport}';
+import { ${camel}Module, ${pascal}ServiceToken } from '../modules/${slug}.module.ts';
+
+test('${pascal} module registers capability, service token & lifecycle', async () => {
+  const app = createValdevraApp({ config: { appName: '${slug}-test' } });${
+    dependencies.length > 0
+      ? `\n  for (const depId of [${depsArrayLiteral}]) {\n    app.registerModule(defineModule({ id: depId, version: '1.0.0' }));\n  }`
+      : ''
+  }
+  app.registerModule(${camel}Module);
+
+  const diag = await app.start();
+  assert.equal(diag.phase, 'ready');
+  assert.equal(app.hasCapability('module:${slug}'), true);
+
+  const service = app.container.resolve(${pascal}ServiceToken);
+  assert.equal(service.status().healthy, true);
+
+  await app.stop();
+});
+`;
+
+  return [
+    { path: `src/modules/${slug}.module.ts`, title: 'VWF Module Definition', content: moduleFile },
+    { path: `src/tests/${slug}.module.test.ts`, title: 'Module Lifecycle Test', content: testFile },
+  ];
+}

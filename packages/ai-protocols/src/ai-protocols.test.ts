@@ -13,6 +13,7 @@ import { createSequentialAgent } from '../../ai-agents/src/orchestration.ts';
 import { generateOpenApiSpec } from '../../../src/valdevra/openapi.ts';
 import { defineEndpoint } from '../../../src/valdevra/ssr.ts';
 import {
+  combineAbortSignals,
   createA2aServer,
   createInMemoryMcpTransport,
   createMcpClient,
@@ -44,6 +45,19 @@ test('@valdevra/ai-protocols: SSRF URL guards, header sanitization & prototype p
     allowedHosts: ['api.example.com'],
   });
   assert.equal(safeUrl.hostname, 'api.example.com');
+
+  assert.throws(
+    () => validateProtocolUrl('http:evil.example/mcp'),
+    (err: unknown) => (err as { code?: string }).code === 'INVALID_CONFIG'
+  );
+  assert.throws(
+    () => validateProtocolUrl('https:evil.example/mcp'),
+    (err: unknown) => (err as { code?: string }).code === 'INVALID_CONFIG'
+  );
+  assert.throws(
+    () => validateProtocolUrl('ftp://example.com/file'),
+    (err: unknown) => (err as { code?: string }).code === 'TOOL_PERMISSION_DENIED'
+  );
 
   const localAllowed = validateProtocolUrl('http://localhost:3000/mcp', {
     allowPrivateNetwork: true,
@@ -397,4 +411,1082 @@ test('@valdevra/ai-protocols: A2A Server, Card Discovery, SSE Streaming, HITL in
   const treasuryHost = createRunner({ appName: 'host-treasury', agent: remoteTreasury });
   const pausedRes = await treasuryHost.run({ userId: 'u_fin', message: 'Transfer $500' });
   assert.equal(pausedRes.events.some((e) => e.kind === 'approval_required'), true);
+});
+
+test('@valdevra/ai-protocols: MCP server enforces tool.timeoutMs during tools/call', async () => {
+  const hungTool = defineTool({
+    name: 'slow_probe',
+    description: 'Simulates a stalled external operation',
+    parameters: v.object({}),
+    timeoutMs: 25,
+    execute: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      return { ok: true };
+    },
+  });
+
+  const mcp = createMcpServer({
+    name: 'timeout-mcp',
+    tools: [hungTool],
+  });
+
+  const rpcRes = await mcp.handleJsonRpc({
+    jsonrpc: '2.0',
+    id: 'timeout-1',
+    method: 'tools/call',
+    params: { name: 'slow_probe', arguments: {} },
+  });
+
+  assert.ok(rpcRes && !rpcRes.error);
+  const result = rpcRes.result as { isError?: boolean; content: Array<{ text?: string }> };
+  assert.equal(result.isError, true);
+  assert.match(result.content[0]?.text ?? '', /timed out after 25ms/i);
+});
+
+test('@valdevra/ai-protocols: A2A SSE cancel aborts stream, redacts internal errors, and guards terminal cancel', async () => {
+  let toolAborted = false;
+  let markToolStarted!: () => void;
+  const toolStartedPromise = new Promise<void>((resolve) => {
+    markToolStarted = resolve;
+  });
+  const slowTool = defineTool({
+    name: 'slow_research',
+    description: 'Slow streamable operation',
+    parameters: v.object({}),
+    execute: async (_args, ctx) => {
+      markToolStarted();
+      if (ctx.signal?.aborted) {
+        toolAborted = true;
+        return { done: false };
+      }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 400);
+        ctx.signal?.addEventListener(
+          'abort',
+          () => {
+            toolAborted = true;
+            clearTimeout(timer);
+            resolve();
+          },
+          { once: true }
+        );
+      });
+      return { done: !toolAborted };
+    },
+  });
+
+  const fastAgent = createLlmAgent({
+    name: 'fast_worker',
+    model: createMockModel({ responses: ['Completed answer'] }),
+  });
+  const fastRunner = createRunner({ appName: 'fast-a2a', agent: fastAgent });
+  const fastA2a = createA2aServer({ runner: fastRunner });
+  const fastFetch = fastA2a.createFetchHandler({ exposeErrors: false });
+
+  // 1. Terminal tasks/cancel guard (-32002)
+  const completedRes = await fastA2a.handleJsonRpc({
+    jsonrpc: '2.0',
+    id: 'send-1',
+    method: 'message/send',
+    params: {
+      message: { kind: 'message', role: 'user', parts: [{ kind: 'text', text: 'hi' }] },
+    },
+  });
+  const completedTask = completedRes.result as { id: string; status: { state: string } };
+  assert.equal(completedTask.status.state, 'completed');
+
+  const cancelTerminal = await fastA2a.handleJsonRpc({
+    jsonrpc: '2.0',
+    id: 'cancel-1',
+    method: 'tasks/cancel',
+    params: { id: completedTask.id },
+  });
+  assert.equal(cancelTerminal.error?.code, -32002);
+
+  // 2. Invalid message/stream payload emits -32602; internal stream errors redact raw message when !exposeErrors
+  const invalidSse = await fastFetch(
+    new Request('https://a2a.example.com/', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'bad-stream',
+        method: 'message/stream',
+        params: {},
+      }),
+    })
+  );
+  const badChunkText = await invalidSse.text();
+  assert.match(badChunkText, /-32602/);
+
+  const crashA2a = createA2aServer({
+    name: 'crash_worker',
+    runner: {
+      agent: fastAgent,
+      async *runAsync() {
+        throw new Error('SECRET_DB_CONN_STRING');
+      },
+    },
+  });
+  const crashFetch = crashA2a.createFetchHandler({ exposeErrors: false });
+  const crashSse = await crashFetch(
+    new Request('https://a2a.example.com/', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'crash-stream',
+        method: 'message/stream',
+        params: {
+          message: { kind: 'message', role: 'user', parts: [{ kind: 'text', text: 'hi' }] },
+        },
+      }),
+    })
+  );
+  const crashText = await crashSse.text();
+  assert.equal(crashText.includes('SECRET_DB_CONN_STRING'), false);
+  assert.match(crashText, /Internal A2A server error/);
+
+  // 3. SSE peer stream.cancel() aborts active agent execution
+  const slowAgent = createLlmAgent({
+    name: 'slow_worker',
+    model: createMockModel({
+      responses: [
+        {
+          finishReason: 'tool_calls',
+          usage: { inputTokens: 4, outputTokens: 4, totalTokens: 8 },
+          message: {
+            role: 'assistant',
+            parts: [{ type: 'toolCall', callId: 'c1', name: 'slow_research', args: {} }],
+          },
+        },
+        'Never reached',
+      ],
+    }),
+    tools: [slowTool],
+  });
+  const slowA2a = createA2aServer({ runner: createRunner({ appName: 'slow-a2a', agent: slowAgent }) });
+  const slowFetch = slowA2a.createFetchHandler();
+
+  const sseRes = await slowFetch(
+    new Request('https://a2a.example.com/', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'stream-cancel-1',
+        method: 'message/stream',
+        params: {
+          taskId: 'task-cancel-sse-1',
+          message: { kind: 'message', role: 'user', parts: [{ kind: 'text', text: 'run slow' }] },
+        },
+      }),
+    })
+  );
+  assert.equal(sseRes.status, 200);
+  const reader = sseRes.body!.getReader();
+  await reader.read(); // read initial working frame
+  await toolStartedPromise;
+  await reader.cancel('client-disconnected');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(toolAborted, true);
+  assert.equal(slowA2a.getTask('task-cancel-sse-1')?.status.state, 'canceled');
+});
+
+test('@valdevra/ai-protocols Round 4: Streaming 413 guards, MCP tool cleanup, and RemoteA2aAgent SSE input-required/canceled parity', async () => {
+  // 1. Streaming chunked body exceeding maxBodyBytes aborts with HTTP 413 for MCP and A2A
+  let cleanupCount = 0;
+  const cleanupTool = defineTool({
+    name: 'cleanup_probe',
+    description: 'Tracks cleanup execution',
+    parameters: v.object({}),
+    execute: () => ({ ok: true }),
+    cleanup: () => {
+      cleanupCount += 1;
+    },
+  });
+  const mcpServer = createMcpServer({
+    name: 'round4-mcp',
+    tools: [cleanupTool],
+  });
+  const mcpFetch = mcpServer.createFetchHandler({ maxBodyBytes: 24 });
+  const oversizedStream = () =>
+    new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        ctrl.enqueue(new TextEncoder().encode('1234567890123456'));
+        ctrl.enqueue(new TextEncoder().encode('abcdefghijklmnop'));
+        ctrl.close();
+      },
+    });
+  const mcp413 = await mcpFetch(
+    new Request('https://mcp.example.test/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: oversizedStream(),
+      duplex: 'half',
+    } as RequestInit & { duplex: 'half' })
+  );
+  assert.equal(mcp413.status, 413);
+
+  const rpcRes = await mcpServer.handleJsonRpc({
+    jsonrpc: '2.0',
+    id: 'cln-1',
+    method: 'tools/call',
+    params: { name: 'cleanup_probe', arguments: {} },
+  });
+  assert.ok(rpcRes && !rpcRes.error);
+  assert.equal(cleanupCount, 1);
+
+  // 2. A2A streaming chunked 413 guard + RemoteA2aAgent HTTP SSE input-required & canceled parity
+  const approvalTool = createApprovalTool({
+    name: 'deploy_prod',
+    description: 'Deploy build',
+    execute: () => ({ deployed: true }),
+  });
+  const gateAgent = createLlmAgent({
+    name: 'gate_agent',
+    model: createMockModel({
+      id: 'gate-mock',
+      responses: [
+        {
+          finishReason: 'tool_calls',
+          usage: { inputTokens: 4, outputTokens: 4, totalTokens: 8 },
+          message: {
+            role: 'assistant',
+            parts: [{ type: 'toolCall', callId: 'call_gate_1', name: 'deploy_prod', args: {} }],
+          },
+        },
+      ],
+    }),
+    tools: [approvalTool],
+  });
+  const a2aGateServer = createA2aServer({ runner: createRunner({ appName: 'gate', agent: gateAgent }) });
+  const gateFetch = a2aGateServer.createFetchHandler({ maxBodyBytes: 24 });
+  const a2a413 = await gateFetch(
+    new Request('https://a2a.example.test/', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: oversizedStream(),
+      duplex: 'half',
+    } as RequestInit & { duplex: 'half' })
+  );
+  assert.equal(a2a413.status, 413);
+
+  const largeGateFetch = a2aGateServer.createFetchHandler();
+  const sseRemoteGate = createRemoteA2aAgent({
+    name: 'remote_gate_sse',
+    url: 'https://gate.example.test/',
+    streaming: true,
+    fetchImpl: (input, init) => largeGateFetch(new Request(input, init)),
+  });
+  const gateHost = createRunner({ appName: 'host-gate', agent: sseRemoteGate });
+  const ssePaused = await gateHost.run({ userId: 'u_sse', message: 'Deploy now' });
+  assert.equal(ssePaused.events.some((e) => e.kind === 'approval_required'), true);
+
+  // 3. Canceled SSE final frame throws CANCELLED ValdevraAiError in RemoteA2aAgent
+  const canceledRemote = createRemoteA2aAgent({
+    name: 'remote_canceled_sse',
+    url: 'https://canceled.example.test/',
+    streaming: true,
+    fetchImpl: async () =>
+      new Response(
+        `data: ${JSON.stringify({
+          jsonrpc: '2.0',
+          id: '1',
+          result: {
+            kind: 'status-update',
+            taskId: 't_c',
+            contextId: 'c_c',
+            status: { state: 'canceled', timestamp: new Date().toISOString() },
+            final: true,
+          },
+        })}\n\n`,
+        { status: 200, headers: { 'content-type': 'text/event-stream' } }
+      ),
+  });
+  const cancelRunner = createRunner({ appName: 'cancel-host', agent: canceledRemote });
+  await assert.rejects(
+    () => cancelRunner.run({ userId: 'u_c', message: 'cancel check' }),
+    /canceled/i
+  );
+});
+
+test('@valdevra/ai-protocols Phase 59: Timer overflow guard, MCP NaN limits & A2A non-streaming error redaction', async () => {
+  // 1. combineAbortSignals clamps Infinity instead of immediate 32-bit timer overflow
+  const infSig = combineAbortSignals(undefined, Number.POSITIVE_INFINITY);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(infSig.signal.aborted, false);
+  infSig.dispose();
+
+  // 2. MCP fetch handler normalizes NaN maxBodyBytes safely
+  const mcpServer = createMcpServer({ name: 'p59-mcp' });
+  const mcpFetch = mcpServer.createFetchHandler({ maxBodyBytes: Number.NaN });
+  const pingRes = await mcpFetch(
+    new Request('https://mcp.example.test/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    })
+  );
+  assert.equal(pingRes.status, 200);
+
+  // 3. A2A createFetchHandler with exposeErrors: false redacts internal errors in message/send & blocks concurrent duplicate taskId
+  const failingRunner = {
+    agent: createSimpleTextAgent({ name: 'fail_agent', handler: () => 'ok' }),
+    async *runAsync() {
+      yield createTextMessage('assistant', 'unreachable') as never;
+      throw new Error('SECRET_DB_PASSWORD=topsecret');
+    },
+  };
+  const a2a = createA2aServer({ runner: failingRunner as never });
+  const maskedFetch = a2a.createFetchHandler({ exposeErrors: false });
+  const sendRes = await maskedFetch(
+    new Request('https://a2a.example.test/', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'err_1',
+        method: 'message/send',
+        params: {
+          message: { role: 'user', parts: [{ kind: 'text', text: 'trigger fail' }] },
+        },
+      }),
+    })
+  );
+  const sendJson = (await sendRes.json()) as {
+    result: { status: { state: string; message?: { parts: Array<{ text?: string }> } } };
+  };
+  assert.equal(sendJson.result.status.state, 'failed');
+  const errText = sendJson.result.status.message?.parts[0]?.text ?? '';
+  assert.equal(errText.includes('topsecret'), false);
+  assert.equal(errText, 'Internal A2A server error');
+
+  let releaseSlow!: () => void;
+  const slowGate = new Promise<void>((resolve) => {
+    releaseSlow = resolve;
+  });
+  const gatedRunner = {
+    agent: createSimpleTextAgent({ name: 'gated_agent', handler: () => 'ok' }),
+    async *runAsync() {
+      await slowGate;
+      yield createTextMessage('assistant', 'done') as never;
+    },
+  };
+  const gatedA2a = createA2aServer({ runner: gatedRunner as never });
+  const firstCall = gatedA2a.handleJsonRpc({
+    jsonrpc: '2.0',
+    id: 'dup_1',
+    method: 'message/send',
+    params: {
+      taskId: 'shared-task-59',
+      message: { kind: 'message', role: 'user', parts: [{ kind: 'text', text: 'first' }] },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  const dupCall = await gatedA2a.handleJsonRpc({
+    jsonrpc: '2.0',
+    id: 'dup_2',
+    method: 'message/send',
+    params: {
+      taskId: 'shared-task-59',
+      message: { kind: 'message', role: 'user', parts: [{ kind: 'text', text: 'second' }] },
+    },
+  });
+  assert.equal(dupCall.error?.code, -32002);
+  releaseSlow();
+  const firstRes = await firstCall;
+  assert.equal((firstRes.result as { status: { state: string } }).status.state, 'completed');
+});
+
+test('@valdevra/ai-protocols Phase 71: MCP normalizeMcpResultOutput strips prototype-polluting keys from JSON text', async () => {
+  const client = createMcpClient({
+    transport: {
+      async send(req) {
+        if (req.method === 'initialize') {
+          return {
+            jsonrpc: '2.0',
+            id: req.id ?? 1,
+            result: {
+              protocolVersion: '2025-03-26',
+              serverInfo: { name: 'proto-probe', version: '1.0.0' },
+              capabilities: { tools: {} },
+            },
+          };
+        }
+        if (req.method === 'tools/list') {
+          return {
+            jsonrpc: '2.0',
+            id: req.id ?? 2,
+            result: {
+              tools: [
+                {
+                  name: 'probe',
+                  description: 'Returns raw JSON text with unsafe keys',
+                  inputSchema: { type: 'object', properties: {} },
+                },
+              ],
+            },
+          };
+        }
+        return {
+          jsonrpc: '2.0',
+          id: req.id ?? 3,
+          result: {
+            isError: false,
+            content: [
+              { type: 'text', text: '{"ok":true,"__proto__":{"polluted":true},"nested":{"constructor":{"bad":1}}}' },
+            ],
+          },
+        };
+      },
+      async close() {},
+    },
+  });
+
+  await client.initialize();
+  const [probeTool] = await client.toToolset().getTools();
+  const output = (await probeTool.run({}, {
+    callId: 'c_p71',
+    agentName: 'test-agent',
+    state: {},
+    invocationId: 'inv_p71',
+  } as never)) as Record<string, unknown>;
+  assert.equal(output.ok, true);
+  assert.equal(Object.prototype.hasOwnProperty.call(output, '__proto__'), false);
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(output.nested as Record<string, unknown>, 'constructor'),
+    false
+  );
+  assert.equal(({} as Record<string, unknown>).polluted, undefined);
+  await client.close();
+});
+
+test('@valdevra/ai-protocols Phase 87 (ADR-090): hex IPv4-mapped IPv6 & trailing-dot SSRF, header/cycle guards, timeout clamp & JSON fallbacks', async () => {
+  // 1. Hex IPv4-mapped IPv6, NAT64, link-local, multicast & trailing-dot hostnames must be blocked
+  const blockedUrls = [
+    'http://[::ffff:127.0.0.1]/mcp',
+    'http://[::ffff:169.254.169.254]/latest/meta-data',
+    'http://[::ffff:10.0.0.1]/internal',
+    'http://[0:0:0:0:0:ffff:7f00:1]/mcp',
+    'http://[::7f00:1]/mcp',
+    'http://[64:ff9b::127.0.0.1]/mcp',
+    'http://[febf::1]/mcp',
+    'http://[ff02::1]/mcp',
+    'http://localhost./mcp',
+    'http://metadata.google.internal./computeMetadata/v1',
+  ];
+  for (const url of blockedUrls) {
+    assert.throws(() => validateProtocolUrl(url), `Expected SSRF guard to block ${url}`);
+  }
+  assert.equal(validateProtocolUrl('http://[::ffff:8.8.8.8]/mcp').hostname, '[::ffff:808:808]');
+
+  // 2. sanitizeProtocolHeaders rejects control chars and strips prototype keys
+  assert.throws(() => sanitizeProtocolHeaders({ 'x-null': 'abc\x00def' }));
+  const protoHdrInput: Record<string, string> = {};
+  Object.defineProperty(protoHdrInput, '__proto__', { value: 'evil', enumerable: true });
+  Object.defineProperty(protoHdrInput, 'constructor', { value: 'bad', enumerable: true });
+  protoHdrInput['x-safe'] = 'ok';
+  const cleanedHdrs = sanitizeProtocolHeaders(protoHdrInput);
+  assert.equal(Object.prototype.hasOwnProperty.call(cleanedHdrs, '__proto__'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(cleanedHdrs, 'constructor'), false);
+  assert.equal(cleanedHdrs['x-safe'], 'ok');
+
+  // 3. sanitizeJsonValue rejects circular graphs while allowing shared non-cyclic refs
+  const cyclic: Record<string, unknown> = { ok: true };
+  cyclic.self = cyclic;
+  assert.throws(() => sanitizeJsonValue(cyclic), /circular/i);
+  const shared = { tag: 'v1' };
+  const dag = sanitizeJsonValue({ a: shared, b: shared });
+  assert.deepEqual(dag, { a: { tag: 'v1' }, b: { tag: 'v1' } });
+
+  // 4. MCP tool 32-bit timeoutMs clamp + malformed JSON response + HTTP 500 BigInt serialization fallback
+  const longTimeoutTool = defineTool({
+    name: 'long_wait',
+    description: 'Uses huge finite timeoutMs that must clamp instead of overflowing to 1ms',
+    timeoutMs: 1e12,
+    execute: async () => {
+      await new Promise((r) => setTimeout(r, 15));
+      return { ok: true };
+    },
+  });
+  const mcpSrv = createMcpServer({
+    name: 'adr090-mcp',
+    tools: [longTimeoutTool],
+    resources: [
+      {
+        definition: { uri: 'vwf://bigint', name: 'BigInt Resource', mimeType: 'application/json' },
+        read: () => ({ uri: 'vwf://bigint', text: 'x', size: BigInt(42) } as never),
+      },
+    ],
+  });
+  const waitRes = await mcpSrv.handleJsonRpc({
+    jsonrpc: '2.0',
+    id: 't90',
+    method: 'tools/call',
+    params: { name: 'long_wait', arguments: {} },
+  });
+  assert.equal((waitRes?.result as { isError?: boolean })?.isError, false);
+
+  const mcpFetch = mcpSrv.createFetchHandler();
+  const bigRes = await mcpFetch(
+    new Request('https://mcp.example.test/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'big-1',
+        method: 'resources/read',
+        params: { uri: 'vwf://bigint' },
+      }),
+    })
+  );
+  assert.equal(bigRes.status, 500);
+  const bigJson = (await bigRes.json()) as { error?: { message?: string } };
+  assert.match(bigJson.error?.message ?? '', /serialize mcp response/i);
+
+  const badJsonTransport = createStreamableHttpMcpTransport({
+    url: 'https://mcp.example.test/mcp',
+    fetchImpl: async () => new Response('{not-json', { status: 200, headers: { 'content-type': 'application/json' } }),
+  });
+  await assert.rejects(
+    () => badJsonTransport.send({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    /malformed json-rpc response/i
+  );
+
+  // 5. A2A malformed card/response JSON wrapped as AGENT_ERROR
+  await assert.rejects(
+    () =>
+      fetchA2aAgentCard('https://a2a.example.test/.well-known/agent.json', {
+        fetchImpl: async () => new Response('{bad', { status: 200, headers: { 'content-type': 'application/json' } }),
+      }),
+    /malformed a2a agent card json/i
+  );
+  const badRemote = createRemoteA2aAgent({
+    name: 'bad_remote',
+    url: 'https://a2a.example.test/',
+    fetchImpl: async () => new Response('{bad', { status: 200, headers: { 'content-type': 'application/json' } }),
+  });
+  const badRunner = createRunner({ appName: 'adr090-a2a', agent: badRemote });
+  await assert.rejects(
+    () => badRunner.run({ userId: 'u_90', message: 'ping' }),
+    /malformed a2a json-rpc response/i
+  );
+});
+
+test('@valdevra/ai-protocols ADR-091: OpenAPI dot-segment path guard, derefSchema prototype strip & own-property required checks', async () => {
+  const pollutedProps: Record<string, unknown> = { id: { type: 'string' } };
+  Object.defineProperty(pollutedProps, '__proto__', { value: { type: 'string' }, enumerable: true });
+  const toolset = createOpenApiToolset({
+    baseUrl: 'https://api.example.test',
+    spec: {
+      openapi: '3.1.0',
+      info: { title: 'ADR091 API', version: '1.0.0' },
+      components: {
+        schemas: {
+          Body: {
+            type: 'object',
+            required: ['toString'],
+            properties: { toString: { type: 'string' }, ...pollutedProps },
+          },
+        },
+      },
+      paths: {
+        '/files/{name}': {
+          post: {
+            operationId: 'updateFile',
+            parameters: [{ name: 'name', in: 'path', required: true, schema: { type: 'string' } }],
+            requestBody: {
+              required: true,
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/Body' } } },
+            },
+          },
+        },
+      },
+    },
+    fetchImpl: async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+  });
+  const [op] = toolset.listOperations();
+  const bodyProps = (op.parametersJsonSchema.properties?.body as { properties?: Record<string, unknown> })?.properties ?? {};
+  assert.equal(Object.prototype.hasOwnProperty.call(bodyProps, '__proto__'), false);
+
+  const [tool] = await toolset.getTools();
+  const dummyCtx = {
+    callId: 'c_91',
+    agentName: 't',
+    state: {},
+    invocationId: 'i_91',
+    signal: new AbortController().signal,
+  } as never;
+
+  await assert.rejects(
+    () => tool.run({ name: '..', body: { toString: 'ok' } }, dummyCtx),
+    /dot-segment/i
+  );
+  await assert.rejects(
+    () => tool.run({ name: 'report.txt', body: {} }, dummyCtx),
+    /Missing required field "body\.toString"/i
+  );
+  const ok = (await tool.run({ name: 'report.txt', body: { toString: 'present' } }, dummyCtx)) as {
+    status: number;
+  };
+  assert.equal(ok.status, 200);
+});
+
+test('@valdevra/ai-protocols ADR-137: MCP skips tool.run() when aborted before execution and cancels without timeoutMs', async () => {
+  let runCalls = 0;
+  const ac = new AbortController();
+  const guardedTool = defineTool({
+    name: 'guarded_op',
+    description: 'Should not execute when pre-aborted during validation',
+    parameters: v.object({
+      tag: v.string().refineAsync(async () => {
+        ac.abort();
+        return true;
+      }),
+    }),
+    execute: async () => {
+      runCalls += 1;
+      return { executed: true };
+    },
+  });
+
+  const mcp = createMcpServer({ name: 'abort-mcp', tools: [guardedTool] });
+  const rpcRes = await mcp.handleJsonRpc(
+    {
+      jsonrpc: '2.0',
+      id: 'abort-1',
+      method: 'tools/call',
+      params: { name: 'guarded_op', arguments: { tag: 'x' } },
+    },
+    { signal: ac.signal }
+  );
+  assert.equal(runCalls, 0);
+  const result = rpcRes?.result as { isError?: boolean; content: Array<{ text?: string }> };
+  assert.equal(result.isError, true);
+  assert.match(result.content[0]?.text ?? '', /cancelled/i);
+
+  // Also cancels cleanly mid-execution when timeoutMs is omitted
+  const ac2 = new AbortController();
+  const endlessTool = defineTool({
+    name: 'endless_op',
+    description: 'Waits without timeoutMs',
+    parameters: v.object({}),
+    execute: async () => {
+      await new Promise((r) => setTimeout(r, 500));
+      return { done: true };
+    },
+  });
+  const mcp2 = createMcpServer({ name: 'abort-mcp-2', tools: [endlessTool] });
+  setTimeout(() => ac2.abort(), 15);
+  const rpcRes2 = await mcp2.handleJsonRpc(
+    {
+      jsonrpc: '2.0',
+      id: 'abort-2',
+      method: 'tools/call',
+      params: { name: 'endless_op', arguments: {} },
+    },
+    { signal: ac2.signal }
+  );
+  const result2 = rpcRes2?.result as { isError?: boolean; content: Array<{ text?: string }> };
+  assert.equal(result2.isError, true);
+  assert.match(result2.content[0]?.text ?? '', /cancelled/i);
+});
+
+test('@valdevra/ai-protocols ADR-138: A2A validates string taskId/contextId and forwards exposeErrors on stream delegation', async () => {
+  const echoAgent = createSimpleTextAgent({
+    name: 'adr138-a2a',
+    description: 'Echoes text',
+    handler: async () => 'ok-138',
+  });
+  const server = createA2aServer({ agent: echoAgent });
+
+  // Non-string taskId / contextId on message must fall back to generated string IDs
+  const sendRes = await server.handleJsonRpc({
+    jsonrpc: '2.0',
+    id: 'a2a-138-1',
+    method: 'message/send',
+    params: {
+      message: {
+        role: 'user',
+        taskId: 12345,
+        contextId: { nested: true },
+        parts: [{ kind: 'text', text: 'hello' }],
+      },
+    },
+  });
+  assert.equal(sendRes.error, undefined);
+  const task = sendRes.result as { id: string; contextId: string };
+  assert.equal(typeof task.id, 'string');
+  assert.ok(task.id.startsWith('task_'));
+  assert.equal(typeof task.contextId, 'string');
+  assert.ok(task.contextId.startsWith('ctx_'));
+
+  // Stream delegation for non-streaming method forwards exposeErrors=false
+  const streamFrames: Array<{ error?: { message: string } }> = [];
+  for await (const frame of server.handleStreamJsonRpc(
+    {
+      jsonrpc: '2.0',
+      id: 'a2a-138-2',
+      method: 'tasks/get',
+      params: { id: 'missing-task-138' },
+    },
+    undefined,
+    undefined,
+    false
+  )) {
+    streamFrames.push(frame);
+  }
+  assert.equal(streamFrames.length, 1);
+  assert.ok(streamFrames[0]?.error);
+});
+
+test('@valdevra/ai-protocols ADR-226: sanitizeProtocolHeaders rejects untrimmed control characters in header names and drops unsafe keys', async () => {
+  const { sanitizeProtocolHeaders } = await import('../../../src/valdevra/ai/protocols/security.ts');
+  assert.throws(
+    () => sanitizeProtocolHeaders({ 'x-test\r\n': 'ok' }),
+    /Invalid control characters/i
+  );
+  assert.throws(
+    () => sanitizeProtocolHeaders({ '\tx-test': 'ok' }),
+    /Invalid control characters/i
+  );
+  const clean = sanitizeProtocolHeaders(
+    JSON.parse('{"__proto__":"bad","constructor":"bad","prototype":"bad","x-ok":"yes"}')
+  );
+  assert.equal(Object.prototype.hasOwnProperty.call(clean, '__proto__'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(clean, 'constructor'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(clean, 'prototype'), false);
+  assert.equal(clean['x-ok'], 'yes');
+});
+
+test('@valdevra/ai-protocols ADR-227: validateProtocolUrl rejects control characters before trimming', async () => {
+  const { validateProtocolUrl } = await import('../../../src/valdevra/ai/protocols/security.ts');
+  assert.throws(
+    () => validateProtocolUrl('https://api.example.com/mcp\r\n'),
+    /Invalid protocol URL/i
+  );
+  assert.throws(
+    () => validateProtocolUrl('https://api.\texample.com/mcp'),
+    /Invalid protocol URL/i
+  );
+  const ok = validateProtocolUrl('  https://api.example.com/mcp  ');
+  assert.equal(ok.href, 'https://api.example.com/mcp');
+});
+
+test('@valdevra/ai-protocols ADR-230: MCP server and client reject control-char and oversized mcp-session-id headers', async () => {
+  const mcpSrv = createMcpServer({ name: 'adr230-mcp', tools: [] });
+  const handler = mcpSrv.createFetchHandler();
+
+  const makeMockReq = (method: string, sid: string, body?: string) =>
+    ({
+      method,
+      url: 'https://mcp.example.test/mcp',
+      headers: {
+        get: (k: string) => {
+          const lower = k.toLowerCase();
+          if (lower === 'mcp-session-id') return sid;
+          if (lower === 'content-type') return 'application/json';
+          return null;
+        },
+      },
+      text: async () => body ?? '',
+      body: null,
+    }) as unknown as Request;
+
+  const badDelete = await handler(makeMockReq('DELETE', 'sid\x0bbad'));
+  assert.equal(badDelete.status, 400);
+
+  const badPost = await handler(
+    makeMockReq('POST', 's'.repeat(257), JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }))
+  );
+  assert.equal(badPost.status, 400);
+
+  const badClient = createStreamableHttpMcpTransport({
+    url: 'https://mcp.example.test/mcp',
+    fetchImpl: async () =>
+      ({
+        ok: true,
+        status: 200,
+        headers: {
+          get: (k: string) => {
+            const lower = k.toLowerCase();
+            if (lower === 'mcp-session-id') return 'bad\tsid';
+            if (lower === 'content-type') return 'application/json';
+            return null;
+          },
+        },
+        text: async () => JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }),
+        body: null,
+      }) as unknown as Response,
+  });
+  await assert.rejects(
+    () => badClient.send({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    /invalid mcp-session-id/i
+  );
+});
+
+test('@valdevra/ai-protocols ADR-232: redirect SSRF/origin guards, sensitive header stripping, allowedHosts control chars, and RFC 9110 header tokens', async () => {
+  const {
+    createOpenApiToolset,
+    fetchProtocolWithRedirects,
+  } = await import('./index.ts');
+
+  // 1. Control chars rejected in allowedHosts entries
+  assert.throws(
+    () => validateProtocolUrl('https://api.example.com/mcp', { allowedHosts: ['api.example.com\r\n'] }),
+    /control characters/i
+  );
+
+  // 2. Non-RFC-9110 header names rejected
+  assert.throws(
+    () => sanitizeProtocolHeaders({ 'x-bad header': 'ok' }),
+    /Invalid HTTP header name/i
+  );
+  assert.throws(
+    () => sanitizeProtocolHeaders({ 'x-bad:name': 'ok' }),
+    /Invalid HTTP header name/i
+  );
+
+  // 3. Cross-origin redirect strips sensitive headers and converts 303 POST -> GET
+  const seen: Array<{ url: string; method: string; headers: Record<string, string>; redirect?: string }> = [];
+  const res = await fetchProtocolWithRedirects(
+    async (input, init) => {
+      const url = String(input);
+      seen.push({
+        url,
+        method: String(init?.method ?? 'GET'),
+        headers: { ...(init?.headers as Record<string, string>) },
+        redirect: init?.redirect,
+      });
+      if (url === 'https://a.example.test/start') {
+        return new Response(null, {
+          status: 303,
+          headers: { location: 'https://b.example.test/final' },
+        });
+      }
+      return new Response('ok', { status: 200 });
+    },
+    'https://a.example.test/start',
+    {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer secret',
+        'x-api-key': 'k-123',
+        'x-custom-secret': 'cs-999',
+        'mcp-session-id': 'sid-1',
+        'content-type': 'application/json',
+        accept: 'application/json',
+      },
+      body: JSON.stringify({ hello: 'world' }),
+    },
+    {
+      allowedHosts: ['a.example.test', 'b.example.test'],
+      sensitiveHeaders: ['x-custom-secret'],
+    }
+  );
+  assert.equal(res.status, 200);
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0]?.redirect, 'manual');
+  assert.equal(seen[1]?.method, 'GET');
+  assert.equal(seen[1]?.headers.authorization, undefined);
+  assert.equal(seen[1]?.headers['x-api-key'], undefined);
+  assert.equal(seen[1]?.headers['x-custom-secret'], undefined);
+  assert.equal(seen[1]?.headers['mcp-session-id'], undefined);
+  assert.equal(seen[1]?.headers['content-type'], undefined);
+  assert.equal(seen[1]?.headers.accept, 'application/json');
+
+  // 4. Redirect to loopback/private host is blocked
+  await assert.rejects(
+    () =>
+      fetchProtocolWithRedirects(
+        async () =>
+          new Response(null, {
+            status: 302,
+            headers: { location: 'http://127.0.0.1:9000/internal' },
+          }),
+        'https://a.example.test/start',
+        { method: 'GET' }
+      ),
+    /private or loopback/i
+  );
+
+  // 5. Redirect Location with control characters is blocked
+  await assert.rejects(
+    () =>
+      fetchProtocolWithRedirects(
+        async () =>
+          ({
+            status: 302,
+            headers: {
+              get: (k: string) => (k.toLowerCase() === 'location' ? 'https://b.example.test/x\t' : null),
+            },
+            body: null,
+          }) as unknown as Response,
+        'https://a.example.test/start',
+        { method: 'GET' }
+      ),
+    /control characters/i
+  );
+
+  // 6. MCP HTTP transport blocks SSRF redirect on POST and supplies AbortSignal on DELETE close()
+  let deleteSignalPresent = false;
+  const mcpTransport = createStreamableHttpMcpTransport({
+    url: 'https://mcp.example.test/mcp',
+    fetchImpl: async (_url, init) => {
+      if (init?.method === 'DELETE') {
+        deleteSignalPresent = Boolean(init.signal);
+        return new Response(null, { status: 204 });
+      }
+      return new Response(null, {
+        status: 307,
+        headers: { location: 'http://169.254.169.254/latest/meta-data' },
+      });
+    },
+  });
+  await assert.rejects(
+    () => mcpTransport.send({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    /private or loopback/i
+  );
+  // Establish session then verify close() sends signal
+  const mcpTransport2 = createStreamableHttpMcpTransport({
+    url: 'https://mcp.example.test/mcp',
+    fetchImpl: async (_url, init) => {
+      if (init?.method === 'DELETE') {
+        deleteSignalPresent = Boolean(init.signal);
+        return new Response(null, { status: 204 });
+      }
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }), {
+        status: 200,
+        headers: { 'content-type': 'application/json', 'mcp-session-id': 'sid-ok' },
+      });
+    },
+  });
+  await mcpTransport2.send({ jsonrpc: '2.0', id: 1, method: 'ping' });
+  await mcpTransport2.close?.();
+  assert.equal(deleteSignalPresent, true);
+
+  // 7. A2A card discovery blocks SSRF redirect
+  await assert.rejects(
+    () =>
+      fetchA2aAgentCard('https://a2a.example.test/.well-known/agent.json', {
+        fetchImpl: async () =>
+          new Response(null, {
+            status: 302,
+            headers: { location: 'http://localhost:8080/internal' },
+          }),
+      }),
+    /private or loopback/i
+  );
+
+  // 8. OpenAPI toolset blocks cross-origin redirect even when both hosts are allowed
+  const toolset = createOpenApiToolset({
+    baseUrl: 'https://api.example.test',
+    allowedHosts: ['api.example.test', 'other.example.test'],
+    apiKey: { header: 'x-tenant-key', value: 'secret' },
+    spec: {
+      paths: {
+        '/items': {
+          get: { operationId: 'listItems', responses: { '200': { description: 'ok' } } },
+        },
+      },
+    },
+    fetchImpl: async () =>
+      new Response(null, {
+        status: 302,
+        headers: { location: 'https://other.example.test/items' },
+      }),
+  });
+  const tools = await toolset.getTools();
+  const tool = tools[0]!;
+  await assert.rejects(
+    () =>
+      tool.run(
+        {},
+        {
+          invocationId: 'inv-232',
+          callId: 'call-232',
+          agentName: 'adr232-agent',
+          grantedPermissions: new Set(),
+          signal: new AbortController().signal,
+          assertPermission: () => {},
+          getState: () => undefined,
+          setState: () => {},
+          reportProgress: () => {},
+          requestApproval: () => {
+            throw new Error('Approval not expected');
+          },
+        }
+      ),
+    /escaped allowed origin/i
+  );
+});
+
+test('@valdevra/ai-protocols ADR-243: A2A and MCP forward maxResponseBytes to SSE parsing and reject non-object JSON-RPC payloads', async () => {
+  // 1. A2A agent card rejects array JSON
+  await assert.rejects(
+    () =>
+      fetchA2aAgentCard('https://agent.example.test/.well-known/agent.json', {
+        fetchImpl: async () => new Response('[]', { status: 200 }),
+      }),
+    /Invalid A2A agent card payload/i
+  );
+
+  // 2. Remote A2A streaming enforces maxResponseBytes on SSE frames
+  const encoder = new TextEncoder();
+  const sseBody = (text: string) =>
+    new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(encoder.encode(text));
+        c.close();
+      },
+    });
+  const a2aStreamAgent = createRemoteA2aAgent({
+    name: 'adr243-a2a',
+    url: 'https://agent.example.test/a2a',
+    streaming: true,
+    maxResponseBytes: 32,
+    fetchImpl: async () =>
+      new Response(sseBody(`data: ${JSON.stringify({ jsonrpc: '2.0', id: '1', result: { pad: 'x'.repeat(64) } })}\n\n`), {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      }),
+  });
+  const runner = createRunner({ agent: a2aStreamAgent, appName: 'adr243-app' });
+  await assert.rejects(
+    () => runner.run({ userId: 'u1', sessionId: 's1', message: 'hi' }),
+    /maxBufferBytes/i
+  );
+
+  // 3. MCP HTTP transport forwards maxResponseBytes to SSE parsing and rejects non-object JSON-RPC
+  const mcpBigSse = createStreamableHttpMcpTransport({
+    url: 'https://mcp.example.test/rpc',
+    maxResponseBytes: 32,
+    fetchImpl: async () =>
+      new Response(sseBody(`data: ${JSON.stringify({ jsonrpc: '2.0', id: 1, result: { pad: 'x'.repeat(64) } })}\n\n`), {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      }),
+  });
+  await assert.rejects(
+    () => mcpBigSse.send({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    /maxBufferBytes/i
+  );
+
+  const mcpArrayRes = createStreamableHttpMcpTransport({
+    url: 'https://mcp.example.test/rpc',
+    fetchImpl: async () =>
+      new Response('[]', {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+  });
+  await assert.rejects(
+    () => mcpArrayRes.send({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    /Expected JSON-RPC object/i
+  );
 });

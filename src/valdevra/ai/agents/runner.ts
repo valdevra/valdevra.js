@@ -51,14 +51,35 @@ export interface AiRunnerCheckpointStore {
   delete(ticketId: string): Promise<boolean> | boolean;
 }
 
-export function createMemoryRunnerCheckpointStore(): AiRunnerCheckpointStore {
+const MAX_SAFE_TIMER_MS = 2_147_483_647;
+
+function sanitizeFiniteInt(value: number | undefined, fallback: number, min: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.floor(value));
+}
+
+export function createMemoryRunnerCheckpointStore(
+  options: { maxCheckpoints?: number } = {}
+): AiRunnerCheckpointStore {
+  const maxCheckpoints = sanitizeFiniteInt(options.maxCheckpoints, 500, 1);
   const map = new Map<string, AiRunnerCheckpoint>();
   return {
     get(ticketId) {
       const hit = map.get(ticketId);
-      return hit ? structuredClone(hit) : null;
+      if (!hit) return null;
+      map.delete(ticketId);
+      map.set(ticketId, hit);
+      return structuredClone(hit);
     },
     save(checkpoint) {
+      if (map.has(checkpoint.ticketId)) {
+        map.delete(checkpoint.ticketId);
+      } else if (map.size >= maxCheckpoints) {
+        const oldestKey = map.keys().next().value;
+        if (oldestKey !== undefined) {
+          map.delete(oldestKey);
+        }
+      }
       map.set(checkpoint.ticketId, structuredClone(checkpoint));
     },
     delete(ticketId) {
@@ -148,10 +169,11 @@ function combineSignals(
       external.addEventListener('abort', onExternalAbort, { once: true });
     }
   }
-  if (timeoutMs !== undefined && timeoutMs > 0) {
+  if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    const safeDelayMs = Math.min(MAX_SAFE_TIMER_MS, Math.max(1, Math.floor(timeoutMs)));
     timer = setTimeout(() => {
-      controller.abort(new ValdevraAiError('TIMEOUT', `Runner timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
+      controller.abort(new ValdevraAiError('TIMEOUT', `Runner timed out after ${safeDelayMs}ms`));
+    }, safeDelayMs);
   }
 
   return {
@@ -451,10 +473,20 @@ export function createRunner(config: AiRunnerConfig): AiRunner {
           `No runner checkpoint found for approval ticket "${input.ticketId}"`
         );
       }
-      if (checkpoint.sessionId !== input.sessionId || checkpoint.userId !== input.userId) {
+      if (
+        checkpoint.appName !== appName ||
+        checkpoint.sessionId !== input.sessionId ||
+        checkpoint.userId !== input.userId
+      ) {
         throw new ValdevraAiError(
           'TOOL_PERMISSION_DENIED',
-          `Checkpoint for ticket "${input.ticketId}" does not match user/session`
+          `Checkpoint for ticket "${input.ticketId}" does not match app/user/session`
+        );
+      }
+      if (!config.agent.findAgent(checkpoint.agentName)) {
+        throw new ValdevraAiError(
+          'AGENT_NOT_FOUND',
+          `Agent "${checkpoint.agentName}" not found under root agent "${config.agent.name}"`
         );
       }
 

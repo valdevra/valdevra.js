@@ -13,9 +13,9 @@ import { createEventBus, createJobQueue, createScheduler, matchesCronExpression 
 import { cors, createPipeline } from './middleware.ts';
 import { generateOpenApiSpec, generateTypeScriptClient } from './openapi.ts';
 import { createRouter } from './router.ts';
-import { batch, computed, signal } from './signals.ts';
+import { signal, batch, computed, createSelector, effect, effectScope, reactive, watch } from './signals.ts';
 import { defineEndpoint, definePage, escapeHtml } from './ssr.ts';
-import { createQueryClient, createStore } from './store.ts';
+import { createQueryClient, createStore, createTagCache } from './store.ts';
 import { v } from './validator.ts';
 import { createValdevraApp, defineExtensionPoint, definePlugin, satisfiesSemver, VALDEVRA_RELEASE, VALDEVRA_SDK_VERSION } from './runtime.ts';
 import { createMigrationRunner, createRepository, defineTable, ValdevraRepositoryError } from './repository.ts';
@@ -35,6 +35,23 @@ import {
 } from './auth.ts';
 import { buildPreloadLinks, defineIsland, renderStreamingSsr } from './streaming.ts';
 import { generatePluginScaffold, generateResourceScaffold } from './codegen.ts';
+import { defineComponent, h, renderViewToStream, renderViewToString } from './view.ts';
+import { createForm } from './form.ts';
+import { compileValdevraSource } from './compiler.ts';
+import { scopeCss } from './styles.ts';
+import { createI18n } from './i18n.ts';
+import { auditAccessibilityHtml, auditSeoMetadata, computeContrastRatio } from './seoA11y.ts';
+import { expect as valdevraExpect } from './testing.ts';
+import {
+  buildSecurityHeaders,
+  constantTimeEqual,
+  resolveSafePath,
+  safeJsonParse,
+  sanitizeHtmlSubset,
+  sanitizeUrl,
+  validateOutboundUrl,
+  ValdevraSecurityError,
+} from './security.ts';
 
 export interface AuditCheckResult {
   id: string;
@@ -88,19 +105,58 @@ export async function runUniversalCoreAudit(runtime: 'browser' | 'node'): Promis
         id: 'signals-dag',
         category: 'core',
         target: runtime,
-        name: 'Signals DAG & Batched Updates',
+        name: 'Signals Zero-Glitch DAG, Scopes & Collections',
       },
       () => {
-        const a = signal(3);
-        const b = signal(4);
-        const prod = computed(() => a.get() * b.get());
-        if (prod.get() !== 12) throw new Error('Initial computed mismatch');
-        batch(() => {
-          a.set(5);
-          b.set(6);
+        const a = signal(1);
+        const b = computed(() => a.get() * 2);
+        const c = computed(() => a.get() + 10);
+        let diamondRuns = 0;
+        const d = computed(() => {
+          diamondRuns += 1;
+          return b.get() + c.get();
         });
-        if (prod.get() !== 30) throw new Error('Batched computed mismatch');
-        return 'signal -> computed -> batch verified cleanly';
+        let seen = 0;
+        let effectRuns = 0;
+        const stop = effect(() => {
+          effectRuns += 1;
+          seen = d.get();
+        });
+        try {
+          a.set(5); // b=10, c=15, d=25 — must compute d & effect strictly ONCE without intermediate glitch
+          if (seen !== 25 || diamondRuns !== 2 || effectRuns !== 2) {
+            throw new Error(`Diamond glitch detected: seen=${seen}, diamondRuns=${diamondRuns}, effectRuns=${effectRuns}`);
+          }
+        } finally {
+          stop();
+        }
+
+        // Early cutoff + effectScope + reactive Map
+        const scope = effectScope();
+        const mapProxy = reactive(new Map<string, number>([['k', 1]]));
+        let mapVal = 0;
+        let activeAfterStop = true;
+        try {
+          scope.run(() => {
+            const sel = createSelector(() => mapProxy.get('k') ?? 0);
+            effect(() => {
+              mapVal = sel(2) ? 200 : 100;
+            });
+          });
+          mapProxy.set('k', 2);
+          scope.stop();
+          activeAfterStop = scope.active;
+          mapProxy.set('k', 3);
+        } finally {
+          if (scope.active) scope.stop();
+        }
+        if (mapVal !== 200) {
+          throw new Error('effectScope/createSelector/Map reactive check failed');
+        }
+        if (activeAfterStop) {
+          throw new Error('effectScope failed to deactivate');
+        }
+        return 'Zero-glitch Diamond DAG, early cutoff, effectScope, createSelector & reactive Map verified';
       }
     )
   );
@@ -164,14 +220,37 @@ export async function runUniversalCoreAudit(runtime: 'browser' | 'node'): Promis
         const di = createContainer();
         di.register(TokA, () => ({}), { dependencies: [TokB] });
         di.register(TokB, () => ({}), { dependencies: [TokA] });
-        let caught = false;
+        let caughtCycle = false;
         try {
           di.resolve(TokA);
         } catch (err) {
-          caught = err instanceof ValdevraDIError;
+          caughtCycle = err instanceof ValdevraDIError && err.code === 'CIRCULAR_DEPENDENCY';
         }
-        if (!caught) throw new Error('DI circular guard failed');
-        return 'Strict schemas, OpenAPI 3.1 SDK emission, and DI cycle guard passed';
+        if (!caughtCycle) throw new Error('DI circular guard failed');
+
+        const strictDi = createContainer({ strict: true });
+        const ReqTok = createToken('ReqCtx');
+        const SingletonLeaker = createToken('Leaker');
+        strictDi.register(ReqTok, () => ({}), { lifetime: 'scoped' });
+        strictDi.register(SingletonLeaker, () => ({}), { lifetime: 'singleton', dependencies: [ReqTok] });
+        let caughtCaptive = false;
+        try {
+          strictDi.validateGraph();
+        } catch (err) {
+          caughtCaptive = err instanceof ValdevraDIError && err.code === 'CAPTIVE_DEPENDENCY';
+        }
+        if (!caughtCaptive) throw new Error('Captive dependency guard failed');
+
+        const ChildTok = createToken<string>('PluginHook');
+        const baseDi = createContainer()
+          .registerValue(ChildTok, 'parent-v1', { tags: ['core'] })
+          .register(ChildTok, () => 'hook-a', { multi: true, tags: ['hook'] })
+          .register(ChildTok, () => 'hook-b', { multi: true, tags: ['hook'] });
+        const child = baseDi.createChildContainer();
+        if (child.resolveAll(ChildTok).length < 2 || baseDi.findByTag('hook').length !== 1) {
+          throw new Error('Child container or multi-binding/tag check failed');
+        }
+        return 'Strict schemas, OpenAPI 3.1 SDK emission, captive-DI & child container guards passed';
       }
     )
   );
@@ -613,7 +692,7 @@ export async function runUniversalCoreAudit(runtime: 'browser' | 'node'): Promis
         }
         const stdSchema = v.object({ slug: v.string().trim().min(2) });
         const stdOut = stdSchema['~standard'].validate({ slug: '  vwf  ' });
-        if ('issues' in stdOut || stdOut.value.slug !== 'vwf') {
+        if (stdOut instanceof Promise || 'issues' in stdOut || stdOut.value.slug !== 'vwf') {
           throw new Error('Native Standard Schema v1 validation check failed');
         }
         const extPoint = defineExtensionPoint<string>('audit:hooks');
@@ -658,29 +737,32 @@ export async function runUniversalCoreAudit(runtime: 'browser' | 'node'): Promis
           })
         );
         await sdkApp.start();
-        if (
-          sdkApp.getExtensions(extPoint)[0] !== 'audit-ok' ||
-          !sdkApp.hasCapability('audit:verified') ||
-          pluginBootOrder.join(',') !== 'a,b' ||
-          !sdkApp.resolve(AuditToken).ready
-        ) {
-          throw new Error('Extension point, plugin ordering, provides, or capability registration failed');
-        }
-        const health = await sdkApp.checkHealth();
-        if (!health.healthy || health.status !== 'healthy') {
-          throw new Error('Core SDK health probe check failed');
-        }
-        let scopeCleaned = false;
-        await sdkApp.runInRequestScope({ requestId: 'req_audit' }, (scope) => {
-          scope.registerResource({
-            id: 'tmp-handle',
-            dispose: () => {
-              scopeCleaned = true;
-            },
+        try {
+          if (
+            sdkApp.getExtensions(extPoint)[0] !== 'audit-ok' ||
+            !sdkApp.hasCapability('audit:verified') ||
+            pluginBootOrder.join(',') !== 'a,b' ||
+            !sdkApp.resolve(AuditToken).ready
+          ) {
+            throw new Error('Extension point, plugin ordering, provides, or capability registration failed');
+          }
+          const health = await sdkApp.checkHealth();
+          if (!health.healthy || health.status !== 'healthy') {
+            throw new Error('Core SDK health probe check failed');
+          }
+          let scopeCleaned = false;
+          await sdkApp.runInRequestScope({ requestId: 'req_audit' }, (scope) => {
+            scope.registerResource({
+              id: 'tmp-handle',
+              dispose: () => {
+                scopeCleaned = true;
+              },
+            });
           });
-        });
-        if (!scopeCleaned) throw new Error('Request scope LIFO disposal failed');
-        await sdkApp.stop();
+          if (!scopeCleaned) throw new Error('Request scope LIFO disposal failed');
+        } finally {
+          await sdkApp.stop();
+        }
 
         const lockedFetch = createFetchHandler({
           endpoints: [
@@ -708,6 +790,217 @@ export async function runUniversalCoreAudit(runtime: 'browser' | 'node'): Promis
           throw new Error('Expected 4 resource scaffold files and 3 plugin scaffold files');
         }
         return 'HS256 JWT, RBAC, fail-closed auth, Streaming SSR, Pro SDK (provides/topo-plugins/DI graph/health/scope) & codegen passed';
+      }
+    )
+  );
+
+  checks.push(
+    await runAuditCheck(
+      {
+        id: 'native-view-forms-compiler',
+        category: 'core',
+        target: runtime,
+        name: 'Native View Streaming, Forms & Standalone Compiler',
+      },
+      async () => {
+        const Badge = defineComponent<{ label: string; raw: string }>((props) =>
+          h('div', { className: 'badge', sanitizedHtml: props.raw }, props.label)
+        );
+        const ssrOut = renderViewToString(
+          h(Badge, { label: 'Safe', raw: '<b>Bold</b><script>alert(1)</script>' })
+        );
+        if (!ssrOut.html.includes('<b>Bold</b>') || ssrOut.html.includes('<script>')) {
+          throw new Error('renderViewToString sanitizedHtml failed to strip script tag');
+        }
+        const stream = renderViewToStream(
+          h(Badge, { label: 'Streamed', raw: '<em>Ok</em><img src=x onerror=alert(1)>' })
+        );
+        const reader = stream.getReader();
+        const decoder = new TextDecoder();
+        let streamedHtml = '';
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            streamedHtml += decoder.decode(value, { stream: true });
+          }
+          streamedHtml += decoder.decode();
+        } finally {
+          await reader.cancel().catch(() => undefined);
+        }
+        if (!streamedHtml.includes('<em>Ok</em>') || streamedHtml.includes('onerror')) {
+          throw new Error('renderViewToStream sanitizedHtml parity check failed');
+        }
+
+        const form = createForm({
+          id: 'audit-form',
+          schema: v.object({ email: v.string().email() }),
+          initialValues: { email: 'bad' },
+        });
+        try {
+          const invalidRes = await form.validateAll();
+          if (invalidRes.valid) throw new Error('Form schema validation accepted invalid email');
+          form.setValue('email', 'team@valdevra.dev');
+          const validRes = await form.validateAll();
+          if (!validRes.valid) throw new Error('Form schema validation rejected valid email');
+        } finally {
+          form.destroy();
+        }
+
+        const compiled = compileValdevraSource({
+          file: 'audit-card.vwf.ts',
+          target: 'client',
+          sourceMaps: true,
+          source: `'use client';\nconst tpl = <vwf-template><section className="card">Hi</section></vwf-template>;\nexport default tpl;`,
+        });
+        if (!compiled.code.includes('h(') || !compiled.sourceMap || !compiled.analysis.hasTemplateTags) {
+          throw new Error('Standalone compiler <vwf-template> lowering or SourceMap v3 failed');
+        }
+        return 'defineComponent + stream sanitizedHtml, createForm validation & <vwf-template> SourceMap v3 passed';
+      }
+    )
+  );
+
+  checks.push(
+    await runAuditCheck(
+      {
+        id: 'styles-i18n-seo-a11y',
+        category: 'core',
+        target: runtime,
+        name: 'Scoped CSS, RTL i18n, SEO & WCAG A11y Audits',
+      },
+      () => {
+        const scoped = scopeCss('.card { color: #1d4ed8; }', 'audit-card');
+        if (!scoped.scopeId || !scoped.css.includes(scoped.scopeSelector)) {
+          throw new Error('scopeCss deterministic selector rewrite failed');
+        }
+        const i18n = createI18n({
+          defaultLocale: 'en',
+          initialLocale: 'ar',
+          messages: {
+            en: { items: { one: '{{count}} item', other: '{{count}} items' } },
+            ar: { items: { one: 'عنصر {{count}}', other: '{{count}} عناصر' } },
+          },
+        });
+        if (i18n.direction.get() !== 'rtl' || !i18n.t('items', { count: 1 }).includes('1')) {
+          throw new Error('i18n RTL direction or plural formatting failed');
+        }
+        const seoReport = auditSeoMetadata({
+          title: 'Valdevra.js Audit Page Title',
+          description:
+            'Comprehensive full-stack TypeScript framework audit verifying SEO metadata constraints and OpenGraph readiness.',
+          canonical: 'https://valdevra.dev/audit',
+          openGraph: {
+            title: 'Valdevra.js Audit',
+            description: 'OpenGraph verification description',
+            type: 'website',
+            url: 'https://valdevra.dev/audit',
+          },
+        });
+        const a11yBad = auditAccessibilityHtml('<img src="/logo.png"><button></button>');
+        const highContrast = computeContrastRatio('#0f172a', '#ffffff');
+        const lowContrast = computeContrastRatio('#cbd5e1', '#ffffff');
+        if (
+          !seoReport.passed ||
+          a11yBad.passed ||
+          a11yBad.errorCount < 1 ||
+          highContrast === null ||
+          highContrast < 17 ||
+          lowContrast === null ||
+          lowContrast >= 4.5
+        ) {
+          throw new Error('SEO pass, WCAG contrast math, or missing-alt/unlabeled-button check failed');
+        }
+        valdevraExpect(
+          '<html lang="en"><body><main id="main"><h1>Audit</h1><button type="button">Run</button></main></body></html>'
+        ).toBeAccessible();
+        valdevraExpect({
+          meta: {
+            title: 'Valdevra.js Audit Page Title',
+            description:
+              'Comprehensive full-stack TypeScript framework audit verifying SEO metadata constraints and OpenGraph readiness.',
+            canonical: 'https://valdevra.dev/audit',
+            openGraph: {
+              title: 'Valdevra.js Audit',
+              description: 'OpenGraph verification description',
+              type: 'website',
+              url: 'https://valdevra.dev/audit',
+              image: '/og/audit.png',
+            },
+          },
+        }).toHaveValidSeo();
+        return 'scopeCss, RTL/plural i18n, WCAG contrast math & SEO/A11y matchers passed';
+      }
+    )
+  );
+
+  checks.push(
+    await runAuditCheck(
+      {
+        id: 'security-tagcache-reactive',
+        category: 'core',
+        target: runtime,
+        name: 'SSRF/Path Guards, Epoch TagCache & Proxy Reactivity',
+      },
+      async () => {
+        const ssrf = validateOutboundUrl('http://169.254.169.254/latest/meta-data', { allowHttp: true });
+        if (ssrf.ok || ssrf.code !== 'PRIVATE_NETWORK_BLOCKED') {
+          throw new Error('SSRF guard failed to block cloud metadata IP');
+        }
+        let traversalBlocked = false;
+        try {
+          resolveSafePath('/srv/app/uploads', '../../etc/passwd');
+        } catch (err) {
+          traversalBlocked = err instanceof ValdevraSecurityError && err.code === 'PATH_TRAVERSAL';
+        }
+        if (!traversalBlocked) {
+          throw new Error('resolveSafePath failed to block directory traversal');
+        }
+        const safeMarkup = sanitizeHtmlSubset(
+          '<scr<script>ipt>evil()</script><p title=">"><a href="javascript&#58;alert(1)">Link</a></p>'
+        );
+        if (
+          safeMarkup.includes('<script') ||
+          safeMarkup.includes('javascript:') ||
+          sanitizeUrl('javascript&#58;alert(1)') !== '#blocked'
+        ) {
+          throw new Error('Allowlist HTML/URL sanitizer failed entity or mXSS defense');
+        }
+        const safeObj = safeJsonParse<{ ok: number }>('{"__proto__":{"polluted":true},"ok":1}');
+        if (Object.prototype.hasOwnProperty.call(safeObj, '__proto__') || safeObj.ok !== 1) {
+          throw new Error('safeJsonParse failed prototype pollution guard');
+        }
+        const secHdrs = buildSecurityHeaders({ crossOriginOpenerPolicy: 'same-origin' });
+        if (secHdrs['cross-origin-opener-policy'] !== 'same-origin' || !constantTimeEqual('vwf', 'vwf')) {
+          throw new Error('Security headers builder or constantTimeEqual check failed');
+        }
+
+        const tagCache = createTagCache({ maxEntries: 16 });
+        tagCache.set('k1', { ok: true }, { tags: ['org:1'] });
+        if (!tagCache.get('k1').hit) throw new Error('TagCache set/get failed');
+        const removed = tagCache.invalidateTag('org:1');
+        if (removed !== 1 || tagCache.get('k1').hit) {
+          throw new Error('TagCache invalidateTag fencing failed');
+        }
+
+        const state = reactive({ count: 1 });
+        let observed = 0;
+        const stop = watch(
+          () => state.count,
+          (next) => {
+            observed = next;
+          },
+          { immediate: true }
+        );
+        try {
+          state.count = 7;
+        } finally {
+          stop();
+        }
+        if (observed !== 7) {
+          throw new Error('reactive() + watch() sync tracking failed');
+        }
+        return 'SSRF metadata block, mXSS/entity sanitizer, safeJsonParse, headers, TagCache & reactive/watch passed';
       }
     )
   );

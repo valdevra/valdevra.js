@@ -6,11 +6,33 @@
     --font-display: 'Bricolage Grotesque', system-ui, -apple-system, sans-serif;
     --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+    --vwf-canvas: #fafafb;
+    --vwf-surface: #ffffff;
+    --vwf-surface-muted: #f4f5f7;
+    --vwf-border: #e4e7ec;
+    --vwf-ink: #0f172a;
+    --vwf-ink-muted: #475569;
+    --vwf-accent: #1d4ed8;
+    color-scheme: light;
+  }
+
+  .dark {
+    --vwf-canvas: #090c12;
+    --vwf-surface: #101520;
+    --vwf-surface-muted: #151c2b;
+    --vwf-border: #1e2638;
+    --vwf-ink: #f8fafc;
+    --vwf-ink-muted: #94a3b8;
+    --vwf-accent: #3b82f6;
+    color-scheme: dark;
   }
 
   html {
     font-family: var(--font-sans);
     scroll-behavior: smooth;
+    background-color: var(--vwf-canvas);
+    color: var(--vwf-ink);
   }
 
   h1, h2, h3, .font-display {
@@ -20,13 +42,89 @@
   code, pre, .font-mono {
     font-family: var(--font-mono);
   }
+
+  :where(button, a, summary, [role="tab"], input, select, textarea):focus-visible {
+    outline: 2px solid #1d4ed8;
+    outline-offset: 2px;
+  }
+
+  .dark :where(button, a, summary, [role="tab"], input, select, textarea):focus-visible {
+    outline-color: #60a5fa;
+  }
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
 
+.vwf-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.vwf-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.vwf-scrollbar::-webkit-scrollbar-thumb {
+  background-color: rgba(148, 163, 184, 0.35);
+  border-radius: 9999px;
+}
+
+.vwf-scrollbar::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(100, 116, 139, 0.55);
+}
+
+@keyframes vwf-loader-reveal {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.vwf-section-loader {
+  animation: vwf-loader-reveal 160ms ease-out 120ms both;
+}
+
+@keyframes vwf-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes vwf-sheet-up {
+  from {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.vwf-sheet-backdrop {
+  animation: vwf-backdrop-in 140ms ease-out both;
+}
+
+.vwf-sheet-panel {
+  animation: vwf-sheet-up 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .vwf-section-loader,
+  .vwf-sheet-backdrop,
+  .vwf-sheet-panel {
+    opacity: 1 !important;
+    transform: none !important;
+    animation: none !important;
+  }
+
   *, ::before, ::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;

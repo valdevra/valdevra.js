@@ -1,3 +1,6 @@
+import { CONTROL_CHAR_RE, HTTP_HIER_RE, UNSAFE_KEYS as UNSAFE_META_KEYS } from './htmlInternals.ts';
+import { isIsoExpired, utf8 } from './runtimeInternals.ts';
+
 export interface ArtifactRecordMetadata {
   key: string;
   version: number;
@@ -101,6 +104,7 @@ function toBase64UrlBytes(bytes: Uint8Array): string {
 }
 
 function fromBase64UrlBytes(input: string): Uint8Array | null {
+  if (typeof input !== 'string' || !/^[A-Za-z0-9_-]*$/.test(input) || input.length % 4 === 1) return null;
   try {
     const padded = input.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((input.length + 3) % 4);
     const binary = atob(padded);
@@ -122,7 +126,7 @@ function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean {
 async function importArtifactHmacKey(secret: string): Promise<CryptoKey> {
   return globalThis.crypto.subtle.importKey(
     'raw',
-    new TextEncoder().encode(secret),
+    utf8.encode(secret),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign', 'verify']
@@ -143,14 +147,106 @@ export interface ArtifactStoreOptions {
   signingSecret?: string;
 }
 
+function normalizePositiveInt(value: number | undefined, fallback: number, min = 1): number {
+  if (value === undefined || !Number.isFinite(value) || value < 1) {
+    return Math.max(min, fallback);
+  }
+  return Math.max(min, Math.floor(value));
+}
+
+function assertValidArtifactVersion(version: number | undefined): void {
+  if (version !== undefined && (!Number.isInteger(version) || version < 1)) {
+    throw new ValdevraArtifactError('INVALID_VERSION', 'Artifact version must be a positive integer');
+  }
+}
+
+function sanitizeArtifactJson<T>(value: T, depth = 0): T {
+  if (depth > 32) throw new RangeError('Artifact JSON exceeds maximum nesting depth');
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeArtifactJson(item, depth + 1)) as unknown as T;
+  }
+  const clean: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (UNSAFE_META_KEYS.has(k)) continue;
+    Object.defineProperty(clean, k, {
+      value: sanitizeArtifactJson(v, depth + 1),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return clean as T;
+}
+
+function sanitizeArtifactMetadata(
+  input: Record<string, string | number | boolean> | undefined
+): Record<string, string | number | boolean> {
+  const out: Record<string, string | number | boolean> = {};
+  if (!input || typeof input !== 'object') return out;
+  for (const [k, v] of Object.entries(input)) {
+    if (UNSAFE_META_KEYS.has(k)) continue;
+    Object.defineProperty(out, k, {
+      value: v,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return out;
+}
+
+const MAX_ARTIFACT_DATE_MS = 8_640_000_000_000_000;
+const MAX_ARTIFACT_EPOCH_SECONDS = Math.floor(MAX_ARTIFACT_DATE_MS / 1000);
+
 export function createArtifactStore(options: ArtifactStoreOptions = {}) {
   const backend = options.backend ?? createMemoryArtifactBackend();
-  const maxBytesPerArtifact = options.maxBytesPerArtifact ?? 10 * 1024 * 1024;
-  const maxTotalBytes = options.maxTotalBytes ?? 100 * 1024 * 1024;
+  const maxBytesPerArtifact = normalizePositiveInt(options.maxBytesPerArtifact, 10 * 1024 * 1024);
+  const maxTotalBytes = normalizePositiveInt(options.maxTotalBytes, 100 * 1024 * 1024);
   const defaultSigningSecret = options.signingSecret?.trim() || '';
 
+  function assertSafeArtifactKey(rawKey: string): string {
+    const trimmed = String(rawKey ?? '').trim();
+    if (
+      !trimmed ||
+      /[\x00-\x1f\x7f\\]/.test(trimmed) ||
+      /%(?:00|2e|2f|5c)/i.test(trimmed)
+    ) {
+      throw new ValdevraArtifactError('INVALID_KEY', `Invalid or unsafe artifact key: "${rawKey}"`);
+    }
+    let decoded = trimmed;
+    let converged = false;
+    for (let i = 0; i < 8; i++) {
+      let next: string;
+      try {
+        next = decodeURIComponent(decoded);
+      } catch {
+        throw new ValdevraArtifactError('INVALID_KEY', `Invalid or unsafe artifact key encoding: "${rawKey}"`);
+      }
+      if (next === decoded) {
+        converged = true;
+        break;
+      }
+      decoded = next;
+    }
+    if (!converged || /[\x00-\x1f\x7f\\]/.test(decoded) || /%(?:00|2e|2f|5c)/i.test(decoded)) {
+      throw new ValdevraArtifactError('INVALID_KEY', `Invalid or unsafe artifact key: "${rawKey}"`);
+    }
+    const rawSegments = trimmed.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+    const decodedSegments = decoded.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+    if (
+      rawSegments.length === 0 ||
+      decodedSegments.length === 0 ||
+      rawSegments.some((seg) => seg === '.' || seg === '..') ||
+      decodedSegments.some((seg) => seg === '.' || seg === '..')
+    ) {
+      throw new ValdevraArtifactError('INVALID_KEY', `Artifact key contains unsafe path segments: "${rawKey}"`);
+    }
+    return trimmed;
+  }
+
   function assertNotExpired(meta: ArtifactRecordMetadata): boolean {
-    return meta.expiresAt !== null && Date.now() >= Date.parse(meta.expiresAt);
+    return isIsoExpired(meta.expiresAt);
   }
 
   async function save(input: {
@@ -162,14 +258,19 @@ export function createArtifactStore(options: ArtifactStoreOptions = {}) {
     metadata?: Record<string, string | number | boolean>;
     ttlSeconds?: number;
   }): Promise<ArtifactRecordMetadata> {
-    const key = input.key.trim();
-    if (!key) throw new ValdevraArtifactError('INVALID_KEY', 'Artifact key must be non-empty');
+    const key = assertSafeArtifactKey(input.key);
     if (!input.ownerId.trim()) {
       throw new ValdevraArtifactError('INVALID_OWNER', 'Artifact ownerId must be non-empty');
     }
+    if (
+      input.ttlSeconds !== undefined &&
+      (!Number.isFinite(input.ttlSeconds) || input.ttlSeconds < 0)
+    ) {
+      throw new ValdevraArtifactError('INVALID_TTL', 'Artifact ttlSeconds must be a non-negative finite number');
+    }
 
     const bytes =
-      typeof input.data === 'string' ? new TextEncoder().encode(input.data) : input.data;
+      typeof input.data === 'string' ? utf8.encode(input.data) : input.data;
 
     if (bytes.byteLength > maxBytesPerArtifact) {
       throw new ValdevraArtifactError(
@@ -181,7 +282,7 @@ export function createArtifactStore(options: ArtifactStoreOptions = {}) {
     const all = await backend.listAll();
     const currentTotal = all
       .filter((m) => !assertNotExpired(m))
-      .reduce((sum, m) => sum + m.sizeBytes, 0);
+      .reduce((sum, m) => sum + (Number.isFinite(m.sizeBytes) && m.sizeBytes > 0 ? m.sizeBytes : 0), 0);
     if (currentTotal + bytes.byteLength > maxTotalBytes) {
       throw new ValdevraArtifactError(
         'STORAGE_QUOTA_EXCEEDED',
@@ -190,12 +291,16 @@ export function createArtifactStore(options: ArtifactStoreOptions = {}) {
     }
 
     const versions = await backend.listVersions(key);
-    const nextVersion = versions.length > 0 ? versions[versions.length - 1].version + 1 : 1;
+    const nextVersion = versions.reduce((max, item) => (item.version > max ? item.version : max), 0) + 1;
     const digestSha256 = await computeSha256Hex(bytes);
-    const expiresAt =
-      input.ttlSeconds !== undefined && input.ttlSeconds > 0
-        ? new Date(Date.now() + input.ttlSeconds * 1000).toISOString()
-        : null;
+    let expiresAt: string | null = null;
+    if (input.ttlSeconds !== undefined && input.ttlSeconds > 0) {
+      const expMs = Date.now() + input.ttlSeconds * 1000;
+      if (!Number.isFinite(expMs) || expMs > MAX_ARTIFACT_DATE_MS) {
+        throw new ValdevraArtifactError('INVALID_TTL', 'Artifact ttlSeconds exceeds maximum representable timestamp');
+      }
+      expiresAt = new Date(expMs).toISOString();
+    }
 
     const record: StoredArtifact = {
       key,
@@ -205,7 +310,7 @@ export function createArtifactStore(options: ArtifactStoreOptions = {}) {
       contentType: input.contentType ?? 'application/octet-stream',
       sizeBytes: bytes.byteLength,
       digestSha256,
-      metadata: { ...(input.metadata ?? {}) },
+      metadata: sanitizeArtifactMetadata(input.metadata),
       createdAt: new Date().toISOString(),
       expiresAt,
       data: bytes,
@@ -219,20 +324,22 @@ export function createArtifactStore(options: ArtifactStoreOptions = {}) {
     key: string,
     optionsOrVersion?: number | { version?: number; actorId?: string }
   ): Promise<StoredArtifact | null> {
+    const safeKey = assertSafeArtifactKey(key);
     const version =
       typeof optionsOrVersion === 'number' ? optionsOrVersion : optionsOrVersion?.version;
+    assertValidArtifactVersion(version);
     const actorId = typeof optionsOrVersion === 'object' ? optionsOrVersion?.actorId : undefined;
 
-    const found = await backend.get(key, version);
+    const found = await backend.get(safeKey, version);
     if (!found) return null;
     if (assertNotExpired(found)) {
-      await backend.delete(key, found.version);
+      await backend.delete(safeKey, found.version);
       return null;
     }
     if (actorId !== undefined && found.ownerId !== actorId) {
       throw new ValdevraArtifactError(
         'FORBIDDEN',
-        `Actor "${actorId}" does not own artifact "${key}"`
+        `Actor "${actorId}" does not own artifact "${safeKey}"`
       );
     }
     return found;
@@ -244,7 +351,7 @@ export function createArtifactStore(options: ArtifactStoreOptions = {}) {
   ): Promise<ReadableStream<Uint8Array> | null> {
     const artifact = await load(key, { version: opts.version, actorId: opts.actorId });
     if (!artifact) return null;
-    const chunkSize = Math.max(256, opts.chunkSize ?? 64 * 1024);
+    const chunkSize = normalizePositiveInt(opts.chunkSize, 64 * 1024, 256);
     let offset = 0;
     return new ReadableStream<Uint8Array>({
       pull(controller) {
@@ -286,16 +393,30 @@ export function createArtifactStore(options: ArtifactStoreOptions = {}) {
     if (!secret) {
       throw new ValdevraArtifactError('SIGNING_SECRET_REQUIRED', 'Signing secret is required for signed access URLs');
     }
-    const ttl = Math.max(1, input.ttlSeconds ?? 300);
+    const safeKey = assertSafeArtifactKey(input.key);
+    const actorId = String(input.actorId ?? '').trim();
+    if (!actorId) {
+      throw new ValdevraArtifactError('INVALID_ACTOR', 'Artifact signed token actorId must be non-empty');
+    }
+    const rawTtl = input.ttlSeconds ?? 300;
+    if (!Number.isFinite(rawTtl)) {
+      throw new ValdevraArtifactError('INVALID_TTL', 'Signed token ttlSeconds must be a finite number');
+    }
+    assertValidArtifactVersion(input.version);
+    const ttl = Math.max(1, Math.floor(rawTtl));
+    const exp = Math.floor(Date.now() / 1000) + ttl;
+    if (!Number.isFinite(exp) || exp > MAX_ARTIFACT_EPOCH_SECONDS) {
+      throw new ValdevraArtifactError('INVALID_TTL', 'Signed token ttlSeconds exceeds maximum representable timestamp');
+    }
     const claims: SignedArtifactClaims = {
-      key: input.key.trim(),
-      actorId: input.actorId.trim(),
+      key: safeKey,
+      actorId,
       ...(input.version !== undefined ? { version: input.version } : {}),
-      exp: Math.floor(Date.now() / 1000) + ttl,
+      exp,
     };
-    const payload = toBase64UrlBytes(new TextEncoder().encode(JSON.stringify(claims)));
+    const payload = toBase64UrlBytes(utf8.encode(JSON.stringify(claims)));
     const cryptoKey = await importArtifactHmacKey(secret);
-    const sigBuf = await globalThis.crypto.subtle.sign('HMAC', cryptoKey, new TextEncoder().encode(payload));
+    const sigBuf = await globalThis.crypto.subtle.sign('HMAC', cryptoKey, utf8.encode(payload));
     return `${payload}.${toBase64UrlBytes(new Uint8Array(sigBuf))}`;
   }
 
@@ -304,7 +425,7 @@ export function createArtifactStore(options: ArtifactStoreOptions = {}) {
     secretOverride?: string
   ): Promise<SignedArtifactClaims | null> {
     const secret = secretOverride?.trim() || defaultSigningSecret;
-    if (!secret) return null;
+    if (!secret || typeof token !== 'string') return null;
     const dotIdx = token.lastIndexOf('.');
     if (dotIdx <= 0) return null;
     const payload = token.slice(0, dotIdx);
@@ -312,21 +433,34 @@ export function createArtifactStore(options: ArtifactStoreOptions = {}) {
     if (!providedSig) return null;
 
     const cryptoKey = await importArtifactHmacKey(secret);
-    const expectedBuf = await globalThis.crypto.subtle.sign('HMAC', cryptoKey, new TextEncoder().encode(payload));
+    const expectedBuf = await globalThis.crypto.subtle.sign('HMAC', cryptoKey, utf8.encode(payload));
     if (!timingSafeEqual(providedSig, new Uint8Array(expectedBuf))) return null;
 
     const payloadBytes = fromBase64UrlBytes(payload);
     if (!payloadBytes) return null;
     try {
-      const parsed = JSON.parse(new TextDecoder().decode(payloadBytes)) as SignedArtifactClaims;
+      const parsed = sanitizeArtifactJson(
+        JSON.parse(new TextDecoder().decode(payloadBytes))
+      ) as SignedArtifactClaims;
       if (
         !parsed ||
+        typeof parsed !== 'object' ||
+        Array.isArray(parsed) ||
         typeof parsed.key !== 'string' ||
         typeof parsed.actorId !== 'string' ||
-        typeof parsed.exp !== 'number'
+        !parsed.actorId.trim() ||
+        typeof parsed.exp !== 'number' ||
+        !Number.isFinite(parsed.exp)
       ) {
         return null;
       }
+      if (
+        parsed.version !== undefined &&
+        (typeof parsed.version !== 'number' || !Number.isInteger(parsed.version) || parsed.version < 1)
+      ) {
+        return null;
+      }
+      assertSafeArtifactKey(parsed.key);
       if (Math.floor(Date.now() / 1000) >= parsed.exp) return null;
       return parsed;
     } catch {
@@ -342,9 +476,26 @@ export function createArtifactStore(options: ArtifactStoreOptions = {}) {
     ttlSeconds?: number;
     secret?: string;
   }): Promise<string> {
-    const token = await createSignedAccessToken(input);
-    const url = new URL(input.baseUrl);
-    url.searchParams.set('artifact', input.key.trim());
+    const safeKey = assertSafeArtifactKey(input.key);
+    const token = await createSignedAccessToken({ ...input, key: safeKey });
+    const rawBaseUrl = typeof input.baseUrl === 'string' ? input.baseUrl : '';
+    const trimmedBaseUrl = rawBaseUrl.trim();
+    if (CONTROL_CHAR_RE.test(rawBaseUrl) || !HTTP_HIER_RE.test(trimmedBaseUrl)) {
+      throw new ValdevraArtifactError('INVALID_URL', 'Signed artifact baseUrl must use http or https protocol');
+    }
+    let url: URL;
+    try {
+      url = new URL(trimmedBaseUrl);
+    } catch {
+      throw new ValdevraArtifactError('INVALID_URL', 'Signed artifact baseUrl must be a valid URL');
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      throw new ValdevraArtifactError('INVALID_URL', 'Signed artifact baseUrl must use http or https protocol');
+    }
+    if (url.username || url.password) {
+      throw new ValdevraArtifactError('INVALID_URL', 'Signed artifact baseUrl must not contain embedded credentials');
+    }
+    url.searchParams.set('artifact', safeKey);
     url.searchParams.set('token', token);
     return url.toString();
   }
@@ -361,9 +512,12 @@ export function createArtifactStore(options: ArtifactStoreOptions = {}) {
     save,
     load,
     openReadStream,
-    listVersions: (key: string) => backend.listVersions(key),
+    listVersions: (key: string) => backend.listVersions(assertSafeArtifactKey(key)),
     listByOwner,
-    delete: (key: string, version?: number) => backend.delete(key, version),
+    delete: (key: string, version?: number) => {
+      assertValidArtifactVersion(version);
+      return backend.delete(assertSafeArtifactKey(key), version);
+    },
     purgeExpired,
     createSignedAccessToken,
     verifySignedAccessToken,

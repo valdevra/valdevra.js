@@ -538,12 +538,153 @@ return {
   scaffoldFiles: scaffold.map((f) => f.path),
 };`,
   },
+  {
+    id: 'native-view-forms-compiler',
+    title: 'Native View, Reactive Form & Compiler',
+    subtitle: 'Zero-React defineComponent(), signal createForm(), and <vwf-template> SourceMap v3 compilation',
+    filename: 'src/ui/checkout.tsx',
+    code: `import { defineComponent, h, Show, For, renderViewToString } from '@valdevra/core/view';
+import { createForm } from '@valdevra/core/form';
+import { compileValdevraSource } from '@valdevra/core/compiler';
+import { v } from '@valdevra/core/validator';
+
+const SummaryView = defineComponent(
+  (props) =>
+    h(
+      'section',
+      { className: 'summary-card' },
+      h('h2', null, props.title),
+      h(Show, {
+        when: props.items.length > 0,
+        fallback: h('p', null, 'Empty cart'),
+        children: h(
+          'ul',
+          null,
+          h(For, {
+            each: props.items,
+            keyFn: (x) => x,
+            children: (x) => h('li', null, x),
+          })
+        ),
+      })
+    ),
+  { name: 'SummaryView', island: true }
+);
+
+const viewOut = renderViewToString(h(SummaryView, { title: 'Edge Plan', items: ['Workers', 'KV', 'Islands'] }));
+console.log('Native View SSR HTML chars:', viewOut.html.length, 'Islands:', viewOut.islands.length);
+
+const form = createForm({
+  initialValues: { email: 'ops@valdevra.dev', seats: 3 },
+  schema: v.object({ email: v.string().email(), seats: v.number().int().min(1) }),
+});
+form.setValue('seats', 5);
+const validation = await form.validateAll();
+
+const compiled = compileValdevraSource({
+  file: 'src/Badge.tsx',
+  target: 'client',
+  sourceMaps: true,
+  source: \`export function Badge() {
+  return <vwf-template><span className="tag">Ready</span></vwf-template>;
+}\`,
+});
+console.log('Form valid:', validation.valid, 'Compiled directives:', compiled.analysis.directives);
+
+return {
+  nativeViewHtml: viewOut.html,
+  formValues: form.values.get(),
+  formValid: validation.valid,
+  compiledCode: compiled.code,
+  hasSourceMap: Boolean(compiled.sourceMap),
+};`,
+  },
+  {
+    id: 'styles-i18n-security',
+    title: 'Scoped CSS, i18n, Security & Tag Cache',
+    subtitle: 'Deterministic style scoping, RTL localization, SSRF checks & bounded tag LRU invalidation',
+    filename: 'src/platform/hardening.ts',
+    code: `import { scopeCss } from '@valdevra/core/styles';
+import { createI18n } from '@valdevra/core/i18n';
+import { validateOutboundUrl, resolveSafePath, generateCspNonce } from '@valdevra/core/security';
+import { createTagCache } from '@valdevra/core/store';
+
+const scoped = scopeCss('.panel { padding: 12px; }', 'DeployPanel');
+const i18n = createI18n({
+  defaultLocale: 'en',
+  supportedLocales: ['en', 'ar'],
+  messages: {
+    en: { status: { one: '1 region live', other: '{{count}} regions live' } },
+    ar: { status: { one: 'منطقة واحدة نشطة', other: '{{count}} مناطق نشطة' } },
+  },
+});
+i18n.setLocale('ar');
+
+const ssrfBlocked = validateOutboundUrl('http://169.254.169.254/latest/meta-data');
+const safePath = resolveSafePath('/srv/uploads', 'releases/v1.json');
+
+const cache = createTagCache({ maxEntries: 16 });
+cache.set('edge:config', { region: 'eu-west' }, { tags: ['config', 'edge'] });
+const invalidated = cache.invalidateTag('edge');
+
+console.log('Scoped attribute:', scoped.scopeId, 'RTL direction:', i18n.direction.get());
+console.log('SSRF blocked reason:', ssrfBlocked.reason, 'Invalidated entries:', invalidated);
+
+return {
+  scopeId: scoped.scopeId,
+  arabicLabel: i18n.t('status', { count: 4 }),
+  direction: i18n.direction.get(),
+  cspNonceLength: generateCspNonce().length,
+  ssrfAllowed: ssrfBlocked.ok,
+  safePath: safePath.safeRelativePath,
+  cacheStats: cache.getStats(),
+};`,
+  },
 ];
 
 function stripImportsForSandbox(source: string): string {
   return source
-    .replace(/^\s*import\s+[\s\S]*?from\s+['"]@valdevra\/core['"];?\s*$/gm, '')
+    .replace(
+      /^\s*import\s+(?:type\s+)?(?:[^;'"]*?\s+from\s+)?['"]@valdevra\/(?:core|server|types|react|cli|ai-core|ai-models|ai-memory|ai-agents|ai-evals|ai-protocols)(?:\/[a-z0-9-]+)?['"];?(?:[ \t]*\/\/[^\r\n]*)?\s*$/gm,
+      ''
+    )
     .trim();
+}
+
+function safeToString(value: unknown): string {
+  try {
+    return String(value);
+  } catch {
+    return '[Unserializable]';
+  }
+}
+
+function formatSandboxLogArg(arg: unknown, pretty = false): string {
+  if (typeof arg === 'string') return arg;
+  if (typeof arg === 'bigint' || typeof arg === 'symbol') return arg.toString();
+  if (arg instanceof Error) return `${arg.name}: ${arg.message}`;
+  const stack: object[] = [];
+  try {
+    const serialized = JSON.stringify(
+      arg,
+      function (this: unknown, _key: string, val: unknown) {
+        if (typeof val === 'bigint' || typeof val === 'symbol') return val.toString();
+        if (val instanceof Error) return `${val.name}: ${val.message}`;
+        if (typeof val === 'object' && val !== null) {
+          while (stack.length > 0 && stack[stack.length - 1] !== this) {
+            stack.pop();
+          }
+          if (stack.includes(val)) return '[Circular]';
+          stack.push(val);
+        }
+        return val;
+      },
+      pretty ? 2 : undefined
+    );
+    return serialized ?? safeToString(arg);
+  } catch {
+    return safeToString(arg);
+  }
 }
 
 export async function executeValdevraSnippet(code: string): Promise<SandboxExecutionResult> {
@@ -551,29 +692,34 @@ export async function executeValdevraSnippet(code: string): Promise<SandboxExecu
   const start = performance.now();
   valdevraCore.clearSignalRegistry();
 
+  const MAX_SANDBOX_LOGS = 500;
+  let logsTruncated = false;
+  const pushLog = (line: string) => {
+    if (logs.length >= MAX_SANDBOX_LOGS) {
+      if (!logsTruncated) {
+        logsTruncated = true;
+        logs.push(`[warn] Log output truncated at ${MAX_SANDBOX_LOGS} entries.`);
+      }
+      return;
+    }
+    logs.push(line);
+  };
+
   const customConsole = {
     log: (...args: unknown[]) => {
-      logs.push(
-        args
-          .map((arg) => (typeof arg === 'string' ? arg : JSON.stringify(arg, null, 2)))
-          .join(' ')
-      );
+      pushLog(args.map((arg) => formatSandboxLogArg(arg, true)).join(' '));
+    },
+    info: (...args: unknown[]) => {
+      pushLog('[info] ' + args.map((arg) => formatSandboxLogArg(arg, true)).join(' '));
+    },
+    debug: (...args: unknown[]) => {
+      pushLog('[debug] ' + args.map((arg) => formatSandboxLogArg(arg, false)).join(' '));
     },
     warn: (...args: unknown[]) => {
-      logs.push(
-        '[warn] ' +
-          args
-            .map((arg) => (typeof arg === 'string' ? arg : JSON.stringify(arg)))
-            .join(' ')
-      );
+      pushLog('[warn] ' + args.map((arg) => formatSandboxLogArg(arg, false)).join(' '));
     },
     error: (...args: unknown[]) => {
-      logs.push(
-        '[error] ' +
-          args
-            .map((arg) => (typeof arg === 'string' ? arg : JSON.stringify(arg)))
-            .join(' ')
-      );
+      pushLog('[error] ' + args.map((arg) => formatSandboxLogArg(arg, false)).join(' '));
     },
   };
 
@@ -594,6 +740,7 @@ export async function executeValdevraSnippet(code: string): Promise<SandboxExecu
       'defineRoute',
       'createStore',
       'createQueryClient',
+      'createTagCache',
       'createPipeline',
       'cors',
       'rateLimit',
@@ -646,6 +793,32 @@ export async function executeValdevraSnippet(code: string): Promise<SandboxExecu
       'defineIsland',
       'buildPreloadLinks',
       'generateResourceScaffold',
+      'defineComponent',
+      'h',
+      'Show',
+      'For',
+      'renderViewToString',
+      'createForm',
+      'compileValdevraSource',
+      'scopeCss',
+      'createI18n',
+      'validateOutboundUrl',
+      'resolveSafePath',
+      'generateCspNonce',
+      'reactive',
+      'watch',
+      'createSpy',
+      'spyOn',
+      'createFakeClock',
+      'createSnapshotStore',
+      'createTestFixture',
+      'renderTestView',
+      'createTestHttpClient',
+      'parseDotEnv',
+      'loadEnvHierarchy',
+      'pickClientEnv',
+      'defineConfigSchema',
+      'createConfigStore',
       'console',
       body
     );
@@ -661,6 +834,7 @@ export async function executeValdevraSnippet(code: string): Promise<SandboxExecu
       valdevraCore.defineRoute,
       valdevraCore.createStore,
       valdevraCore.createQueryClient,
+      valdevraCore.createTagCache,
       valdevraCore.createPipeline,
       valdevraCore.cors,
       valdevraCore.rateLimit,
@@ -713,6 +887,32 @@ export async function executeValdevraSnippet(code: string): Promise<SandboxExecu
       valdevraCore.defineIsland,
       valdevraCore.buildPreloadLinks,
       valdevraCore.generateResourceScaffold,
+      valdevraCore.defineComponent,
+      valdevraCore.h,
+      valdevraCore.Show,
+      valdevraCore.For,
+      valdevraCore.renderViewToString,
+      valdevraCore.createForm,
+      valdevraCore.compileValdevraSource,
+      valdevraCore.scopeCss,
+      valdevraCore.createI18n,
+      valdevraCore.validateOutboundUrl,
+      valdevraCore.resolveSafePath,
+      valdevraCore.generateCspNonce,
+      valdevraCore.reactive,
+      valdevraCore.watch,
+      valdevraCore.createSpy,
+      valdevraCore.spyOn,
+      valdevraCore.createFakeClock,
+      valdevraCore.createSnapshotStore,
+      valdevraCore.createTestFixture,
+      valdevraCore.renderTestView,
+      valdevraCore.createTestHttpClient,
+      valdevraCore.parseDotEnv,
+      valdevraCore.loadEnvHierarchy,
+      valdevraCore.pickClientEnv,
+      valdevraCore.defineConfigSchema,
+      valdevraCore.createConfigStore,
       customConsole
     );
 

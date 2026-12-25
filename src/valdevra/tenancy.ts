@@ -1,3 +1,5 @@
+import { CONTROL_CHAR_RE, UNSAFE_KEYS as UNSAFE_TENANT_KEYS } from './htmlInternals.ts';
+import { readHeaderCI } from './runtimeInternals.ts';
 import { createContextKey, type VwfContextKey } from './runtime.ts';
 import type { NamedMiddleware, ValdevraRequest } from './middleware.ts';
 import type { WhereFilter } from './repository.ts';
@@ -65,6 +67,33 @@ function normalizeTenantSlug(raw: string): string {
     .replace(/^-|-$/g, '');
 }
 
+
+function sanitizeTenantMetadata(
+  raw: Record<string, string | number | boolean> | undefined
+): Record<string, string | number | boolean> {
+  const clean: Record<string, string | number | boolean> = {};
+  if (!raw || typeof raw !== 'object') return clean;
+  for (const [k, v] of Object.entries(raw)) {
+    if (UNSAFE_TENANT_KEYS.has(k)) continue;
+    Object.defineProperty(clean, k, {
+      value: v,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  return clean;
+}
+
+function cloneTenantRecord(record: TenantRecord): TenantRecord {
+  return {
+    ...record,
+    allowedRegions: [...record.allowedRegions],
+    quotas: { ...record.quotas },
+    metadata: sanitizeTenantMetadata(record.metadata),
+  };
+}
+
 export interface RegisterTenantInput {
   id?: string;
   slug: string;
@@ -77,7 +106,17 @@ export interface RegisterTenantInput {
   metadata?: Record<string, string | number | boolean>;
 }
 
-export function createTenantRegistry(initialTenants: RegisterTenantInput[] = []) {
+export interface CreateTenantRegistryOptions {
+  maxTenants?: number;
+}
+
+export function createTenantRegistry(
+  initialTenants: RegisterTenantInput[] = [],
+  options: CreateTenantRegistryOptions = {}
+) {
+  const rawMaxTenants = options.maxTenants;
+  const maxTenants =
+    rawMaxTenants !== undefined && Number.isFinite(rawMaxTenants) ? Math.max(1, Math.floor(rawMaxTenants)) : 500;
   const byId = new Map<string, TenantRecord>();
   const slugToId = new Map<string, string>();
   const requestBuckets = new Map<string, { windowStartMs: number; count: number }>();
@@ -89,9 +128,19 @@ export function createTenantRegistry(initialTenants: RegisterTenantInput[] = [])
       throw new ValdevraTenantError('INVALID_TENANT', 'Tenant slug must contain at least 2 valid characters', 400);
     }
     const id = input.id?.trim() || `tnt_${slug.replace(/-/g, '_')}`;
+    if (!id || /[\x00-\x1f\x7f\s/:\\]/.test(id)) {
+      throw new ValdevraTenantError('INVALID_TENANT', 'Tenant id contains invalid characters', 400);
+    }
     const existingBySlug = slugToId.get(slug);
     if (existingBySlug && existingBySlug !== id) {
       throw new ValdevraTenantError('INVALID_TENANT', `Tenant slug "${slug}" is already registered`, 409);
+    }
+    if (!byId.has(id) && byId.size >= maxTenants) {
+      throw new ValdevraTenantError(
+        'TENANT_QUOTA_EXCEEDED',
+        `Tenant registry capacity reached (maxTenants=${maxTenants})`,
+        429
+      );
     }
 
     const record: TenantRecord = {
@@ -107,16 +156,22 @@ export function createTenantRegistry(initialTenants: RegisterTenantInput[] = [])
         maxStorageBytes: input.quotas?.maxStorageBytes ?? 50 * 1024 * 1024,
         maxMembers: input.quotas?.maxMembers ?? 25,
       },
-      metadata: { ...(input.metadata ?? {}) },
+      metadata: sanitizeTenantMetadata(input.metadata),
       createdAt: new Date().toISOString(),
     };
 
+    const existingRecord = byId.get(id);
+    if (existingRecord && existingRecord.slug !== slug && slugToId.get(existingRecord.slug) === id) {
+      slugToId.delete(existingRecord.slug);
+    }
+
     byId.set(id, record);
     slugToId.set(slug, id);
-    return { ...record, quotas: { ...record.quotas }, metadata: { ...record.metadata } };
+    return cloneTenantRecord(record);
   }
 
   function getTenant(idOrSlug: string): TenantRecord | null {
+    if (typeof idOrSlug !== 'string') return null;
     const key = idOrSlug.trim();
     if (!key) return null;
     const direct = byId.get(key);
@@ -131,7 +186,7 @@ export function createTenantRegistry(initialTenants: RegisterTenantInput[] = [])
       throw new ValdevraTenantError('TENANT_NOT_FOUND', `Tenant "${idOrSlug}" not found`, 404);
     }
     tenant.status = status;
-    return tenant;
+    return cloneTenantRecord(tenant);
   }
 
   function checkAndConsumeRequestQuota(idOrSlug: string, nowMs = Date.now()): {
@@ -143,7 +198,14 @@ export function createTenantRegistry(initialTenants: RegisterTenantInput[] = [])
     if (!tenant) {
       throw new ValdevraTenantError('TENANT_NOT_FOUND', `Tenant "${idOrSlug}" not found`, 404);
     }
-    const limit = tenant.quotas.maxRequestsPerMinute ?? 600;
+    const rawLimit = tenant.quotas.maxRequestsPerMinute ?? 600;
+    const limit = Number.isFinite(rawLimit) ? Math.max(0, Math.floor(rawLimit)) : 0;
+    if (limit === 0) {
+      return { allowed: false, remaining: 0, limit: 0 };
+    }
+    if (!Number.isFinite(nowMs)) {
+      throw new ValdevraTenantError('INVALID_TENANT', 'Request quota timestamp must be finite', 400);
+    }
     const current = requestBuckets.get(tenant.id);
     if (!current || nowMs - current.windowStartMs >= 60_000) {
       requestBuckets.set(tenant.id, { windowStartMs: nowMs, count: 1 });
@@ -157,6 +219,9 @@ export function createTenantRegistry(initialTenants: RegisterTenantInput[] = [])
   }
 
   function recordStorageDelta(idOrSlug: string, deltaBytes: number): number {
+    if (!Number.isFinite(deltaBytes)) {
+      throw new ValdevraTenantError('INVALID_TENANT', 'Storage deltaBytes must be a finite number', 400);
+    }
     const tenant = getTenant(idOrSlug);
     if (!tenant) {
       throw new ValdevraTenantError('TENANT_NOT_FOUND', `Tenant "${idOrSlug}" not found`, 404);
@@ -164,7 +229,7 @@ export function createTenantRegistry(initialTenants: RegisterTenantInput[] = [])
     const prev = storageUsage.get(tenant.id) ?? 0;
     const next = Math.max(0, prev + deltaBytes);
     const maxBytes = tenant.quotas.maxStorageBytes;
-    if (maxBytes !== undefined && next > maxBytes) {
+    if (maxBytes !== undefined && (!Number.isFinite(maxBytes) || next > maxBytes)) {
       throw new ValdevraTenantError(
         'TENANT_QUOTA_EXCEEDED',
         `Tenant "${tenant.slug}" storage quota exceeded (${next}B > ${maxBytes}B)`,
@@ -185,12 +250,7 @@ export function createTenantRegistry(initialTenants: RegisterTenantInput[] = [])
   }
 
   function listTenants(): TenantRecord[] {
-    return Array.from(byId.values()).map((t) => ({
-      ...t,
-      allowedRegions: [...t.allowedRegions],
-      quotas: { ...t.quotas },
-      metadata: { ...t.metadata },
-    }));
+    return Array.from(byId.values()).map(cloneTenantRecord);
   }
 
   for (const seed of initialTenants) {
@@ -219,6 +279,8 @@ export interface ResolveTenantOptions {
   pathPrefix?: string;
   queryParam?: string;
   allowSuspended?: boolean;
+  /** Trust X-Forwarded-Host header for subdomain resolution (disabled by default to prevent header spoofing). */
+  trustProxy?: boolean;
 }
 
 function getHeaderCaseInsensitive(headers: Record<string, string> | Headers | undefined, name: string): string | null {
@@ -226,11 +288,7 @@ function getHeaderCaseInsensitive(headers: Record<string, string> | Headers | un
   if (typeof Headers !== 'undefined' && headers instanceof Headers) {
     return headers.get(name);
   }
-  const target = name.toLowerCase();
-  for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() === target && v) return v;
-  }
-  return null;
+  return readHeaderCI(headers as Record<string, string>, name.toLowerCase()) ?? null;
 }
 
 export function resolveTenantFromRequest(
@@ -238,12 +296,26 @@ export function resolveTenantFromRequest(
   options: ResolveTenantOptions
 ): TenantResolution | null {
   const strategies = options.strategies ?? ['header', 'subdomain', 'path', 'query'];
-  const headerName = (options.headerName ?? 'x-tenant-id').toLowerCase();
+  const rawHeaderName = options.headerName ?? 'x-tenant-id';
+  if (CONTROL_CHAR_RE.test(rawHeaderName)) {
+    throw new ValdevraTenantError('INVALID_TENANT', 'Tenant header name contains invalid control characters', 400);
+  }
+  const headerName = rawHeaderName.toLowerCase();
   const pathPrefix = options.pathPrefix ?? '/t/';
   const queryParam = options.queryParam ?? 'tenant';
+  if (CONTROL_CHAR_RE.test(queryParam)) {
+    throw new ValdevraTenantError('INVALID_TENANT', 'Tenant query parameter name contains invalid control characters', 400);
+  }
 
   const isWebRequest = typeof Request !== 'undefined' && req instanceof Request;
-  const url = isWebRequest ? new URL(req.url) : null;
+  let url: URL | null = null;
+  if (isWebRequest) {
+    try {
+      url = new URL(req.url);
+    } catch {
+      throw new ValdevraTenantError('INVALID_TENANT', 'Malformed request URL for tenant resolution', 400);
+    }
+  }
   const pathname = url ? url.pathname : (req as Pick<ValdevraRequest, 'path'>).path;
   const headers = isWebRequest ? req.headers : (req as Pick<ValdevraRequest, 'headers'>).headers;
   const queryMap = isWebRequest ? undefined : (req as Pick<ValdevraRequest, 'query'>).query;
@@ -255,6 +327,9 @@ export function resolveTenantFromRequest(
   for (const strategy of strategies) {
     if (strategy === 'header') {
       const val = getHeaderCaseInsensitive(headers, headerName);
+      if (val && CONTROL_CHAR_RE.test(val)) {
+        throw new ValdevraTenantError('INVALID_TENANT', 'Tenant header contains invalid control characters', 400);
+      }
       if (val && val.trim()) {
         candidate = val.trim();
         matchedStrategy = 'header';
@@ -262,13 +337,21 @@ export function resolveTenantFromRequest(
       }
     } else if (strategy === 'subdomain') {
       const hostRaw =
-        getHeaderCaseInsensitive(headers, 'x-forwarded-host') ??
+        (options.trustProxy ? getHeaderCaseInsensitive(headers, 'x-forwarded-host') : null) ??
         getHeaderCaseInsensitive(headers, 'host') ??
         url?.hostname ??
         '';
-      const hostname = hostRaw.split(':')[0]?.toLowerCase() ?? '';
+      if (hostRaw && CONTROL_CHAR_RE.test(hostRaw)) {
+        throw new ValdevraTenantError('INVALID_TENANT', 'Tenant host header contains invalid control characters', 400);
+      }
+      const firstHost = hostRaw.split(',')[0]?.trim().toLowerCase() ?? '';
+      const hostname = (
+        firstHost.startsWith('[')
+          ? firstHost.replace(/\]:\d+$/, ']')
+          : firstHost.split(':')[0] ?? ''
+      ).replace(/\.+$/, '');
       if (options.baseDomain) {
-        const suffix = `.${options.baseDomain.toLowerCase()}`;
+        const suffix = `.${options.baseDomain.toLowerCase().replace(/\.+$/, '')}`;
         if (hostname.endsWith(suffix) && hostname.length > suffix.length) {
           const sub = hostname.slice(0, hostname.length - suffix.length);
           if (sub && !sub.includes('.') && sub !== 'www' && sub !== 'api') {
@@ -286,19 +369,36 @@ export function resolveTenantFromRequest(
         }
       }
     } else if (strategy === 'path') {
-      if (pathname.startsWith(pathPrefix)) {
-        const rest = pathname.slice(pathPrefix.length);
+      const hasPrefixBoundary =
+        pathPrefix.endsWith('/') ||
+        pathname.length === pathPrefix.length ||
+        pathname[pathPrefix.length] === '/';
+      if (pathname.startsWith(pathPrefix) && hasPrefixBoundary) {
+        const rawRest = pathname.slice(pathPrefix.length);
+        const rest = rawRest.startsWith('/') ? rawRest.slice(1) : rawRest;
         const slashIdx = rest.indexOf('/');
         const slug = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
         if (slug) {
-          candidate = decodeURIComponent(slug);
+          try {
+            candidate = decodeURIComponent(slug);
+          } catch {
+            throw new ValdevraTenantError('INVALID_TENANT', 'Malformed tenant identifier in request path', 400);
+          }
           matchedStrategy = 'path';
           strippedPath = slashIdx === -1 ? '/' : rest.slice(slashIdx) || '/';
           break;
         }
       }
     } else if (strategy === 'query') {
-      const qVal = url ? url.searchParams.get(queryParam) : queryMap?.[queryParam] ?? null;
+      const qValRaw = url
+        ? url.searchParams.get(queryParam)
+        : queryMap && Object.prototype.hasOwnProperty.call(queryMap, queryParam)
+        ? queryMap[queryParam]
+        : null;
+      const qVal = typeof qValRaw === 'string' ? qValRaw : null;
+      if (qVal && CONTROL_CHAR_RE.test(qVal)) {
+        throw new ValdevraTenantError('INVALID_TENANT', 'Tenant query parameter contains invalid control characters', 400);
+      }
       if (qVal && qVal.trim()) {
         candidate = qVal.trim();
         matchedStrategy = 'query';
@@ -308,6 +408,9 @@ export function resolveTenantFromRequest(
   }
 
   if (!candidate || !matchedStrategy) return null;
+  if (CONTROL_CHAR_RE.test(candidate)) {
+    throw new ValdevraTenantError('INVALID_TENANT', 'Tenant identifier contains invalid control characters', 400);
+  }
   const tenant = options.registry.getTenant(candidate);
   if (!tenant) {
     throw new ValdevraTenantError('TENANT_NOT_FOUND', `Tenant "${candidate}" is not registered`, 404);
@@ -374,8 +477,8 @@ export function tenantMiddleware(options: TenantMiddlewareOptions): NamedMiddlew
       ctx.state.tenant = resolution.tenant;
       ctx.state.tenantId = resolution.tenant.id;
       ctx.state.tenantResolution = resolution;
-      ctx.res.headers['x-valdevra-tenant'] = resolution.tenant.id;
-      ctx.res.headers['x-valdevra-tenant-isolation'] = resolution.tenant.isolationMode;
+      ctx.res.headers['x-valdevra-tenant'] = resolution.tenant.id.replace(/[\x00-\x1f\x7f]/g, '');
+      ctx.res.headers['x-valdevra-tenant-isolation'] = resolution.tenant.isolationMode.replace(/[\x00-\x1f\x7f]/g, '');
 
       await next();
     },
@@ -388,21 +491,75 @@ export function scopeWhereByTenant<TRecord extends Record<string, unknown>>(
   tenantField: keyof TRecord & string = 'tenantId' as keyof TRecord & string
 ): WhereFilter<TRecord> {
   const cleanTenant = tenantId.trim();
-  if (!cleanTenant) {
+  if (!cleanTenant || CONTROL_CHAR_RE.test(tenantId)) {
     throw new ValdevraTenantError('INVALID_TENANT', 'Cannot scope repository query without a non-empty tenantId', 400);
   }
-  return {
-    ...(where ?? {}),
-    [tenantField]: cleanTenant,
-  } as WhereFilter<TRecord>;
+  if (UNSAFE_TENANT_KEYS.has(tenantField)) {
+    throw new ValdevraTenantError('INVALID_TENANT', `Unsafe tenant field "${tenantField}"`, 400);
+  }
+  const scoped: Record<string, unknown> = {};
+  if (where && typeof where === 'object') {
+    for (const [k, v] of Object.entries(where as Record<string, unknown>)) {
+      if (UNSAFE_TENANT_KEYS.has(k)) continue;
+      Object.defineProperty(scoped, k, {
+        value: v,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
+  }
+  Object.defineProperty(scoped, tenantField, {
+    value: cleanTenant,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+  return scoped as WhereFilter<TRecord>;
 }
 
 export function scopeArtifactKeyForTenant(tenantId: string, artifactKey: string): string {
-  const cleanTenant = tenantId.trim().replace(/^\/+|\/+$/g, '');
-  const cleanKey = artifactKey.trim().replace(/^\/+/, '');
-  if (!cleanTenant || !cleanKey) {
-    throw new ValdevraTenantError('INVALID_TENANT', 'Tenant ID and artifact key must be non-empty', 400);
+  const rawTenant = tenantId.trim();
+  const rawKey = artifactKey.trim();
+  if (
+    !rawTenant ||
+    !rawKey ||
+    CONTROL_CHAR_RE.test(tenantId) ||
+    CONTROL_CHAR_RE.test(artifactKey) ||
+    /[\x00-\x1f\x7f\\]/.test(rawTenant) ||
+    /[\x00-\x1f\x7f\\]/.test(rawKey) ||
+    /%(?:00|2e|2f|5c)/i.test(rawTenant) ||
+    /%(?:00|2e|2f|5c)/i.test(rawKey)
+  ) {
+    throw new ValdevraTenantError('INVALID_TENANT', 'Tenant ID and artifact key must be valid and non-empty', 400);
   }
+  let decodedKey = rawKey;
+  let converged = false;
+  for (let pass = 0; pass < 8; pass++) {
+    let next: string;
+    try {
+      next = decodeURIComponent(decodedKey);
+    } catch {
+      throw new ValdevraTenantError('INVALID_TENANT', `Malformed percent-encoding in artifact key "${artifactKey}"`, 400);
+    }
+    if (next === decodedKey) {
+      converged = true;
+      break;
+    }
+    decodedKey = next;
+  }
+  if (!converged || /[\x00-\x1f\x7f\\]/.test(decodedKey)) {
+    throw new ValdevraTenantError('INVALID_TENANT', `Unsafe artifact key "${artifactKey}"`, 400);
+  }
+  const cleanTenant = rawTenant.replace(/^\/+|\/+$/g, '');
+  if (!cleanTenant || cleanTenant.includes('/') || cleanTenant === '.' || cleanTenant === '..') {
+    throw new ValdevraTenantError('INVALID_TENANT', `Invalid tenant identifier "${tenantId}"`, 400);
+  }
+  const keySegments = decodedKey.replace(/^\/+/, '').split('/').filter(Boolean);
+  if (keySegments.length === 0 || keySegments.some((seg) => seg === '.' || seg === '..')) {
+    throw new ValdevraTenantError('INVALID_TENANT', `Unsafe artifact key "${artifactKey}"`, 400);
+  }
+  const cleanKey = keySegments.join('/');
   if (cleanKey.startsWith(`tenants/${cleanTenant}/`)) return cleanKey;
   return `tenants/${cleanTenant}/${cleanKey}`;
 }
@@ -410,8 +567,14 @@ export function scopeArtifactKeyForTenant(tenantId: string, artifactKey: string)
 export function scopeCacheKeyForTenant(tenantId: string, cacheKey: string): string {
   const cleanTenant = tenantId.trim();
   const cleanKey = cacheKey.trim();
-  if (!cleanTenant || !cleanKey) {
-    throw new ValdevraTenantError('INVALID_TENANT', 'Tenant ID and cache key must be non-empty', 400);
+  if (
+    !cleanTenant ||
+    !cleanKey ||
+    CONTROL_CHAR_RE.test(tenantId) ||
+    CONTROL_CHAR_RE.test(cacheKey) ||
+    /[\x00-\x1f\x7f\s:]/.test(cleanTenant)
+  ) {
+    throw new ValdevraTenantError('INVALID_TENANT', 'Tenant ID and cache key must be valid and non-empty', 400);
   }
   return `tenant:${cleanTenant}:${cleanKey}`;
 }

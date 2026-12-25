@@ -1,3 +1,5 @@
+import { stripCommentsLexical } from './compiler.ts';
+
 export interface BundleModuleInput {
   name: string;
   code: string;
@@ -26,11 +28,7 @@ export interface BundleReport {
 }
 
 function stripCommentsAndWhitespace(source: string): string {
-  return source
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/^\s*\/\/.*$/gm, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+  return stripCommentsLexical(source).replace(/\s+/g, ' ').trim();
 }
 
 function utf8ByteLength(text: string): number {
@@ -41,12 +39,26 @@ export function analyzeBundle(
   entryModuleName: string,
   modules: BundleModuleInput[]
 ): BundleReport {
-  const byName = new Map<string, BundleModuleInput>(modules.map((m) => [m.name, m]));
+  const byName = new Map<string, BundleModuleInput>();
+  for (const mod of modules) {
+    byName.set(mod.name, mod);
+  }
+  const uniqueModules = Array.from(byName.values());
   const reachable = new Set<string>();
 
-  const queue: string[] = byName.has(entryModuleName) ? [entryModuleName] : [];
-  while (queue.length > 0) {
-    const current = queue.shift()!;
+  const queue: string[] = [];
+  if (byName.has(entryModuleName)) {
+    queue.push(entryModuleName);
+  }
+  // Side-effectful modules and their transitive dependencies stay reachable
+  for (const mod of uniqueModules) {
+    if (mod.sideEffects) {
+      queue.push(mod.name);
+    }
+  }
+  let cursor = 0;
+  while (cursor < queue.length) {
+    const current = queue[cursor++];
     if (reachable.has(current)) continue;
     reachable.add(current);
     const mod = byName.get(current);
@@ -58,22 +70,15 @@ export function analyzeBundle(
     }
   }
 
-  // Side-effectful modules stay reachable even without direct import edges
-  for (const mod of modules) {
-    if (mod.sideEffects) {
-      reachable.add(mod.name);
-    }
-  }
-
   let totalRawBytes = 0;
   let totalMinifiedBytes = 0;
   let activeMinifiedBytes = 0;
 
-  const analyzed: BundleModuleMetric[] = modules.map((mod) => {
+  const analyzed: BundleModuleMetric[] = uniqueModules.map((mod) => {
     const rawBytes = utf8ByteLength(mod.code);
     const min = stripCommentsAndWhitespace(mod.code);
     const minifiedBytes = utf8ByteLength(min);
-    const gzipEstimateBytes = Math.max(24, Math.round(minifiedBytes * 0.42));
+    const gzipEstimateBytes = minifiedBytes === 0 ? 0 : Math.max(24, Math.round(minifiedBytes * 0.42));
     const isReachable = reachable.has(mod.name);
 
     totalRawBytes += rawBytes;
@@ -88,7 +93,7 @@ export function analyzeBundle(
       minifiedBytes,
       gzipEstimateBytes,
       reachable: isReachable,
-      imports: mod.imports,
+      imports: [...mod.imports],
     };
   });
 

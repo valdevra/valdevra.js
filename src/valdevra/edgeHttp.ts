@@ -1,10 +1,27 @@
-import type { MiddlewareFn, NamedMiddleware, ValdevraRequest } from './middleware.ts';
-import type { EndpointDefinition, PageDefinition } from './ssr.ts';
-import { compileAppRoutes } from './ssr.ts';
+import {
+  compress as compressMiddleware,
+  timeout as timeoutMiddleware,
+  type CompressOptions,
+  type MiddlewareFn,
+  type NamedMiddleware,
+  type SupportedCompressionEncoding,
+  type ValdevraRequest,
+} from './middleware.ts';
+import { CONTROL_CHAR_RE, escapeHtmlText, HTTP_HIER_RE, UNSAFE_KEYS as UNSAFE_OBJECT_KEYS } from './htmlInternals.ts';
+import { readHeaderCI, setOwn, toSafeIso, utf8, utf8Dec } from './runtimeInternals.ts';
+import type { EndpointDefinition, EndpointUploadedFile, PageDefinition } from './ssr.ts';
+import { compileAppRoutes, matchesIfNoneMatch } from './ssr.ts';
+export { matchesIfNoneMatch };
 import { generateOpenApiSpec } from './openapi.ts';
 import { adaptSchema } from './adapters.ts';
 import { ValdevraHttpError } from './telemetry.ts';
 import { ValdevraValidationError } from './validator.ts';
+import { validateUploadFile, type UploadValidationResult } from './security.ts';
+import {
+  estimateCacheEntryBytes,
+  type CacheInspectEntry,
+  type CacheInspectReport,
+} from './store.ts';
 
 export interface CookieSerializeOptions {
   domain?: string;
@@ -27,14 +44,43 @@ export function parseCookies(cookieHeader: string | null | undefined): Record<st
     if (idx <= 0) continue;
     const key = rawPair.slice(0, idx).trim();
     const val = rawPair.slice(idx + 1).trim();
-    if (!key) continue;
+    if (!key || UNSAFE_OBJECT_KEYS.has(key)) continue;
+    let decoded = val;
     try {
-      out[key] = decodeURIComponent(val);
+      decoded = decodeURIComponent(val);
     } catch {
-      out[key] = val;
+      decoded = val;
     }
+    Object.defineProperty(out, key, {
+      value: decoded,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
   }
   return out;
+}
+
+function normalizePositiveEdgeInt(value: number | undefined, fallback: number, min = 1): number {
+  if (value === undefined || !Number.isFinite(value)) {
+    return Math.max(min, Math.floor(fallback));
+  }
+  const n = Math.floor(value);
+  return n >= min ? n : Math.max(min, Math.floor(fallback));
+}
+
+function normalizeNonNegativeEdgeInt(value: number | undefined, fallback: number): number {
+  if (value === undefined || !Number.isFinite(value)) {
+    return Math.max(0, Math.floor(fallback));
+  }
+  return Math.max(0, Math.floor(value));
+}
+
+function assertCleanCookieAttr(value: string, label: string): string {
+  if (CONTROL_CHAR_RE.test(value) || value.includes(';')) {
+    throw new Error(`Invalid cookie ${label}: forbidden control characters or semicolon`);
+  }
+  return value;
 }
 
 export function serializeCookie(
@@ -45,14 +91,32 @@ export function serializeCookie(
   if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) {
     throw new Error(`Invalid cookie name "${name}"`);
   }
+  const safePath = assertCleanCookieAttr(options.path ?? '/', 'Path');
   const parts = [`${name}=${encodeURIComponent(value)}`];
-  parts.push(`Path=${options.path ?? '/'}`);
-  if (options.domain) parts.push(`Domain=${options.domain}`);
-  if (options.maxAge !== undefined) parts.push(`Max-Age=${Math.floor(options.maxAge)}`);
-  if (options.expires) parts.push(`Expires=${options.expires.toUTCString()}`);
+  parts.push(`Path=${safePath}`);
+  if (options.domain) {
+    parts.push(`Domain=${assertCleanCookieAttr(options.domain, 'Domain')}`);
+  }
+  if (options.maxAge !== undefined) {
+    if (!Number.isFinite(options.maxAge)) {
+      throw new Error('Invalid cookie Max-Age: must be a finite number');
+    }
+    parts.push(`Max-Age=${Math.floor(options.maxAge)}`);
+  }
+  if (options.expires) {
+    if (Number.isNaN(options.expires.getTime())) {
+      throw new Error('Invalid cookie Expires date');
+    }
+    parts.push(`Expires=${options.expires.toUTCString()}`);
+  }
   if (options.httpOnly ?? true) parts.push('HttpOnly');
   if (options.secure) parts.push('Secure');
-  if (options.sameSite) parts.push(`SameSite=${options.sameSite}`);
+  if (options.sameSite) {
+    if (options.sameSite !== 'Strict' && options.sameSite !== 'Lax' && options.sameSite !== 'None') {
+      throw new Error(`Invalid cookie SameSite value "${String(options.sameSite)}"`);
+    }
+    parts.push(`SameSite=${options.sameSite}`);
+  }
   if (options.partitioned) parts.push('Partitioned');
   return parts.join('; ');
 }
@@ -66,6 +130,9 @@ function toBase64Url(bytes: Uint8Array): string {
 }
 
 function fromBase64Url(input: string): Uint8Array | null {
+  if (typeof input !== 'string' || !/^[A-Za-z0-9_-]*$/.test(input) || input.length % 4 === 1) {
+    return null;
+  }
   try {
     const padded = input.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((input.length + 3) % 4);
     const binary = atob(padded);
@@ -89,7 +156,7 @@ function timingSafeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 async function importHmacKey(secret: string): Promise<CryptoKey> {
-  const enc = new TextEncoder().encode(secret);
+  const enc = utf8.encode(secret);
   return globalThis.crypto.subtle.importKey(
     'raw',
     enc,
@@ -101,11 +168,12 @@ async function importHmacKey(secret: string): Promise<CryptoKey> {
 
 export async function signValue(value: string, secret: string): Promise<string> {
   const key = await importHmacKey(secret);
-  const sigBuf = await globalThis.crypto.subtle.sign('HMAC', key, new TextEncoder().encode(value));
+  const sigBuf = await globalThis.crypto.subtle.sign('HMAC', key, utf8.encode(value));
   return `${value}.${toBase64Url(new Uint8Array(sigBuf))}`;
 }
 
 export async function verifySignedValue(signed: string, secret: string): Promise<string | null> {
+  if (typeof signed !== 'string' || typeof secret !== 'string') return null;
   const dotIdx = signed.lastIndexOf('.');
   if (dotIdx <= 0) return null;
   const payload = signed.slice(0, dotIdx);
@@ -117,7 +185,7 @@ export async function verifySignedValue(signed: string, secret: string): Promise
   const expectedBuf = await globalThis.crypto.subtle.sign(
     'HMAC',
     key,
-    new TextEncoder().encode(payload)
+    utf8.encode(payload)
   );
   const expectedSig = new Uint8Array(expectedBuf);
   return timingSafeEqualBytes(providedSig, expectedSig) ? payload : null;
@@ -147,17 +215,18 @@ export function createSessionManager<TClaims extends Record<string, unknown>>(
 ) {
   const secret = options.secret?.trim() || generateEphemeralSecret();
   const cookieName = options.cookieName ?? 'valdevra_session';
-  const ttlSec = options.ttlSec ?? 3600;
+  const ttlSec = normalizePositiveEdgeInt(options.ttlSec, 3600);
   const crossOrigin = options.crossOriginPreview ?? false;
 
   async function issueToken(claims: TClaims, nowMs = Date.now()): Promise<string> {
-    const iat = Math.floor(nowMs / 1000);
+    const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+    const iat = Math.floor(safeNowMs / 1000);
     const envelope: SessionEnvelope<TClaims> = {
       claims,
       iat,
       exp: iat + ttlSec,
     };
-    const encoded = toBase64Url(new TextEncoder().encode(JSON.stringify(envelope)));
+    const encoded = toBase64Url(utf8.encode(JSON.stringify(envelope)));
     return signValue(encoded, secret);
   }
 
@@ -167,16 +236,21 @@ export function createSessionManager<TClaims extends Record<string, unknown>>(
     const bytes = fromBase64Url(rawPayload);
     if (!bytes) return null;
     try {
-      const parsed = JSON.parse(new TextDecoder().decode(bytes)) as SessionEnvelope<TClaims>;
+      const parsed = sanitizeParsedJson(
+        JSON.parse(utf8Dec.decode(bytes))
+      ) as SessionEnvelope<TClaims>;
       if (
         typeof parsed !== 'object' ||
         parsed === null ||
+        Array.isArray(parsed) ||
         typeof parsed.exp !== 'number' ||
+        !Number.isFinite(parsed.exp) ||
         parsed.claims === undefined
       ) {
         return null;
       }
-      const nowSec = Math.floor(nowMs / 1000);
+      const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+      const nowSec = Math.floor(safeNowMs / 1000);
       if (nowSec >= parsed.exp) return null;
       return parsed;
     } catch {
@@ -229,9 +303,12 @@ export function createSessionManager<TClaims extends Record<string, unknown>>(
   };
 }
 
-export function cookieCsrfGuard(options: { customHeader?: string } = {}): NamedMiddleware {
+export function cookieCsrfGuard(
+  options: { customHeader?: string; trustProxy?: boolean } = {}
+): NamedMiddleware {
   const safeMethods = new Set(['GET', 'HEAD', 'OPTIONS']);
   const customHeader = (options.customHeader ?? 'x-requested-with').toLowerCase();
+  const trustProxy = options.trustProxy === true;
 
   return {
     name: 'cookieCsrfGuard',
@@ -242,14 +319,40 @@ export function cookieCsrfGuard(options: { customHeader?: string } = {}): NamedM
       }
 
       const headers = ctx.req.headers ?? {};
-      const origin = headers['origin'];
-      const host = headers['x-forwarded-host'] || headers['host'];
-      const hasCustomHeader = Boolean(headers[customHeader]);
+      const getHeaderCI = (name: string): string | undefined =>
+        readHeaderCI(headers, name.toLowerCase());
+      const origin = getHeaderCI('origin');
+      const referer = getHeaderCI('referer');
+      const csrfSrc = origin || referer;
+      const rawForwardedHost = trustProxy ? getHeaderCI('x-forwarded-host') : undefined;
+      const rawHostHeader = getHeaderCI('host');
+      const forwardedHost =
+        rawForwardedHost && !CONTROL_CHAR_RE.test(rawForwardedHost)
+          ? rawForwardedHost.split(',')[0]?.trim()
+          : undefined;
+      const host =
+        forwardedHost ||
+        (rawHostHeader && !CONTROL_CHAR_RE.test(rawHostHeader) ? rawHostHeader.trim() : undefined);
+      const customVal = getHeaderCI(customHeader);
+      const hasCustomHeader =
+        typeof customVal === 'string' && customVal.trim().length > 0 && !CONTROL_CHAR_RE.test(customVal);
 
-      if (origin && host) {
+      if (csrfSrc && host) {
         try {
-          const parsedOrigin = new URL(origin);
-          if (parsedOrigin.host === host) {
+          const trimmedSrc = csrfSrc.trim();
+          if (CONTROL_CHAR_RE.test(csrfSrc) || !HTTP_HIER_RE.test(trimmedSrc)) {
+            ctx.res.status = 403;
+            ctx.res.body = { error: 'Invalid Origin header' };
+            return;
+          }
+          const parsedSrc = new URL(trimmedSrc);
+          if (
+            (parsedSrc.protocol === 'http:' || parsedSrc.protocol === 'https:') &&
+            !parsedSrc.username &&
+            !parsedSrc.password &&
+            parsedSrc.origin !== 'null' &&
+            parsedSrc.host.toLowerCase() === host.toLowerCase()
+          ) {
             await next();
             return;
           }
@@ -260,7 +363,7 @@ export function cookieCsrfGuard(options: { customHeader?: string } = {}): NamedM
         }
       }
 
-      if (!origin && hasCustomHeader) {
+      if (!csrfSrc && hasCustomHeader) {
         await next();
         return;
       }
@@ -287,109 +390,696 @@ export interface ResponseCacheOptions {
   ttlMs?: number;
   staleWhileRevalidateMs?: number;
   maxEntries?: number;
+  maxMemoryBytes?: number;
+  varyHeaders?: string[];
+  tags?: string[] | ((req: ValdevraRequest) => string[]);
+  ignoreQuery?: boolean;
+  allowCookies?: boolean;
+  allowAuthorization?: boolean;
+  respectCacheControl?: boolean;
+  cacheControl?: string;
   keyFn?: (req: ValdevraRequest) => string;
+  now?: () => number;
+}
+
+export interface ResponseCacheStats {
+  entries: number;
+  maxEntries: number;
+  memoryBytes: number;
+  maxMemoryBytes: number | null;
+  hits: number;
+  staleHits: number;
+  misses: number;
+  bypasses: number;
+  evictions: number;
+  tagInvalidations: number;
+  revalidations: number;
+  revalidationErrors: number;
+  inflightRevalidations: number;
+}
+
+export interface ResponseCacheMiddleware extends NamedMiddleware {
+  invalidate(key: string): boolean;
+  invalidatePrefix(prefix: string): number;
+  invalidateTag(tag: string): number;
+  pruneExpired(nowMs?: number): number;
+  clear(): void;
+  waitForRevalidations(): Promise<void>;
+  getStats(): ResponseCacheStats;
+  inspect(limit?: number): CacheInspectReport;
 }
 
 interface CachedHttpEntry {
+  cacheKey: string;
+  baseKey: string;
+  varyHeaders: string[];
+  varyFingerprint: string;
   status: number;
   headers: Record<string, string>;
   body: unknown;
   etag: string;
+  tags: string[];
+  approxBytes: number;
   storedAt: number;
 }
 
-export function responseCache(options: ResponseCacheOptions = {}): NamedMiddleware {
-  const ttlMs = options.ttlMs ?? 15_000;
-  const swrMs = options.staleWhileRevalidateMs ?? 0;
-  const maxEntries = options.maxEntries ?? 100;
-  const store = new Map<string, CachedHttpEntry>();
+function parseCacheControlDirectives(header: string | undefined): Set<string> {
+  const out = new Set<string>();
+  if (!header) return out;
+  for (const part of header.toLowerCase().split(',')) {
+    const token = part.trim();
+    if (token) out.add(token);
+  }
+  return out;
+}
 
-  const defaultKeyFn = (req: ValdevraRequest) => `${req.method}:${req.path}`;
+function normalizeRequestHeaders(headers: Record<string, string> | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!headers) return out;
+  for (const [k, v] of Object.entries(headers)) {
+    const lower = k.toLowerCase();
+    if (v !== undefined && !UNSAFE_OBJECT_KEYS.has(lower)) {
+      Object.defineProperty(out, lower, {
+        value: String(v),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+  return out;
+}
+
+function computeVaryFingerprint(
+  reqHeaders: Record<string, string>,
+  varyHeaders: readonly string[]
+): string {
+  if (varyHeaders.length === 0) return '';
+  const sorted = Array.from(new Set(varyHeaders.map((h) => h.trim().toLowerCase()).filter(Boolean))).sort();
+  return sorted.map((h) => `${h}=${reqHeaders[h] ?? ''}`).join('&');
+}
+
+function isResponseCacheable(
+  status: number,
+  headers: Record<string, string>,
+  respectCacheControl: boolean
+): boolean {
+  if (status < 200 || status >= 300 || status === 206) return false;
+  if (headers['set-cookie']) return false;
+  const varyRaw = (headers['vary'] ?? '').trim();
+  if (varyRaw === '*') return false;
+  if (respectCacheControl) {
+    const cc = parseCacheControlDirectives(headers['cache-control']);
+    if (cc.has('no-store') || cc.has('private') || cc.has('no-cache') || cc.has('max-age=0')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function responseCache(options: ResponseCacheOptions = {}): ResponseCacheMiddleware {
+  const ttlMs = normalizeNonNegativeEdgeInt(options.ttlMs, 15_000);
+  const swrMs = normalizeNonNegativeEdgeInt(options.staleWhileRevalidateMs, 0);
+  const maxEntries = normalizePositiveEdgeInt(options.maxEntries, 100);
+  const maxMemoryBytes =
+    options.maxMemoryBytes === undefined
+      ? null
+      : normalizePositiveEdgeInt(options.maxMemoryBytes, 16 * 1024 * 1024);
+  const configuredVary = (options.varyHeaders ?? []).map((h) => h.trim().toLowerCase()).filter(Boolean);
+  const respectCacheControl = options.respectCacheControl ?? true;
+  const getNow = () => {
+    const raw = options.now ? options.now() : Date.now();
+    return Number.isFinite(raw) ? raw : Date.now();
+  };
+
+  const store = new Map<string, CachedHttpEntry>();
+  const baseVariants = new Map<string, Set<string>>();
+  const tagIndex = new Map<string, Set<string>>();
+  const inflight = new Map<string, Promise<void>>();
+  const pendingRevalidations = new Set<Promise<void>>();
+  const keyEpochs = new Map<string, number>();
+
+  let totalBytes = 0;
+  let hits = 0;
+  let staleHits = 0;
+  let misses = 0;
+  let bypasses = 0;
+  let evictions = 0;
+  let tagInvalidations = 0;
+  let revalidations = 0;
+  let revalidationErrors = 0;
+
+  const defaultKeyFn = (req: ValdevraRequest) => {
+    const normalizedMethod = req.method === 'HEAD' ? 'GET' : req.method;
+    const rawPath = req.path;
+    const qIdx = rawPath.indexOf('?');
+    const basePath = qIdx >= 0 ? rawPath.slice(0, qIdx) : rawPath;
+    if (options.ignoreQuery) {
+      return `${normalizedMethod}:${basePath}`;
+    }
+    const mergedQuery: Record<string, string> = {};
+    if (qIdx >= 0) {
+      const sp = new URLSearchParams(rawPath.slice(qIdx + 1));
+      for (const [k, v] of sp.entries()) {
+        if (!UNSAFE_OBJECT_KEYS.has(k)) {
+          setSafeEdgeProperty(mergedQuery, k, v);
+        }
+      }
+    }
+    const reqQuery = req.query ?? {};
+    for (const [k, v] of Object.entries(reqQuery)) {
+      if (v !== undefined && !UNSAFE_OBJECT_KEYS.has(k)) {
+        setSafeEdgeProperty(mergedQuery, k, String(v));
+      }
+    }
+    const queryKeys = Object.keys(mergedQuery).sort();
+    if (queryKeys.length === 0) {
+      return `${normalizedMethod}:${basePath}`;
+    }
+    const qs = queryKeys
+      .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(mergedQuery[k] ?? '')}`)
+      .join('&');
+    return `${normalizedMethod}:${basePath}?${qs}`;
+  };
+
+  function removeEntry(cacheKey: string): boolean {
+    const existing = store.get(cacheKey);
+    if (!existing) return false;
+    totalBytes = Math.max(0, totalBytes - existing.approxBytes);
+    store.delete(cacheKey);
+
+    const variantBucket = baseVariants.get(existing.baseKey);
+    if (variantBucket) {
+      variantBucket.delete(cacheKey);
+      if (variantBucket.size === 0) baseVariants.delete(existing.baseKey);
+    }
+
+    for (const tag of existing.tags) {
+      const bucket = tagIndex.get(tag);
+      if (!bucket) continue;
+      bucket.delete(cacheKey);
+      if (bucket.size === 0) tagIndex.delete(tag);
+    }
+    keyEpochs.set(cacheKey, (keyEpochs.get(cacheKey) ?? 0) + 1);
+    return true;
+  }
+
+  function pruneExpired(nowMs = getNow()): number {
+    let removed = 0;
+    for (const [k, entry] of Array.from(store.entries())) {
+      const ageMs = nowMs - entry.storedAt;
+      if (ageMs > ttlMs + swrMs) {
+        if (removeEntry(k)) removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  function findMatchingEntry(
+    baseKey: string,
+    reqHeaders: Record<string, string>
+  ): CachedHttpEntry | undefined {
+    const candidates = baseVariants.get(baseKey);
+    if (!candidates || candidates.size === 0) return undefined;
+    for (const candidateKey of candidates) {
+      const entry = store.get(candidateKey);
+      if (!entry) continue;
+      const incomingFingerprint = computeVaryFingerprint(reqHeaders, entry.varyHeaders);
+      if (incomingFingerprint === entry.varyFingerprint) {
+        return entry;
+      }
+    }
+    return undefined;
+  }
+
+  function storeResponse(
+    baseKey: string,
+    req: ValdevraRequest,
+    reqHeaders: Record<string, string>,
+    status: number,
+    resHeaders: Record<string, string>,
+    body: unknown,
+    nowMs: number
+  ): { etag: string; stored: boolean } {
+    const normalizedResHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(resHeaders)) {
+      const lower = k.toLowerCase();
+      if (v !== undefined && !UNSAFE_OBJECT_KEYS.has(lower)) {
+        Object.defineProperty(normalizedResHeaders, lower, {
+          value: String(v),
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      }
+    }
+    const responseVary = (normalizedResHeaders['vary'] ?? '')
+      .split(',')
+      .map((v) => v.trim().toLowerCase())
+      .filter((v) => Boolean(v) && v !== '*');
+    const varyHeaders = Array.from(new Set([...configuredVary, ...responseVary])).sort();
+    const varyFingerprint = computeVaryFingerprint(reqHeaders, varyHeaders);
+    const fullCacheKey = varyFingerprint ? `${baseKey}::vary[${varyFingerprint}]` : baseKey;
+
+    const etag = normalizedResHeaders['etag'] || computeWeakEtag(body);
+    const resolvedTags =
+      typeof options.tags === 'function'
+        ? options.tags(req)
+        : Array.isArray(options.tags)
+        ? options.tags
+        : [];
+    const tags = Array.from(new Set(resolvedTags.map((t) => t.trim()).filter(Boolean)));
+
+    const cachedHeaders: Record<string, string> = {
+      ...normalizedResHeaders,
+      etag,
+      'cache-control': options.cacheControl ?? `public, max-age=${Math.max(0, Math.floor(ttlMs / 1000))}`,
+    };
+    if (varyHeaders.length > 0 && !cachedHeaders['vary']) {
+      cachedHeaders['vary'] = varyHeaders.join(', ');
+    }
+
+    const approxBytes = fullCacheKey.length * 2 + estimateCacheEntryBytes(body) + 128;
+    if (maxMemoryBytes !== null && approxBytes > maxMemoryBytes) {
+      removeEntry(fullCacheKey);
+      evictions += 1;
+      return { etag, stored: false };
+    }
+
+    if (store.has(fullCacheKey)) {
+      removeEntry(fullCacheKey);
+    }
+
+    if (store.size >= maxEntries || (maxMemoryBytes !== null && totalBytes + approxBytes > maxMemoryBytes)) {
+      pruneExpired(nowMs);
+    }
+
+    while (
+      store.size >= maxEntries ||
+      (maxMemoryBytes !== null && store.size > 0 && totalBytes + approxBytes > maxMemoryBytes)
+    ) {
+      const oldestKey = store.keys().next().value;
+      if (oldestKey === undefined) break;
+      removeEntry(oldestKey);
+      evictions += 1;
+    }
+
+    const entry: CachedHttpEntry = {
+      cacheKey: fullCacheKey,
+      baseKey,
+      varyHeaders,
+      varyFingerprint,
+      status,
+      headers: cachedHeaders,
+      body,
+      etag,
+      tags,
+      approxBytes,
+      storedAt: nowMs,
+    };
+
+    store.set(fullCacheKey, entry);
+    totalBytes += approxBytes;
+
+    let vBucket = baseVariants.get(baseKey);
+    if (!vBucket) {
+      vBucket = new Set();
+      baseVariants.set(baseKey, vBucket);
+    }
+    vBucket.add(fullCacheKey);
+
+    for (const tag of tags) {
+      let tBucket = tagIndex.get(tag);
+      if (!tBucket) {
+        tBucket = new Set();
+        tagIndex.set(tag, tBucket);
+      }
+      tBucket.add(fullCacheKey);
+    }
+
+    return { etag, stored: true };
+  }
 
   return {
     name: 'responseCache',
     handler: async (ctx, next) => {
-      if (ctx.req.method !== 'GET') {
+      const method = ctx.req.method.toUpperCase();
+      if (method !== 'GET' && method !== 'HEAD') {
         ctx.res.headers['x-valdevra-cache'] = 'BYPASS';
         await next();
         return;
       }
 
-      const reqHeaders = ctx.req.headers ?? {};
-      if (reqHeaders['authorization'] || reqHeaders['cache-control']?.includes('no-store')) {
+      const reqHeaders = normalizeRequestHeaders(ctx.req.headers);
+      const reqCc = parseCacheControlDirectives(reqHeaders['cache-control']);
+      const hasAuth = !options.allowAuthorization && Boolean(reqHeaders['authorization']);
+      const hasCookie = !options.allowCookies && Boolean(reqHeaders['cookie']);
+      if (hasAuth || hasCookie || (respectCacheControl && reqCc.has('no-store'))) {
         ctx.res.headers['x-valdevra-cache'] = 'BYPASS';
         await next();
         return;
       }
 
-      const cacheKey = (options.keyFn ?? defaultKeyFn)(ctx.req);
-      const now = Date.now();
-      const existing = store.get(cacheKey);
+      const forceRevalidate =
+        respectCacheControl && (reqCc.has('no-cache') || reqCc.has('max-age=0'));
+      const baseKey = (options.keyFn ?? defaultKeyFn)(ctx.req);
+      const now = getNow();
+      const existing = forceRevalidate ? undefined : findMatchingEntry(baseKey, reqHeaders);
 
       if (existing) {
-        const ageMs = now - existing.storedAt;
+        const ageMs = Math.max(0, now - existing.storedAt);
+        const ageSec = Math.floor(ageMs / 1000);
+
         if (ageMs <= ttlMs) {
+          // LRU promote
+          store.delete(existing.cacheKey);
+          store.set(existing.cacheKey, existing);
+          hits += 1;
+
           ctx.res.status = existing.status;
           ctx.res.headers = {
             ...existing.headers,
             etag: existing.etag,
-            'cache-control': `public, max-age=${Math.max(0, Math.floor((ttlMs - ageMs) / 1000))}`,
+            age: String(ageSec),
+            'cache-control':
+              options.cacheControl ?? `public, max-age=${Math.max(0, Math.floor((ttlMs - ageMs) / 1000))}`,
             'x-valdevra-cache': 'HIT',
           };
-          if (reqHeaders['if-none-match'] === existing.etag) {
-            ctx.res.status = 304;
+          const ifNoneMatched = matchesIfNoneMatch(reqHeaders['if-none-match'], existing.etag);
+          if (method === 'HEAD' || ifNoneMatched) {
+            if (ifNoneMatched) ctx.res.status = 304;
             ctx.res.body = null;
           } else {
             ctx.res.body = existing.body;
           }
           return;
         }
+
         if (swrMs > 0 && ageMs <= ttlMs + swrMs) {
-          ctx.res.status = existing.status;
-          ctx.res.headers = {
+          store.delete(existing.cacheKey);
+          store.set(existing.cacheKey, existing);
+          staleHits += 1;
+
+          const staleStatus = existing.status;
+          const staleHeaders: Record<string, string> = {
             ...existing.headers,
             etag: existing.etag,
+            age: String(ageSec),
             'x-valdevra-cache': 'STALE',
           };
-          ctx.res.body = existing.body;
+          const staleBody = existing.body;
+
+          // Capture a fresh downstream response in the background without racing caller ctx.res
+          const bgStartEpoch = keyEpochs.get(existing.cacheKey) ?? 0;
+          if (!inflight.has(existing.cacheKey)) {
+            let bgTask!: Promise<void>;
+            bgTask = Promise.resolve()
+              .then(() => Promise.resolve())
+              .then(async () => {
+                const savedRes = ctx.res;
+                const bgRes = { status: 200, headers: {} as Record<string, string>, body: null as unknown };
+                ctx.res = bgRes;
+                try {
+                  await next();
+                  const bgHeaders = normalizeRequestHeaders(bgRes.headers);
+                  if (
+                    (keyEpochs.get(existing.cacheKey) ?? 0) === bgStartEpoch &&
+                    isResponseCacheable(bgRes.status, bgHeaders, respectCacheControl)
+                  ) {
+                    storeResponse(baseKey, ctx.req, reqHeaders, bgRes.status, bgHeaders, bgRes.body, getNow());
+                  }
+                  revalidations += 1;
+                } catch {
+                  revalidationErrors += 1;
+                } finally {
+                  ctx.res = savedRes;
+                  if (inflight.get(existing.cacheKey) === bgTask) {
+                    inflight.delete(existing.cacheKey);
+                  }
+                }
+              });
+            inflight.set(existing.cacheKey, bgTask);
+            pendingRevalidations.add(bgTask);
+            void bgTask.finally(() => pendingRevalidations.delete(bgTask));
+          }
+
+          ctx.res.status = staleStatus;
+          ctx.res.headers = staleHeaders;
+          ctx.res.body = method === 'HEAD' ? null : staleBody;
           return;
         }
-        store.delete(cacheKey);
+
+        removeEntry(existing.cacheKey);
       }
 
+      misses += 1;
       await next();
 
-      if (
-        ctx.res.status >= 200 &&
-        ctx.res.status < 300 &&
-        !ctx.res.headers['set-cookie']
-      ) {
-        const etag = computeWeakEtag(ctx.res.body);
+      const resHeaders = normalizeRequestHeaders(ctx.res.headers);
+      if (isResponseCacheable(ctx.res.status, resHeaders, respectCacheControl)) {
+        const { etag } = storeResponse(baseKey, ctx.req, reqHeaders, ctx.res.status, resHeaders, ctx.res.body, getNow());
         ctx.res.headers['etag'] = etag;
-        ctx.res.headers['cache-control'] = `public, max-age=${Math.floor(ttlMs / 1000)}`;
+        ctx.res.headers['cache-control'] =
+          options.cacheControl ?? `public, max-age=${Math.max(0, Math.floor(ttlMs / 1000))}`;
         ctx.res.headers['x-valdevra-cache'] = 'MISS';
+        if (resHeaders['vary']) ctx.res.headers['vary'] = resHeaders['vary'];
 
-        if (store.size >= maxEntries) {
-          const oldestKey = store.keys().next().value;
-          if (oldestKey) store.delete(oldestKey);
-        }
-        store.set(cacheKey, {
-          status: ctx.res.status,
-          headers: { ...ctx.res.headers },
-          body: ctx.res.body,
-          etag,
-          storedAt: now,
-        });
-
-        if (reqHeaders['if-none-match'] === etag) {
+        if (matchesIfNoneMatch(reqHeaders['if-none-match'], etag)) {
           ctx.res.status = 304;
+          ctx.res.body = null;
+        } else if (method === 'HEAD') {
           ctx.res.body = null;
         }
       } else {
+        bypasses += 1;
         ctx.res.headers['x-valdevra-cache'] = 'BYPASS';
       }
     },
+    invalidate(key: string): boolean {
+      let removed = false;
+      if (removeEntry(key)) removed = true;
+      const variants = baseVariants.get(key);
+      if (variants) {
+        for (const vk of Array.from(variants)) {
+          if (removeEntry(vk)) removed = true;
+        }
+      }
+      return removed;
+    },
+    invalidatePrefix(prefix: string): number {
+      let count = 0;
+      for (const entry of Array.from(store.values())) {
+        if (entry.baseKey.startsWith(prefix) || entry.cacheKey.startsWith(prefix)) {
+          if (removeEntry(entry.cacheKey)) count += 1;
+        }
+      }
+      return count;
+    },
+    invalidateTag(tag: string): number {
+      const bucket = tagIndex.get(tag);
+      if (!bucket) return 0;
+      const keys = Array.from(bucket);
+      let count = 0;
+      for (const k of keys) {
+        if (removeEntry(k)) count += 1;
+      }
+      tagInvalidations += count;
+      return count;
+    },
+    pruneExpired,
+    clear(): void {
+      for (const k of store.keys()) {
+        keyEpochs.set(k, (keyEpochs.get(k) ?? 0) + 1);
+      }
+      store.clear();
+      baseVariants.clear();
+      tagIndex.clear();
+      inflight.clear();
+      totalBytes = 0;
+    },
+    async waitForRevalidations(): Promise<void> {
+      while (pendingRevalidations.size > 0) {
+        await Promise.all([...pendingRevalidations]);
+      }
+    },
+    getStats(): ResponseCacheStats {
+      return {
+        entries: store.size,
+        maxEntries,
+        memoryBytes: totalBytes,
+        maxMemoryBytes,
+        hits,
+        staleHits,
+        misses,
+        bypasses,
+        evictions,
+        tagInvalidations,
+        revalidations,
+        revalidationErrors,
+        inflightRevalidations: inflight.size,
+      };
+    },
+    inspect(limit = 50): CacheInspectReport {
+      const safeLimit = normalizePositiveEdgeInt(limit, 50);
+      const now = getNow();
+      const entriesList: CacheInspectEntry[] = [];
+      for (const entry of store.values()) {
+        if (entriesList.length >= safeLimit) break;
+        const ageMs = Math.max(0, now - entry.storedAt);
+        const expMs = entry.storedAt + ttlMs;
+        entriesList.push({
+          key: entry.cacheKey,
+          namespace: 'http',
+          tags: [...entry.tags],
+          approxBytes: entry.approxBytes,
+          ageMs,
+          expiresAt: toSafeIso(expMs) ?? new Date(now).toISOString(),
+          stale: ageMs > ttlMs,
+        });
+      }
+      const topTags = Array.from(tagIndex.entries())
+        .map(([tag, setBucket]) => ({ tag, count: setBucket.size }))
+        .sort((a, b) => b.count - a.count)
+        .slice(0, 20);
+      return {
+        kind: 'response',
+        stats: this.getStats() as unknown as Record<string, unknown>,
+        namespaces: { http: store.size },
+        topTags,
+        entries: entriesList,
+      };
+    },
   };
+}
+
+export interface StaticAssetCachePolicyOptions {
+  immutableMaxAgeSec?: number;
+  mutableMaxAgeSec?: number;
+  sMaxAgeSec?: number;
+  staleWhileRevalidateSec?: number;
+  isImmutable?: boolean;
+  lastModified?: Date | string;
+}
+
+export interface StaticAssetCachePolicy {
+  immutable: boolean;
+  cacheControl: string;
+  vary: string;
+  etag: string;
+  lastModified?: string;
+}
+
+export function isImmutableAssetPath(assetPath: string): boolean {
+  const clean = assetPath.split('?')[0].toLowerCase();
+  const base = clean.slice(clean.lastIndexOf('/') + 1);
+  if (
+    base.endsWith('.html') ||
+    base === 'manifest.json' ||
+    base === 'asset-manifest.json' ||
+    base === 'sw.js' ||
+    base === 'service-worker.js' ||
+    base === 'robots.txt' ||
+    base === 'sitemap.xml'
+  ) {
+    return false;
+  }
+  return /[.-][0-9a-z_-]{6,32}\.(?:m?js|css|woff2?|ttf|otf|svg|png|jpe?g|webp|avif|wasm)$/i.test(
+    base
+  );
+}
+
+export function resolveStaticAssetCachePolicy(
+  assetPath: string,
+  contentOrEtagInput: string | Uint8Array,
+  options: StaticAssetCachePolicyOptions = {}
+): StaticAssetCachePolicy {
+  const immutable = options.isImmutable ?? isImmutableAssetPath(assetPath);
+  const immutableMaxAgeSec = normalizePositiveEdgeInt(options.immutableMaxAgeSec, 31_536_000, 60);
+  const mutableMaxAgeSec = normalizeNonNegativeEdgeInt(options.mutableMaxAgeSec, 0);
+
+  let cacheControl: string;
+  if (immutable) {
+    cacheControl = `public, max-age=${immutableMaxAgeSec}, immutable`;
+  } else {
+    const parts = [`public`, `max-age=${mutableMaxAgeSec}`];
+    if (mutableMaxAgeSec === 0) parts.push('must-revalidate');
+    if (options.sMaxAgeSec !== undefined && Number.isFinite(options.sMaxAgeSec) && options.sMaxAgeSec > 0) {
+      parts.push(`s-maxage=${Math.floor(options.sMaxAgeSec)}`);
+    }
+    if (
+      options.staleWhileRevalidateSec !== undefined &&
+      Number.isFinite(options.staleWhileRevalidateSec) &&
+      options.staleWhileRevalidateSec > 0
+    ) {
+      parts.push(`stale-while-revalidate=${Math.floor(options.staleWhileRevalidateSec)}`);
+    }
+    cacheControl = parts.join(', ');
+  }
+
+  let etag: string;
+  if (typeof contentOrEtagInput === 'string') {
+    etag = contentOrEtagInput.startsWith('W/"') || contentOrEtagInput.startsWith('"')
+      ? contentOrEtagInput
+      : computeWeakEtag(contentOrEtagInput);
+  } else {
+    let hash = 2166136261;
+    for (let i = 0; i < contentOrEtagInput.byteLength; i++) {
+      hash ^= contentOrEtagInput[i];
+      hash = Math.imul(hash, 16777619);
+    }
+    etag = `W/"${contentOrEtagInput.byteLength}-${(hash >>> 0).toString(16)}"`;
+  }
+
+  const lastModified =
+    options.lastModified instanceof Date
+      ? !Number.isNaN(options.lastModified.getTime())
+        ? options.lastModified.toUTCString()
+        : undefined
+      : options.lastModified;
+
+  return {
+    immutable,
+    cacheControl,
+    vary: 'Accept-Encoding',
+    etag,
+    ...(lastModified ? { lastModified } : {}),
+  };
+}
+
+export function createStaticAssetResponse(
+  request: Request,
+  assetPath: string,
+  body: string | Uint8Array,
+  options: StaticAssetCachePolicyOptions & { contentType?: string } = {}
+): Response {
+  const policy = resolveStaticAssetCachePolicy(assetPath, body, options);
+  const headers = new Headers();
+  headers.set('content-type', options.contentType ?? 'application/octet-stream');
+  headers.set('cache-control', policy.cacheControl);
+  headers.set('etag', policy.etag);
+  headers.set('vary', policy.vary);
+  headers.set('x-content-type-options', 'nosniff');
+  if (policy.lastModified) {
+    headers.set('last-modified', policy.lastModified);
+  }
+
+  const ifNoneMatch = request.headers.get('if-none-match');
+  if (matchesIfNoneMatch(ifNoneMatch, policy.etag)) {
+    return new Response(null, { status: 304, headers });
+  }
+
+  if (request.method.toUpperCase() === 'HEAD') {
+    return new Response(null, { status: 200, headers });
+  }
+
+  const payload: BodyInit =
+    typeof body === 'string'
+      ? body
+      : body.buffer instanceof ArrayBuffer
+      ? (body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength) as ArrayBuffer)
+      : new Uint8Array(body).buffer;
+
+  return new Response(payload, { status: 200, headers });
 }
 
 function matchPathPattern(
@@ -411,15 +1101,31 @@ function matchPathPattern(
     if (seg.startsWith('*')) {
       const restName = seg.slice(1) || 'wildcard';
       try {
-        params[restName] = uSegs.slice(i).map((s) => decodeURIComponent(s)).join('/');
+        if (!UNSAFE_OBJECT_KEYS.has(restName)) {
+          Object.defineProperty(params, restName, {
+            value: uSegs.slice(i).map((s) => decodeURIComponent(s)).join('/'),
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        }
       } catch {
         return null;
       }
       return params;
     }
     if (seg.startsWith(':')) {
+      const paramName = seg.slice(1);
       try {
-        params[seg.slice(1)] = decodeURIComponent(uSegs[i]);
+        const decoded = decodeURIComponent(uSegs[i]);
+        if (paramName && !UNSAFE_OBJECT_KEYS.has(paramName)) {
+          Object.defineProperty(params, paramName, {
+            value: decoded,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        }
       } catch {
         return null;
       }
@@ -442,15 +1148,704 @@ export interface IsrEngineAdapter {
   }>;
 }
 
+export interface ParsedUploadedFile extends EndpointUploadedFile {
+  validation: UploadValidationResult;
+}
+
+export interface ParseRequestBodyOptions {
+  maxBodyBytes?: number;
+  maxFields?: number;
+  maxFiles?: number;
+  maxFileBytes?: number;
+  validateUploads?: boolean;
+  allowedUploadMimes?: string[];
+}
+
+export type ParsedRequestBodyKind =
+  | 'empty'
+  | 'json'
+  | 'urlencoded'
+  | 'multipart'
+  | 'text'
+  | 'binary';
+
+export interface ParsedRequestBodyResult {
+  kind: ParsedRequestBodyKind;
+  contentType: string;
+  body: unknown;
+  fields: Record<string, unknown>;
+  files: ParsedUploadedFile[];
+  byteLength: number;
+}
+
+function setSafeEdgeProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+  if (!key || UNSAFE_OBJECT_KEYS.has(key)) return;
+  setOwn(target, key, value);
+}
+
+function sanitizeParsedJson<T = unknown>(value: T, depth = 0): T {
+  if (value === null || typeof value !== 'object') return value;
+  if (depth > 32) {
+    throw new ValdevraHttpError(400, 'JSON payload exceeds maximum nesting depth', {
+      code: 'INVALID_JSON',
+      expose: true,
+    });
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeParsedJson(item, depth + 1)) as unknown as T;
+  }
+  const clean: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (UNSAFE_OBJECT_KEYS.has(k)) continue;
+    setSafeEdgeProperty(clean, k, sanitizeParsedJson(v, depth + 1));
+  }
+  return clean as T;
+}
+
+function appendFieldValue(target: Record<string, unknown>, key: string, value: unknown): void {
+  if (UNSAFE_OBJECT_KEYS.has(key)) return;
+  if (Object.prototype.hasOwnProperty.call(target, key)) {
+    const existing = target[key];
+    if (Array.isArray(existing)) {
+      existing.push(value);
+    } else {
+      setSafeEdgeProperty(target, key, [existing, value]);
+    }
+  } else {
+    setSafeEdgeProperty(target, key, value);
+  }
+}
+
+async function readRequestBytesBounded(
+  body: ReadableStream<Uint8Array>,
+  maxBodyBytes: number
+): Promise<{ bytes: Uint8Array; buffer: ArrayBuffer }> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBodyBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new ValdevraHttpError(413, 'Payload Too Large', {
+          code: 'PAYLOAD_TOO_LARGE',
+          expose: true,
+          details: { maxBodyBytes, byteLength: total },
+        });
+      }
+      chunks.push(new Uint8Array(value));
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Reader already released/cancelled
+    }
+  }
+  const buffer = new ArrayBuffer(total);
+  const merged = new Uint8Array(buffer);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { bytes: merged, buffer };
+}
+
+export async function parseRequestBody(
+  request: Request,
+  options: ParseRequestBodyOptions = {}
+): Promise<ParsedRequestBodyResult> {
+  const maxBodyBytes = normalizePositiveEdgeInt(options.maxBodyBytes, 1_048_576);
+  const maxFields = normalizePositiveEdgeInt(options.maxFields, 200);
+  const maxFiles = normalizeNonNegativeEdgeInt(options.maxFiles, 20);
+  const maxFileBytes = normalizePositiveEdgeInt(options.maxFileBytes, maxBodyBytes);
+  const validateUploads = options.validateUploads ?? true;
+
+  const rawContentType = request.headers.get('content-type') ?? '';
+  const contentType = rawContentType.split(';')[0].trim().toLowerCase();
+
+  const declaredLenRaw = request.headers.get('content-length');
+  if (declaredLenRaw !== null) {
+    const declaredLen = Number(declaredLenRaw);
+    if (Number.isFinite(declaredLen) && declaredLen > maxBodyBytes) {
+      throw new ValdevraHttpError(413, 'Payload Too Large', {
+        code: 'PAYLOAD_TOO_LARGE',
+        expose: true,
+        details: { maxBodyBytes, declaredBytes: declaredLen },
+      });
+    }
+  }
+
+  if (request.body === null) {
+    return {
+      kind: 'empty',
+      contentType,
+      body: undefined,
+      fields: {},
+      files: [],
+      byteLength: 0,
+    };
+  }
+
+  const { bytes: rawBytes, buffer: rawBuffer } = await readRequestBytesBounded(
+    request.body,
+    maxBodyBytes
+  );
+
+  if (rawBytes.byteLength === 0) {
+    return {
+      kind: 'empty',
+      contentType,
+      body: undefined,
+      fields: {},
+      files: [],
+      byteLength: 0,
+    };
+  }
+
+  if (contentType === 'multipart/form-data') {
+    let formData: FormData;
+    try {
+      formData = await new Response(rawBuffer, { headers: request.headers }).formData();
+    } catch {
+      throw new ValdevraHttpError(400, 'Invalid multipart/form-data request body', {
+        code: 'INVALID_MULTIPART',
+        expose: true,
+      });
+    }
+
+    const fields: Record<string, unknown> = {};
+    const files: ParsedUploadedFile[] = [];
+    let fieldCount = 0;
+
+    for (const [key, value] of formData.entries()) {
+      if (typeof value === 'string') {
+        fieldCount += 1;
+        if (fieldCount > maxFields) {
+          throw new ValdevraHttpError(413, `Multipart field limit exceeded (max ${maxFields})`, {
+            code: 'TOO_MANY_FIELDS',
+            expose: true,
+          });
+        }
+        appendFieldValue(fields, key, value);
+        continue;
+      }
+
+      if (files.length >= maxFiles) {
+        throw new ValdevraHttpError(413, `Uploaded file count limit exceeded (max ${maxFiles})`, {
+          code: 'TOO_MANY_FILES',
+          expose: true,
+        });
+      }
+
+      const fileBytes = new Uint8Array(await value.arrayBuffer());
+      if (fileBytes.byteLength > maxFileBytes) {
+        throw new ValdevraHttpError(413, 'Uploaded file exceeds maxFileBytes', {
+          code: 'UPLOAD_TOO_LARGE',
+          expose: true,
+          details: { field: key, maxFileBytes, byteLength: fileBytes.byteLength },
+        });
+      }
+
+      const rawName =
+        typeof (value as { name?: unknown }).name === 'string' &&
+        (value as { name: string }).name.trim().length > 0
+          ? (value as { name: string }).name
+          : 'upload.bin';
+      const declaredMime = value.type ? value.type : undefined;
+      const validation = validateUploadFile({
+        filename: rawName,
+        bytes: fileBytes,
+        declaredMime,
+        maxBytes: maxFileBytes,
+        allowedMimes: options.allowedUploadMimes,
+      });
+
+      if (validateUploads && !validation.valid) {
+        throw new ValdevraHttpError(400, validation.errors[0] ?? 'Invalid uploaded file', {
+          code: 'INVALID_UPLOAD',
+          expose: true,
+          details: {
+            field: key,
+            filename: validation.sanitizedFilename,
+            errors: validation.errors,
+          },
+        });
+      }
+
+      const lastModified =
+        typeof (value as { lastModified?: unknown }).lastModified === 'number'
+          ? (value as { lastModified: number }).lastModified
+          : Date.now();
+      const effectiveMime =
+        validation.detectedMime ?? validation.declaredMime ?? 'application/octet-stream';
+
+      const fileRecord: ParsedUploadedFile = {
+        fieldName: key,
+        name: validation.sanitizedFilename,
+        originalName: rawName,
+        sanitizedName: validation.sanitizedFilename,
+        size: fileBytes.byteLength,
+        type: effectiveMime,
+        lastModified,
+        detectedMime: validation.detectedMime,
+        bytes: fileBytes,
+        validation,
+      };
+      files.push(fileRecord);
+      appendFieldValue(fields, key, {
+        name: fileRecord.name,
+        originalName: fileRecord.originalName,
+        size: fileRecord.size,
+        type: fileRecord.type,
+        lastModified: fileRecord.lastModified,
+      });
+    }
+
+    return {
+      kind: 'multipart',
+      contentType,
+      body: fields,
+      fields,
+      files,
+      byteLength: rawBytes.byteLength,
+    };
+  }
+
+  if (contentType === 'application/x-www-form-urlencoded') {
+    const text = utf8Dec.decode(rawBytes);
+    const params = new URLSearchParams(text);
+    const fields: Record<string, unknown> = {};
+    let count = 0;
+    for (const [key, val] of params.entries()) {
+      count += 1;
+      if (count > maxFields) {
+        throw new ValdevraHttpError(413, `Form field limit exceeded (max ${maxFields})`, {
+          code: 'TOO_MANY_FIELDS',
+          expose: true,
+        });
+      }
+      appendFieldValue(fields, key, val);
+    }
+    return {
+      kind: 'urlencoded',
+      contentType,
+      body: fields,
+      fields,
+      files: [],
+      byteLength: rawBytes.byteLength,
+    };
+  }
+
+  if (
+    !contentType ||
+    contentType === 'application/json' ||
+    contentType.endsWith('+json')
+  ) {
+    const text = utf8Dec.decode(rawBytes);
+    if (!text.trim()) {
+      return {
+        kind: 'empty',
+        contentType: contentType || 'application/json',
+        body: undefined,
+        fields: {},
+        files: [],
+        byteLength: rawBytes.byteLength,
+      };
+    }
+    try {
+      const parsed = sanitizeParsedJson(JSON.parse(text));
+      return {
+        kind: 'json',
+        contentType: contentType || 'application/json',
+        body: parsed,
+        fields: {},
+        files: [],
+        byteLength: rawBytes.byteLength,
+      };
+    } catch (err) {
+      if (err instanceof ValdevraHttpError) throw err;
+      throw new ValdevraHttpError(400, 'Invalid JSON request body', {
+        code: 'INVALID_JSON',
+        expose: true,
+      });
+    }
+  }
+
+  if (contentType.startsWith('text/')) {
+    const text = utf8Dec.decode(rawBytes);
+    return {
+      kind: 'text',
+      contentType,
+      body: text,
+      fields: {},
+      files: [],
+      byteLength: rawBytes.byteLength,
+    };
+  }
+
+  return {
+    kind: 'binary',
+    contentType,
+    body: rawBytes,
+    fields: {},
+    files: [],
+    byteLength: rawBytes.byteLength,
+  };
+}
+
+interface QualityRange {
+  token: string;
+  q: number;
+  order: number;
+  paramCount: number;
+}
+
+function parseQualityHeader(header: string): QualityRange[] {
+  const ranges: QualityRange[] = [];
+  const items = header.split(',');
+  for (let idx = 0; idx < items.length; idx++) {
+    const raw = items[idx].trim();
+    if (!raw) continue;
+    const segments = raw.split(';');
+    const token = segments[0].trim().toLowerCase();
+    if (!token) continue;
+    let q = 1;
+    let paramCount = 0;
+    for (let j = 1; j < segments.length; j++) {
+      const trimmedSeg = segments[j].trim();
+      const qMatch = /^q\s*=(.*)$/i.exec(trimmedSeg);
+      if (qMatch) {
+        const rawQ = qMatch[1].trim();
+        if (!/^(?:0(?:\.\d+)?|1(?:\.0+)?)$/.test(rawQ)) {
+          q = 0;
+          break;
+        }
+        const parsed = Number(rawQ);
+        q = Number.isFinite(parsed) && parsed >= 0 && parsed <= 1 ? parsed : 0;
+      } else {
+        const eq = trimmedSeg.indexOf('=');
+        if (eq > 0) {
+          paramCount += 1;
+        }
+      }
+    }
+    ranges.push({ token, q, order: idx, paramCount });
+  }
+  return ranges;
+}
+
+export function negotiateAccept<T extends string>(
+  acceptHeader: string | null | undefined,
+  supportedTypes: readonly T[]
+): T | null {
+  if (supportedTypes.length === 0) return null;
+  if (!acceptHeader || !acceptHeader.trim()) return supportedTypes[0];
+
+  const ranges = parseQualityHeader(acceptHeader);
+  if (ranges.length === 0) return supportedTypes[0];
+
+  let bestMatch: T | null = null;
+  let bestQ = 0;
+  let bestSpecificity = -1;
+  let bestClientOrder = Number.MAX_SAFE_INTEGER;
+
+  for (const candidate of supportedTypes) {
+    const norm = candidate.split(';')[0].trim().toLowerCase();
+    const slashIdx = norm.indexOf('/');
+    const candType = slashIdx > 0 ? norm.slice(0, slashIdx) : norm;
+
+    let matchedSpec = -1;
+    let matchedQ = 0;
+    let matchedOrder = Number.MAX_SAFE_INTEGER;
+
+    for (const r of ranges) {
+      let spec = -1;
+      if (r.token === norm) {
+        spec = 300 + r.paramCount;
+      } else if (r.token === `${candType}/*`) {
+        spec = 200 + r.paramCount;
+      } else if (r.token === '*/*') {
+        spec = 100 + r.paramCount;
+      }
+      if (spec < 0) continue;
+      if (spec > matchedSpec || (spec === matchedSpec && r.q > matchedQ)) {
+        matchedSpec = spec;
+        matchedQ = r.q;
+        matchedOrder = r.order;
+      }
+    }
+
+    if (matchedSpec < 0 || matchedQ <= 0) continue;
+
+    if (
+      matchedQ > bestQ ||
+      (matchedQ === bestQ && matchedSpec > bestSpecificity) ||
+      (matchedQ === bestQ && matchedSpec === bestSpecificity && matchedOrder < bestClientOrder)
+    ) {
+      bestMatch = candidate;
+      bestQ = matchedQ;
+      bestSpecificity = matchedSpec;
+      bestClientOrder = matchedOrder;
+    }
+  }
+
+  return bestMatch;
+}
+
+export function negotiateEncoding(
+  acceptEncodingHeader: string | null | undefined,
+  supportedEncodings: readonly SupportedCompressionEncoding[] = ['gzip', 'deflate']
+): SupportedCompressionEncoding | null {
+  if (!acceptEncodingHeader || !acceptEncodingHeader.trim() || supportedEncodings.length === 0) {
+    return null;
+  }
+  const ranges = parseQualityHeader(acceptEncodingHeader);
+  const exactMap = new Map<string, number>();
+  let wildcardQ: number | undefined;
+  for (const r of ranges) {
+    if (r.token === '*') {
+      wildcardQ = r.q;
+    } else {
+      exactMap.set(r.token, r.q);
+    }
+  }
+
+  let bestEnc: SupportedCompressionEncoding | null = null;
+  let bestQ = 0;
+  for (const enc of supportedEncodings) {
+    const normEnc = enc.toLowerCase();
+    const q = exactMap.has(normEnc) ? exactMap.get(normEnc)! : (wildcardQ ?? 0);
+    if (q > 0 && q > bestQ) {
+      bestQ = q;
+      bestEnc = enc;
+    }
+  }
+  return bestEnc;
+}
+
+export function negotiateLanguage<T extends string>(
+  acceptLanguageHeader: string | null | undefined,
+  supportedLocales: readonly T[]
+): T | null {
+  if (supportedLocales.length === 0) return null;
+  if (!acceptLanguageHeader || !acceptLanguageHeader.trim()) return supportedLocales[0];
+
+  const ranges = parseQualityHeader(acceptLanguageHeader);
+  if (ranges.length === 0) return supportedLocales[0];
+
+  let bestLocale: T | null = null;
+  let bestQ = 0;
+  let bestSpecificity = -1;
+
+  for (const locale of supportedLocales) {
+    const norm = locale.trim().toLowerCase();
+    const base = norm.split('-')[0];
+    let matchedSpec = -1;
+    let matchedQ = 0;
+
+    for (const r of ranges) {
+      const rBase = r.token.split('-')[0];
+      let spec = -1;
+      if (r.token === norm) spec = 3;
+      else if (r.token === base || rBase === norm || rBase === base) spec = 2;
+      else if (r.token === '*') spec = 1;
+      if (spec < 0) continue;
+      if (spec > matchedSpec || (spec === matchedSpec && r.q > matchedQ)) {
+        matchedSpec = spec;
+        matchedQ = r.q;
+      }
+    }
+
+    if (matchedSpec >= 0 && matchedQ > 0) {
+      if (matchedQ > bestQ || (matchedQ === bestQ && matchedSpec > bestSpecificity)) {
+        bestLocale = locale;
+        bestQ = matchedQ;
+        bestSpecificity = matchedSpec;
+      }
+    }
+  }
+
+  return bestLocale;
+}
+
+export interface NegotiateResponseOptions {
+  supported?: readonly ('application/json' | 'text/html' | 'text/plain')[];
+  status?: number;
+  strict?: boolean;
+  headers?: Record<string, string>;
+  htmlRenderer?: (data: unknown) => string;
+  textRenderer?: (data: unknown) => string;
+}
+
+export function negotiateResponse(
+  request: Request,
+  data: unknown,
+  options: NegotiateResponseOptions = {}
+): Response {
+  const supported = options.supported ?? ['application/json', 'text/html', 'text/plain'];
+  const status = options.status ?? 200;
+  const matched = negotiateAccept(request.headers.get('accept'), supported);
+  const headers: Record<string, string> = { ...(options.headers ?? {}) };
+  for (const k of Object.keys(headers)) {
+    if (k.toLowerCase() === 'content-type') {
+      delete headers[k];
+    }
+  }
+  const varyKey = Object.keys(headers).find((k) => k.toLowerCase() === 'vary');
+  if (varyKey) {
+    const existing = headers[varyKey];
+    const hasWildcard = existing.trim() === '*';
+    const hasAccept = hasWildcard || existing.split(',').some((v) => v.trim().toLowerCase() === 'accept');
+    headers[varyKey] = hasAccept ? existing : `${existing}, Accept`;
+  } else {
+    headers['vary'] = 'Accept';
+  }
+
+  if (!matched && options.strict) {
+    headers['content-type'] = 'application/json; charset=utf-8';
+    return new Response(
+      JSON.stringify({ error: 'Not Acceptable', supported }),
+      { status: 406, headers }
+    );
+  }
+
+  const chosen = matched ?? supported[0] ?? 'application/json';
+  if (chosen === 'text/html') {
+    headers['content-type'] = 'text/html; charset=utf-8';
+    const html = options.htmlRenderer
+      ? options.htmlRenderer(data)
+      : typeof data === 'string'
+        ? data
+        : `<pre>${escapeHtmlText(JSON.stringify(data ?? null, null, 2))}</pre>`;
+    return new Response(html, { status, headers });
+  }
+  if (chosen === 'text/plain') {
+    headers['content-type'] = 'text/plain; charset=utf-8';
+    const text = options.textRenderer
+      ? options.textRenderer(data)
+      : typeof data === 'string'
+        ? data
+        : JSON.stringify(data ?? null);
+    return new Response(text, { status, headers });
+  }
+
+  headers['content-type'] = 'application/json; charset=utf-8';
+  return new Response(JSON.stringify(data ?? null), { status, headers });
+}
+
+export async function compressWebResponse(
+  request: Request,
+  response: Response,
+  options: CompressOptions = {}
+): Promise<Response> {
+  const thresholdBytes = normalizeNonNegativeEdgeInt(options.thresholdBytes, 1024);
+  const encodings = options.encodings?.length ? options.encodings : (['gzip', 'deflate'] as const);
+
+  const headers = new Headers(response.headers);
+  const existingVary = headers.get('vary');
+  if (!existingVary) {
+    headers.set('vary', 'Accept-Encoding');
+  } else if (
+    existingVary.trim() !== '*' &&
+    !existingVary.split(',').some((v) => v.trim().toLowerCase() === 'accept-encoding')
+  ) {
+    headers.set('vary', `${existingVary}, Accept-Encoding`);
+  }
+
+  const method = request.method.toUpperCase();
+  if (
+    typeof CompressionStream !== 'function' ||
+    method === 'HEAD' ||
+    response.status === 204 ||
+    response.status === 304 ||
+    response.status < 200 ||
+    !response.body ||
+    headers.has('content-encoding')
+  ) {
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  }
+
+  const reqCc = (request.headers.get('cache-control') ?? '').toLowerCase();
+  const resCc = (headers.get('cache-control') ?? '').toLowerCase();
+  const contentType = (headers.get('content-type') ?? '').toLowerCase();
+  if (
+    reqCc.includes('no-transform') ||
+    resCc.includes('no-transform') ||
+    contentType.includes('text/event-stream')
+  ) {
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  }
+
+  const encoding = negotiateEncoding(request.headers.get('accept-encoding'), encodings);
+  if (!encoding) {
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  }
+
+  const lenHeader = headers.get('content-length');
+  if (lenHeader !== null) {
+    const knownLen = Number(lenHeader);
+    if (Number.isFinite(knownLen) && knownLen < thresholdBytes) {
+      return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      });
+    }
+  }
+
+  const rawBytes = new Uint8Array(await response.arrayBuffer());
+  if (rawBytes.byteLength < thresholdBytes) {
+    return new Response(rawBytes, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  }
+
+  const stream = new Blob([rawBytes]).stream().pipeThrough(new CompressionStream(encoding));
+  headers.set('content-encoding', encoding);
+  headers.delete('content-length');
+  return new Response(stream, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 export interface FetchHandlerOptions {
   title?: string;
   version?: string;
   pages?: PageDefinition<any>[];
   isr?: IsrEngineAdapter;
-  endpoints?: EndpointDefinition<any, any>[];
+  endpoints?: EndpointDefinition<any, any, any, any>[];
   middlewares?: Array<NamedMiddleware | MiddlewareFn>;
   openApiPath?: string | false;
   maxBodyBytes?: number;
+  maxUploadFiles?: number;
+  maxUploadFields?: number;
+  maxFileBytes?: number;
+  allowedUploadMimes?: string[];
+  validateUploads?: boolean;
+  compress?: boolean | CompressOptions;
+  timeoutMs?: number;
   exposeErrors?: boolean;
   verifyAuth?: (token: string) => Record<string, unknown> | null | Promise<Record<string, unknown> | null>;
 }
@@ -459,18 +1854,48 @@ export function createFetchHandler(options: FetchHandlerOptions) {
   const pages = options.pages ?? [];
   const endpoints = options.endpoints ?? [];
   const openApiPath = options.openApiPath === undefined ? '/api/openapi.json' : options.openApiPath;
-  const maxBodyBytes = options.maxBodyBytes ?? 1_048_576;
+  const maxBodyBytes = normalizePositiveEdgeInt(options.maxBodyBytes, 1_048_576);
   const exposeErrors = options.exposeErrors ?? false;
   const compiler = compileAppRoutes(pages, endpoints);
 
+  const builtInMiddlewares: Array<NamedMiddleware | MiddlewareFn> = [];
+  if (options.timeoutMs !== undefined) {
+    builtInMiddlewares.push(timeoutMiddleware(options.timeoutMs));
+  }
+  if (options.compress) {
+    builtInMiddlewares.push(
+      compressMiddleware(typeof options.compress === 'object' ? options.compress : {})
+    );
+  }
+  const effectiveMiddlewares = [...builtInMiddlewares, ...(options.middlewares ?? [])];
+
   return async function handleFetch(request: Request): Promise<Response> {
-    const url = new URL(request.url, 'http://localhost');
+    let url: URL;
+    try {
+      url = new URL(request.url, 'http://localhost');
+    } catch {
+      return new Response(JSON.stringify({ error: 'Invalid request URL' }), {
+        status: 400,
+        headers: {
+          'content-type': 'application/json; charset=utf-8',
+          'x-content-type-options': 'nosniff',
+        },
+      });
+    }
     const upperMethod = request.method.toUpperCase();
-    const method = (upperMethod === 'HEAD' ? 'GET' : upperMethod) as ValdevraRequest['method'];
+    const isHead = upperMethod === 'HEAD';
+    const method = (isHead ? 'GET' : upperMethod) as ValdevraRequest['method'];
 
     const reqHeaders: Record<string, string> = {};
     request.headers.forEach((value, key) => {
-      reqHeaders[key.toLowerCase()] = value;
+      const lowerKey = key.toLowerCase();
+      if (UNSAFE_OBJECT_KEYS.has(lowerKey)) return;
+      Object.defineProperty(reqHeaders, lowerKey, {
+        value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
     });
 
     const baseHeaders: Record<string, string> = {
@@ -482,7 +1907,6 @@ export function createFetchHandler(options: FetchHandlerOptions) {
       reqObj: ValdevraRequest,
       terminal: (resState: { status: number; headers: Record<string, string>; body: unknown }) => Promise<void>
     ): Promise<{ status: number; headers: Record<string, string>; body: unknown }> => {
-      const mws = options.middlewares ?? [];
       const ctx = {
         req: reqObj,
         res: { status: 200, headers: { ...baseHeaders }, body: null as unknown },
@@ -490,11 +1914,11 @@ export function createFetchHandler(options: FetchHandlerOptions) {
       };
 
       const dispatch = async (idx: number): Promise<void> => {
-        if (idx >= mws.length) {
+        if (idx >= effectiveMiddlewares.length) {
           await terminal(ctx.res);
           return;
         }
-        const entry = mws[idx];
+        const entry = effectiveMiddlewares[idx];
         const fn = typeof entry === 'function' ? entry : entry.handler;
         await fn(ctx, () => dispatch(idx + 1));
       };
@@ -512,6 +1936,9 @@ export function createFetchHandler(options: FetchHandlerOptions) {
           ctx.res.body = {
             error: err.expose || exposeErrors ? err.message : 'Internal Server Error',
             code: err.code,
+            ...((err.expose || exposeErrors) && err.details !== undefined
+              ? { details: err.details }
+              : {}),
           };
         } else {
           ctx.res.status = 500;
@@ -525,7 +1952,7 @@ export function createFetchHandler(options: FetchHandlerOptions) {
     };
 
     const rawReq: ValdevraRequest = {
-      method,
+      method: isHead ? 'HEAD' : method,
       path: `${url.pathname}${url.search}`,
       headers: reqHeaders,
     };
@@ -540,7 +1967,7 @@ export function createFetchHandler(options: FetchHandlerOptions) {
           endpoints,
         });
       });
-      return toWebResponse(resState);
+      return toWebResponse(resState, isHead);
     }
 
     // Match API endpoints first
@@ -558,12 +1985,14 @@ export function createFetchHandler(options: FetchHandlerOptions) {
             return;
           }
           const auth = reqHeaders['authorization'] ?? '';
-          if (!auth.startsWith('Bearer ')) {
+          const bearerMatch = !CONTROL_CHAR_RE.test(auth) ? /^Bearer\s+(.*)$/i.exec(auth) : null;
+          const token = bearerMatch ? bearerMatch[1].trim() : '';
+          if (!token) {
             res.status = 401;
             res.body = { error: 'Missing Bearer authorization token' };
             return;
           }
-          const claims = await options.verifyAuth(auth.slice(7).trim());
+          const claims = await options.verifyAuth(token);
           if (!claims) {
             res.status = 403;
             res.body = { error: 'Invalid or expired token' };
@@ -573,26 +2002,19 @@ export function createFetchHandler(options: FetchHandlerOptions) {
         }
 
         let body: unknown = undefined;
+        let files: ParsedUploadedFile[] = [];
         if (method !== 'GET' && method !== 'DELETE' && request.body !== null) {
-          const declaredLen = Number(reqHeaders['content-length']);
-          if (Number.isFinite(declaredLen) && declaredLen > maxBodyBytes) {
-            res.status = 413;
-            res.body = { error: 'Payload Too Large', maxBodyBytes };
-            return;
-          }
-          try {
-            const text = await request.text();
-            if (new TextEncoder().encode(text).length > maxBodyBytes) {
-              res.status = 413;
-              res.body = { error: 'Payload Too Large', maxBodyBytes };
-              return;
-            }
-            body = text ? JSON.parse(text) : undefined;
-          } catch {
-            res.status = 400;
-            res.body = { error: 'Invalid JSON request body' };
-            return;
-          }
+          const parsedBody = await parseRequestBody(request, {
+            maxBodyBytes,
+            maxFields: options.maxUploadFields,
+            maxFiles: options.maxUploadFiles,
+            maxFileBytes: options.maxFileBytes,
+            allowedUploadMimes: options.allowedUploadMimes,
+            validateUploads: options.validateUploads,
+          });
+          body = parsedBody.body;
+          files = parsedBody.files;
+          rawReq.body = body;
         }
 
         if (ep.requestSchema && method !== 'GET' && method !== 'DELETE') {
@@ -605,10 +2027,30 @@ export function createFetchHandler(options: FetchHandlerOptions) {
           body = parsed.data;
         }
 
-        const query: Record<string, string> = {};
+        let query: Record<string, unknown> = {};
         url.searchParams.forEach((v, k) => {
-          query[k] = v;
+          setSafeEdgeProperty(query, k, v);
         });
+        if (ep.querySchema) {
+          const parsedQuery = await adaptSchema(ep.querySchema).safeParseAsync(query);
+          if (!parsedQuery.success) {
+            res.status = 400;
+            res.body = { error: 'Query validation failed', issues: parsedQuery.errors };
+            return;
+          }
+          query = parsedQuery.data as Record<string, unknown>;
+        }
+
+        let validatedHeaders: Record<string, unknown> = reqHeaders;
+        if (ep.headersSchema) {
+          const parsedHeaders = await adaptSchema(ep.headersSchema).safeParseAsync(reqHeaders);
+          if (!parsedHeaders.success) {
+            res.status = 400;
+            res.body = { error: 'Header validation failed', issues: parsedHeaders.errors };
+            return;
+          }
+          validatedHeaders = parsedHeaders.data as Record<string, unknown>;
+        }
 
         if (!ep.handler) {
           res.status = 501;
@@ -618,32 +2060,49 @@ export function createFetchHandler(options: FetchHandlerOptions) {
 
         const result = await ep.handler({
           params,
-          query,
+          query: query as Record<string, string>,
           body,
+          files,
+          headers: validatedHeaders as Record<string, string>,
           ...(verifiedUser ? { user: verifiedUser } : {}),
         });
-        res.status = method === 'POST' ? 201 : 200;
+        res.status = ep.statusCode ?? (method === 'POST' ? 201 : 200);
         res.headers['content-type'] = 'application/json; charset=utf-8';
         res.body = result;
       });
 
-      return toWebResponse(resState);
+      return toWebResponse(resState, isHead);
     }
 
     // Check SSG / ISR engine before SSR pages for GET / HEAD
     if ((upperMethod === 'GET' || upperMethod === 'HEAD') && options.isr) {
-      const isrOut = await options.isr.resolve(request);
+      let isrOut: Awaited<ReturnType<IsrEngineAdapter['resolve']>>;
+      try {
+        isrOut = await options.isr.resolve(request);
+      } catch (err) {
+        return new Response(
+          isHead
+            ? null
+            : JSON.stringify({
+                error: exposeErrors && err instanceof Error ? err.message : 'Internal Server Error',
+              }),
+          {
+            status: 500,
+            headers: { ...baseHeaders, 'content-type': 'application/json; charset=utf-8' },
+          }
+        );
+      }
       if (isrOut.status !== 404) {
         const resState = await runMiddlewares(rawReq, async (res) => {
           res.status = isrOut.status;
           res.headers = { ...res.headers, ...isrOut.headers };
           res.body = upperMethod === 'HEAD' ? '' : isrOut.html;
         });
-        return toWebResponse(resState);
+        return toWebResponse(resState, isHead);
       }
     }
 
-    // Match SSR pages for GET
+    // Match SSR pages for GET / HEAD
     if (method === 'GET' && pages.length > 0) {
       const resState = await runMiddlewares(rawReq, async (res) => {
         const ssr = await compiler.renderPage(`${url.pathname}${url.search}`);
@@ -651,31 +2110,53 @@ export function createFetchHandler(options: FetchHandlerOptions) {
         res.headers = { ...res.headers, ...ssr.headers };
         res.body = ssr.html;
       });
-      return toWebResponse(resState);
+      return toWebResponse(resState, isHead);
     }
 
-    return new Response(JSON.stringify({ error: 'Route not found', path: url.pathname }), {
-      status: 404,
-      headers: { ...baseHeaders, 'content-type': 'application/json; charset=utf-8' },
-    });
+    if (upperMethod === 'OPTIONS' && effectiveMiddlewares.length > 0) {
+      const resState = await runMiddlewares(rawReq, async (res) => {
+        res.status = 404;
+        res.body = { error: 'Route not found', path: url.pathname };
+      });
+      return toWebResponse(resState, isHead);
+    }
+
+    return new Response(
+      isHead ? null : JSON.stringify({ error: 'Route not found', path: url.pathname }),
+      {
+        status: 404,
+        headers: { ...baseHeaders, 'content-type': 'application/json; charset=utf-8' },
+      }
+    );
   };
 }
 
-function toWebResponse(resState: {
-  status: number;
-  headers: Record<string, string>;
-  body: unknown;
-}): Response {
-  if (resState.status === 204 || resState.status === 304) {
-    return new Response(null, { status: resState.status, headers: resState.headers });
-  }
+function toWebResponse(
+  resState: {
+    status: number;
+    headers: Record<string, string>;
+    body: unknown;
+  },
+  isHead = false
+): Response {
   const headers = { ...resState.headers };
+  if (resState.status === 204 || resState.status === 304) {
+    delete headers['content-length'];
+    delete headers['transfer-encoding'];
+    return new Response(null, { status: resState.status, headers });
+  }
+  if (resState.body instanceof Uint8Array) {
+    if (!headers['content-type']) headers['content-type'] = 'application/octet-stream';
+    const bytes = new Uint8Array(resState.body.byteLength);
+    bytes.set(resState.body);
+    return new Response(isHead ? null : bytes, { status: resState.status, headers });
+  }
   if (typeof resState.body === 'string') {
     if (!headers['content-type']) headers['content-type'] = 'text/html; charset=utf-8';
-    return new Response(resState.body, { status: resState.status, headers });
+    return new Response(isHead ? null : resState.body, { status: resState.status, headers });
   }
   if (!headers['content-type']) headers['content-type'] = 'application/json; charset=utf-8';
-  return new Response(JSON.stringify(resState.body ?? null), {
+  return new Response(isHead ? null : JSON.stringify(resState.body ?? null), {
     status: resState.status,
     headers,
   });
@@ -683,6 +2164,8 @@ function toWebResponse(resState: {
 
 export interface GracefulShutdownServerLike {
   close(callback: (err?: Error) => void): void;
+  closeIdleConnections?: () => void;
+  closeAllConnections?: () => void;
 }
 
 export interface GracefulShutdownWsLike {
@@ -703,7 +2186,7 @@ export function attachGracefulShutdown(
   options: GracefulShutdownOptions = {}
 ) {
   let shuttingDown = false;
-  const timeoutMs = options.timeoutMs ?? 5000;
+  const timeoutMs = Math.min(2_147_483_647, normalizePositiveEdgeInt(options.timeoutMs, 5000));
 
   const nodeProcess = (globalThis as {
     process?: {
@@ -737,16 +2220,38 @@ export function attachGracefulShutdown(
 
     if (options.hooks && options.hooks.length > 0) {
       for (const hook of options.hooks) {
-        await hook();
+        try {
+          await hook();
+        } catch {
+          // Isolate teardown hook failures so remaining resources and HTTP server still close
+        }
       }
     }
 
     await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, timeoutMs);
-      server.close(() => {
+      let finished = false;
+      const done = () => {
+        if (finished) return;
+        finished = true;
         clearTimeout(timer);
         resolve();
+      };
+      const timer = setTimeout(() => {
+        try {
+          server.closeAllConnections?.();
+        } catch {
+          // Ignore unsupported runtime socket cleanup
+        }
+        done();
+      }, timeoutMs);
+      server.close(() => {
+        done();
       });
+      try {
+        server.closeIdleConnections?.();
+      } catch {
+        // Ignore unsupported runtime socket cleanup
+      }
     });
 
     options.onLog?.('Graceful shutdown completed');

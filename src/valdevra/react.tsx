@@ -4,6 +4,8 @@ import {
   Suspense,
   useCallback,
   useContext,
+  useEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -13,6 +15,31 @@ import {
 import type { Signal, ComputedSignal } from './signals.ts';
 import type { InjectionToken } from './di.ts';
 import type { VwfApplication, VwfLifecyclePhase } from './runtime.ts';
+import type {
+  ActionCallOptions,
+  ActionClient,
+  ActionClientRef,
+  ActionDefinition,
+  ActionExecutionResult,
+  ActionRunner,
+  ActionRunnerSnapshot,
+  DataClient,
+  DataLoaderDefinition,
+  DataQueryHandle,
+  DataQueryOptions,
+  DataQuerySnapshot,
+} from './data.ts';
+import {
+  createForm,
+  type CreateFormOptions,
+  type FieldArrayEntry,
+  type FormFieldArray,
+  type FormFieldState,
+  type FormRegisterOptions,
+  type FormSnapshot,
+  type RegisteredFormField,
+  type ValdevraForm,
+} from './form.ts';
 
 const ValdevraAppContext = createContext<VwfApplication | null>(null);
 
@@ -101,12 +128,40 @@ export function useStore<TState>(store: {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
+const UNSAFE_SSR_DATA_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function sanitizeSsrJson(
+  value: unknown,
+  depth = 0,
+  ancestors: WeakSet<object> = new WeakSet()
+): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  if (depth > 32 || ancestors.has(value as object)) return null;
+  ancestors.add(value as object);
+  try {
+    if (Array.isArray(value)) return value.map((item) => sanitizeSsrJson(item, depth + 1, ancestors));
+    const clean: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (UNSAFE_SSR_DATA_KEYS.has(k)) continue;
+      Object.defineProperty(clean, k, {
+        value: sanitizeSsrJson(v, depth + 1, ancestors),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    return clean;
+  } finally {
+    ancestors.delete(value as object);
+  }
+}
+
 export function readValdevraSsrData<T = unknown>(scriptId = '__VALDEVRA_DATA__'): T | null {
   if (typeof document === 'undefined') return null;
   const el = document.getElementById(scriptId);
   if (!el || !el.textContent) return null;
   try {
-    return JSON.parse(el.textContent) as T;
+    return sanitizeSsrJson(JSON.parse(el.textContent)) as T;
   } catch {
     return null;
   }
@@ -166,7 +221,14 @@ export function ValdevraIsland<TProps extends Record<string, unknown>>({
   props,
   children,
 }: ValdevraIslandProps<TProps>) {
-  const serializedProps = JSON.stringify(props ?? {});
+  let serializedProps: string;
+  try {
+    serializedProps = JSON.stringify(props ?? {});
+  } catch (err) {
+    throw new TypeError(
+      `ValdevraIsland("${name}") props must be JSON-serializable: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
   return (
     <div data-valdevra-island={name} data-island-props={serializedProps}>
       {children}
@@ -296,7 +358,7 @@ export function useAiAgentRun(
   const [pendingApproval, setPendingApproval] = useState<AiInspectorApproval | null>(null);
   const [error, setError] = useState<string | null>(null);
   const activeSessionIdRef = useRef<string>(options.sessionId ?? 'studio-session');
-  const cancelledRef = useRef(false);
+  const runSeqRef = useRef(0);
 
   const userId = options.userId ?? 'studio-user';
   const sessionId = options.sessionId;
@@ -322,7 +384,7 @@ export function useAiAgentRun(
         setStatus('error');
         return null;
       }
-      cancelledRef.current = false;
+      const seq = ++runSeqRef.current;
       setStatus('running');
       setError(null);
       setPendingApproval(null);
@@ -333,11 +395,11 @@ export function useAiAgentRun(
           sessionId,
           message,
         });
-        if (cancelledRef.current) return null;
+        if (seq !== runSeqRef.current) return null;
         applyRunResult(res);
         return res;
       } catch (err) {
-        if (cancelledRef.current) return null;
+        if (seq !== runSeqRef.current) return null;
         const msg = err instanceof Error ? err.message : String(err);
         setError(msg);
         setStatus('error');
@@ -352,6 +414,7 @@ export function useAiAgentRun(
       if (!runner?.resume || !pendingApproval?.ticketId) {
         return null;
       }
+      const seq = ++runSeqRef.current;
       setStatus('running');
       setError(null);
       try {
@@ -363,6 +426,7 @@ export function useAiAgentRun(
           approved,
           note: reason,
         });
+        if (seq !== runSeqRef.current) return null;
         if (resumed.sessionId) {
           activeSessionIdRef.current = resumed.sessionId;
         }
@@ -382,6 +446,7 @@ export function useAiAgentRun(
         setStatus(nextPending ? 'approval_required' : 'completed');
         return resumed;
       } catch (err) {
+        if (seq !== runSeqRef.current) return null;
         setError(err instanceof Error ? err.message : String(err));
         setStatus('error');
         return null;
@@ -391,12 +456,13 @@ export function useAiAgentRun(
   );
 
   const cancel = useCallback(() => {
-    cancelledRef.current = true;
+    runSeqRef.current += 1;
     setStatus('idle');
   }, []);
 
   const reset = useCallback(() => {
-    cancelledRef.current = true;
+    runSeqRef.current += 1;
+    activeSessionIdRef.current = sessionId ?? 'studio-session';
     setStatus('idle');
     setEvents([]);
     setFinalText('');
@@ -404,7 +470,7 @@ export function useAiAgentRun(
     setUsage(EMPTY_USAGE);
     setPendingApproval(null);
     setError(null);
-  }, []);
+  }, [sessionId]);
 
   return {
     status,
@@ -433,12 +499,38 @@ export interface AiExecutionInspectorProps {
   title?: string;
 }
 
+function safeInspectorJson(value: unknown, space?: number): string {
+  const stack: object[] = [];
+  try {
+    return (
+      JSON.stringify(
+        value,
+        function (this: unknown, _k: string, v: unknown) {
+          if (typeof v === 'bigint') return `${v.toString()}n`;
+          if (v instanceof Error) return { name: v.name, message: v.message };
+          if (v !== null && typeof v === 'object') {
+            while (stack.length > 0 && stack[stack.length - 1] !== this) {
+              stack.pop();
+            }
+            if (stack.includes(v)) return '[Circular]';
+            stack.push(v);
+          }
+          return v;
+        },
+        space
+      ) ?? 'undefined'
+    );
+  } catch {
+    return '[Unserializable]';
+  }
+}
+
 function summarizeInspectorEvent(ev: AiInspectorEvent): string {
   const parts = ev.content?.parts ?? [];
   const toolCall = parts.find((p) => p.type === 'toolCall');
-  if (toolCall) return `Call ${toolCall.name}(${JSON.stringify(toolCall.args ?? {})})`;
+  if (toolCall) return `Call ${toolCall.name}(${safeInspectorJson(toolCall.args ?? {})})`;
   const toolResult = parts.find((p) => p.type === 'toolResult');
-  if (toolResult) return `Result ${toolResult.name} -> ${JSON.stringify(toolResult.output)}`;
+  if (toolResult) return `Result ${toolResult.name} -> ${safeInspectorJson(toolResult.output)}`;
   const txt = extractTextFromInspectorEvent(ev);
   if (txt) return txt;
   if (ev.actions?.approvalRequest) {
@@ -491,22 +583,22 @@ export function AiExecutionInspector({
               Approval Required: <span className="font-mono">{pendingApproval.toolName}</span>
             </p>
             <p className="mt-0.5 truncate font-mono text-amber-800 dark:text-amber-300">
-              {JSON.stringify(pendingApproval.args)}
+              {safeInspectorJson(pendingApproval.args)}
             </p>
           </div>
           {onApprove && (
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex w-full items-center gap-2 sm:w-auto shrink-0">
               <button
                 type="button"
                 onClick={() => onApprove(true)}
-                className="rounded-md bg-emerald-700 px-3 py-1.5 font-semibold text-white hover:bg-emerald-800 whitespace-nowrap"
+                className="min-h-[40px] flex-1 rounded-md bg-emerald-700 px-3 py-1.5 font-semibold text-white hover:bg-emerald-800 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-800 sm:min-h-0 sm:flex-initial"
               >
                 Approve Tool
               </button>
               <button
                 type="button"
                 onClick={() => onApprove(false)}
-                className="rounded-md border border-amber-400 bg-white px-3 py-1.5 font-medium text-amber-950 hover:bg-amber-100 whitespace-nowrap dark:border-amber-700 dark:bg-slate-900 dark:text-amber-200"
+                className="min-h-[40px] flex-1 rounded-md border border-amber-400 bg-white px-3 py-1.5 font-medium text-amber-950 hover:bg-amber-100 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-800 sm:min-h-0 sm:flex-initial dark:border-amber-700 dark:bg-slate-900 dark:text-amber-200"
               >
                 Reject
               </button>
@@ -573,7 +665,7 @@ export function AiExecutionInspector({
         <div>
           <h3 className="text-xs font-semibold text-slate-700 dark:text-slate-300">Session State</h3>
           <pre className="mt-1.5 max-h-36 overflow-auto rounded-lg border border-slate-200 bg-slate-50 p-2.5 font-mono text-xs text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">
-            {JSON.stringify(state, null, 2)}
+            {safeInspectorJson(state, 2)}
           </pre>
         </div>
       )}
@@ -581,5 +673,476 @@ export function AiExecutionInspector({
   );
 }
 
-export * from './rscClient.tsx';
+// ============================================================================
+// Category 11 React Hooks: useDataQuery & useServerAction
+// ============================================================================
 
+export interface UseDataQueryResult<TOutput = unknown> extends DataQuerySnapshot<TOutput> {
+  refetch: (opts?: { force?: boolean }) => Promise<TOutput>;
+  mutate: (updater: TOutput | ((prev: TOutput | undefined) => TOutput)) => void;
+  abort: () => void;
+}
+
+function isDataQueryHandle<TOutput>(value: unknown): value is DataQueryHandle<TOutput> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'refetch' in value &&
+    'snapshot' in value &&
+    'subscribe' in value &&
+    'data' in value
+  );
+}
+
+export function useDataQuery<TOutput = unknown>(
+  handle: DataQueryHandle<TOutput>
+): UseDataQueryResult<TOutput>;
+export function useDataQuery<TInput = unknown, TOutput = unknown>(
+  client: DataClient,
+  loader: DataLoaderDefinition<TInput, TOutput>,
+  input?: TInput,
+  options?: DataQueryOptions<TInput>
+): UseDataQueryResult<TOutput>;
+export function useDataQuery<TInput = unknown, TOutput = unknown>(
+  handleOrClient: DataQueryHandle<TOutput> | DataClient,
+  loader?: DataLoaderDefinition<TInput, TOutput>,
+  input?: TInput,
+  options?: DataQueryOptions<TInput>
+): UseDataQueryResult<TOutput> {
+  const ownsHandle = !isDataQueryHandle<TOutput>(handleOrClient);
+  const serializedInput = useMemo(() => safeInspectorJson(input ?? null), [input]);
+
+  const handle = useMemo<DataQueryHandle<TOutput>>(() => {
+    if (isDataQueryHandle<TOutput>(handleOrClient)) {
+      return handleOrClient;
+    }
+    if (!loader) {
+      throw new Error('useDataQuery(client, loader, ...) requires a loader definition');
+    }
+    return handleOrClient.query(loader, input, options);
+  }, [handleOrClient, loader, serializedInput, options?.key, options?.ttlMs, options?.staleWhileRevalidateMs, options?.immediate, options?.force]);
+
+  useEffect(() => {
+    if (!ownsHandle) return undefined;
+    return () => {
+      handle.dispose();
+    };
+  }, [ownsHandle, handle]);
+
+  const snapHandleRef = useRef<DataQueryHandle<TOutput> | null>(null);
+  const snapRef = useRef<DataQuerySnapshot<TOutput> | null>(null);
+  if (snapHandleRef.current !== handle || snapRef.current === null) {
+    snapHandleRef.current = handle;
+    snapRef.current = handle.snapshot();
+  }
+
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      let subscribed = false;
+      const unsub = handle.subscribe((nextSnap) => {
+        snapRef.current = nextSnap;
+        if (subscribed) onStoreChange();
+      });
+      subscribed = true;
+      return unsub;
+    },
+    [handle]
+  );
+
+  const getSnapshot = useCallback(() => snapRef.current!, [handle]);
+  const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+
+  return {
+    ...snapshot,
+    refetch: handle.refetch,
+    mutate: handle.mutate,
+    abort: handle.abort,
+  };
+}
+
+export interface UseServerActionResult<TInput = unknown, TOutput = unknown>
+  extends ActionRunnerSnapshot<TOutput> {
+  run: (input: TInput, opts?: ActionCallOptions) => Promise<ActionExecutionResult<TOutput>>;
+  abort: () => void;
+  reset: () => void;
+}
+
+function isActionRunner<TInput, TOutput>(
+  value: unknown
+): value is ActionRunner<TInput, TOutput> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'run' in value &&
+    'snapshot' in value &&
+    'subscribe' in value &&
+    'pendingCount' in value
+  );
+}
+
+export function useServerAction<TInput = unknown, TOutput = unknown>(
+  runner: ActionRunner<TInput, TOutput>
+): UseServerActionResult<TInput, TOutput>;
+export function useServerAction<TInput = unknown, TOutput = unknown>(
+  client: ActionClient,
+  action: string | ActionClientRef<TInput, TOutput> | ActionDefinition<TInput, TOutput, any>,
+  defaults?: ActionCallOptions
+): UseServerActionResult<TInput, TOutput>;
+export function useServerAction<TInput = unknown, TOutput = unknown>(
+  runnerOrClient: ActionRunner<TInput, TOutput> | ActionClient,
+  action?: string | ActionClientRef<TInput, TOutput> | ActionDefinition<TInput, TOutput, any>,
+  defaults?: ActionCallOptions
+): UseServerActionResult<TInput, TOutput> {
+  const runner = useMemo<ActionRunner<TInput, TOutput>>(() => {
+    if (isActionRunner<TInput, TOutput>(runnerOrClient)) {
+      return runnerOrClient;
+    }
+    if (!action) {
+      throw new Error('useServerAction(client, action, ...) requires an action target');
+    }
+    return runnerOrClient.createRunner(action, defaults);
+  }, [runnerOrClient, action, defaults]);
+
+  const snapRunnerRef = useRef<ActionRunner<TInput, TOutput> | null>(null);
+  const snapRef = useRef<ActionRunnerSnapshot<TOutput> | null>(null);
+  if (snapRunnerRef.current !== runner || snapRef.current === null) {
+    snapRunnerRef.current = runner;
+    snapRef.current = runner.snapshot();
+  }
+
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      let subscribed = false;
+      const unsub = runner.subscribe((nextSnap) => {
+        snapRef.current = nextSnap;
+        if (subscribed) onStoreChange();
+      });
+      subscribed = true;
+      return unsub;
+    },
+    [runner]
+  );
+
+  const getSnapshot = useCallback(() => snapRef.current!, [runner]);
+  const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+
+  return {
+    ...snapshot,
+    run: runner.run,
+    abort: runner.abort,
+    reset: runner.reset,
+  };
+}
+
+export interface UseFormHookOptions {
+  destroyOnUnmount?: boolean;
+  key?: string;
+}
+
+export interface UseFormResult<
+  TValues extends Record<string, unknown>,
+  TResult = unknown,
+> extends FormSnapshot<TValues, TResult> {
+  form: ValdevraForm<TValues, TResult>;
+  formProps: ValdevraForm<TValues, TResult>['formProps'];
+  register: ValdevraForm<TValues, TResult>['register'];
+  unregister: ValdevraForm<TValues, TResult>['unregister'];
+  fieldArray: ValdevraForm<TValues, TResult>['fieldArray'];
+  getFieldState: ValdevraForm<TValues, TResult>['getFieldState'];
+  getValue: ValdevraForm<TValues, TResult>['getValue'];
+  getError: ValdevraForm<TValues, TResult>['getError'];
+  isFieldDirty: ValdevraForm<TValues, TResult>['isFieldDirty'];
+  isFieldTouched: ValdevraForm<TValues, TResult>['isFieldTouched'];
+  setValue: ValdevraForm<TValues, TResult>['setValue'];
+  setValues: ValdevraForm<TValues, TResult>['setValues'];
+  setInitialValues: ValdevraForm<TValues, TResult>['setInitialValues'];
+  setTouched: ValdevraForm<TValues, TResult>['setTouched'];
+  setError: ValdevraForm<TValues, TResult>['setError'];
+  clearErrors: ValdevraForm<TValues, TResult>['clearErrors'];
+  setFormError: ValdevraForm<TValues, TResult>['setFormError'];
+  setFiles: ValdevraForm<TValues, TResult>['setFiles'];
+  validateField: ValdevraForm<TValues, TResult>['validateField'];
+  validateFields: ValdevraForm<TValues, TResult>['validateFields'];
+  validateAll: ValdevraForm<TValues, TResult>['validateAll'];
+  handleSubmit: ValdevraForm<TValues, TResult>['handleSubmit'];
+  reset: ValdevraForm<TValues, TResult>['reset'];
+  resetField: ValdevraForm<TValues, TResult>['resetField'];
+  bindFormElement: ValdevraForm<TValues, TResult>['bindFormElement'];
+  getFirstErrorField: ValdevraForm<TValues, TResult>['getFirstErrorField'];
+  focus: ValdevraForm<TValues, TResult>['focus'];
+  saveDraft: ValdevraForm<TValues, TResult>['saveDraft'];
+  restoreDraft: ValdevraForm<TValues, TResult>['restoreDraft'];
+  clearDraft: ValdevraForm<TValues, TResult>['clearDraft'];
+  toFormData: ValdevraForm<TValues, TResult>['toFormData'];
+  fromFormData: ValdevraForm<TValues, TResult>['fromFormData'];
+}
+
+function isValdevraForm<
+  TValues extends Record<string, unknown>,
+  TResult = unknown,
+>(value: unknown): value is ValdevraForm<TValues, TResult> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'register' in value &&
+    'fieldArray' in value &&
+    'handleSubmit' in value &&
+    'snapshot' in value &&
+    'subscribe' in value
+  );
+}
+
+export function useForm<
+  TValues extends Record<string, unknown>,
+  TResult = unknown,
+>(form: ValdevraForm<TValues, TResult>): UseFormResult<TValues, TResult>;
+export function useForm<
+  TValues extends Record<string, unknown>,
+  TResult = unknown,
+>(
+  options: CreateFormOptions<TValues, TResult>,
+  hookOptions?: UseFormHookOptions
+): UseFormResult<TValues, TResult>;
+export function useForm<
+  TValues extends Record<string, unknown>,
+  TResult = unknown,
+>(
+  formOrOptions: ValdevraForm<TValues, TResult> | CreateFormOptions<TValues, TResult>,
+  hookOptions?: UseFormHookOptions
+): UseFormResult<TValues, TResult> {
+  const isExternalForm = isValdevraForm<TValues, TResult>(formOrOptions);
+  const hookKey = hookOptions?.key;
+  const ownedRef = useRef<{
+    key: string | undefined;
+    form: ValdevraForm<TValues, TResult>;
+  } | null>(null);
+
+  if (!isExternalForm) {
+    if (!ownedRef.current || ownedRef.current.key !== hookKey) {
+      ownedRef.current?.form.destroy();
+      ownedRef.current = {
+        key: hookKey,
+        form: createForm<TValues, TResult>(formOrOptions),
+      };
+    }
+  } else if (ownedRef.current) {
+    ownedRef.current.form.destroy();
+    ownedRef.current = null;
+  }
+
+  const form = isExternalForm ? formOrOptions : ownedRef.current!.form;
+
+  useEffect(() => {
+    if (isExternalForm || hookOptions?.destroyOnUnmount === false) {
+      return undefined;
+    }
+    return () => {
+      form.destroy();
+    };
+  }, [isExternalForm, form, hookOptions?.destroyOnUnmount]);
+
+  const snapFormRef = useRef<ValdevraForm<TValues, TResult> | null>(null);
+  const snapRef = useRef<FormSnapshot<TValues, TResult> | null>(null);
+  if (snapFormRef.current !== form || snapRef.current === null) {
+    snapFormRef.current = form;
+    snapRef.current = form.snapshot();
+  }
+
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      let subscribed = false;
+      const unsub = form.subscribe((nextSnap) => {
+        snapRef.current = nextSnap;
+        if (subscribed) onStoreChange();
+      });
+      subscribed = true;
+      return unsub;
+    },
+    [form]
+  );
+
+  const getSnapshot = useCallback(() => snapRef.current!, [form]);
+  const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+
+  return {
+    ...snapshot,
+    form,
+    formProps: form.formProps,
+    register: form.register,
+    unregister: form.unregister,
+    fieldArray: form.fieldArray,
+    getFieldState: form.getFieldState,
+    getValue: form.getValue,
+    getError: form.getError,
+    isFieldDirty: form.isFieldDirty,
+    isFieldTouched: form.isFieldTouched,
+    setValue: form.setValue,
+    setValues: form.setValues,
+    setInitialValues: form.setInitialValues,
+    setTouched: form.setTouched,
+    setError: form.setError,
+    clearErrors: form.clearErrors,
+    setFormError: form.setFormError,
+    setFiles: form.setFiles,
+    validateField: form.validateField,
+    validateFields: form.validateFields,
+    validateAll: form.validateAll,
+    handleSubmit: form.handleSubmit,
+    reset: form.reset,
+    resetField: form.resetField,
+    bindFormElement: form.bindFormElement,
+    getFirstErrorField: form.getFirstErrorField,
+    focus: form.focus,
+    saveDraft: form.saveDraft,
+    restoreDraft: form.restoreDraft,
+    clearDraft: form.clearDraft,
+    toFormData: form.toFormData,
+    fromFormData: form.fromFormData,
+  };
+}
+
+export interface UseFormFieldResult<TField = unknown> extends FormFieldState<TField> {
+  field: RegisteredFormField<TField>;
+  getA11yProps: RegisteredFormField<TField>['getA11yProps'];
+  onInput: RegisteredFormField<TField>['onInput'];
+  onChange: RegisteredFormField<TField>['onChange'];
+  onBlur: RegisteredFormField<TField>['onBlur'];
+  onFileChange: RegisteredFormField<TField>['onFileChange'];
+  setValue: RegisteredFormField<TField>['setValue'];
+  bind: RegisteredFormField<TField>['bind'];
+  reset: RegisteredFormField<TField>['reset'];
+  focus: RegisteredFormField<TField>['focus'];
+}
+
+function sameFieldState<TField>(
+  a: FormFieldState<TField>,
+  b: FormFieldState<TField>
+): boolean {
+  return (
+    a.name === b.name &&
+    Object.is(a.value, b.value) &&
+    a.error === b.error &&
+    a.touched === b.touched &&
+    a.dirty === b.dirty &&
+    a.validating === b.validating &&
+    a.a11y['aria-invalid'] === b.a11y['aria-invalid'] &&
+    a.a11y['aria-busy'] === b.a11y['aria-busy'] &&
+    a.a11y['aria-required'] === b.a11y['aria-required']
+  );
+}
+
+export function useFormField<
+  TValues extends Record<string, unknown>,
+  TField = unknown,
+>(
+  form: ValdevraForm<TValues, any>,
+  name: string,
+  options?: FormRegisterOptions<TValues, TField>
+): UseFormFieldResult<TField> {
+  const field = useMemo(
+    () => form.register<TField>(name, options),
+    [form, name]
+  );
+
+  const snapKeyRef = useRef<string>('');
+  const snapStateRef = useRef<FormFieldState<TField> | null>(null);
+  const currentKey = `${form.id}:${field.name}`;
+  if (snapKeyRef.current !== currentKey || snapStateRef.current === null) {
+    snapKeyRef.current = currentKey;
+    snapStateRef.current = form.getFieldState<TField>(field.name);
+  }
+
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      let subscribed = false;
+      const unsub = form.subscribe(() => {
+        const nextState = form.getFieldState<TField>(field.name);
+        if (!snapStateRef.current || !sameFieldState(snapStateRef.current, nextState)) {
+          snapStateRef.current = nextState;
+          if (subscribed) onStoreChange();
+        }
+      });
+      subscribed = true;
+      return unsub;
+    },
+    [form, field.name]
+  );
+
+  const getSnapshot = useCallback(() => snapStateRef.current!, [form, field.name]);
+  const state = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+
+  return {
+    ...state,
+    field,
+    getA11yProps: field.getA11yProps,
+    onInput: field.onInput,
+    onChange: field.onChange,
+    onBlur: field.onBlur,
+    onFileChange: field.onFileChange,
+    setValue: field.setValue,
+    bind: field.bind,
+    reset: field.reset,
+    focus: field.focus,
+  };
+}
+
+export interface UseFieldArrayResult<TItem = unknown> {
+  readonly name: string;
+  readonly fields: Array<FieldArrayEntry<TItem>>;
+  readonly length: number;
+  append: FormFieldArray<TItem>['append'];
+  prepend: FormFieldArray<TItem>['prepend'];
+  insert: FormFieldArray<TItem>['insert'];
+  remove: FormFieldArray<TItem>['remove'];
+  move: FormFieldArray<TItem>['move'];
+  swap: FormFieldArray<TItem>['swap'];
+  replace: FormFieldArray<TItem>['replace'];
+}
+
+export function useFieldArray<
+  TValues extends Record<string, unknown>,
+  TItem = unknown,
+>(
+  form: ValdevraForm<TValues, any>,
+  name: string
+): UseFieldArrayResult<TItem> {
+  const arr = useMemo(() => form.fieldArray<TItem>(name), [form, name]);
+  const arrRef = useRef<FormFieldArray<TItem> | null>(null);
+  const fieldsRef = useRef<Array<FieldArrayEntry<TItem>> | null>(null);
+
+  if (arrRef.current !== arr || fieldsRef.current === null) {
+    arrRef.current = arr;
+    fieldsRef.current = arr.fields.peek();
+  }
+
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      let subscribed = false;
+      const unsub = arr.fields.subscribe((nextFields) => {
+        fieldsRef.current = nextFields;
+        if (subscribed) onStoreChange();
+      });
+      subscribed = true;
+      return unsub;
+    },
+    [arr]
+  );
+
+  const getSnapshot = useCallback(() => fieldsRef.current!, [arr]);
+  const fields = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+
+  return {
+    name: arr.name,
+    fields,
+    length: fields.length,
+    append: arr.append,
+    prepend: arr.prepend,
+    insert: arr.insert,
+    remove: arr.remove,
+    move: arr.move,
+    swap: arr.swap,
+    replace: arr.replace,
+  };
+}
+
+export * from './rscClient.tsx';

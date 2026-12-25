@@ -13,8 +13,12 @@ import {
   type AiUsage,
 } from '../types.ts';
 import {
+  assertNotModelRedirect,
   isRetryableHttpStatus,
+  normalizeModelBaseUrl,
   readHttpErrorDetail,
+  readSafeModelJson,
+  sanitizeModelHeaders,
   type FetchLike,
 } from './resilience.ts';
 import { parseNdjsonStream } from './sse.ts';
@@ -104,9 +108,14 @@ function buildPayload(
   return payload;
 }
 
-function mapUsage(raw: { prompt_eval_count?: number; eval_count?: number }): AiUsage {
-  const inputTokens = Number(raw.prompt_eval_count ?? 0);
-  const outputTokens = Number(raw.eval_count ?? 0);
+function toFiniteTokenCount(val: unknown): number {
+  const n = Number(val ?? 0);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+}
+
+function mapUsage(raw: { prompt_eval_count?: unknown; eval_count?: unknown }): AiUsage {
+  const inputTokens = toFiniteTokenCount(raw.prompt_eval_count);
+  const outputTokens = toFiniteTokenCount(raw.eval_count);
   return {
     inputTokens,
     outputTokens,
@@ -120,19 +129,26 @@ function mapUsage(raw: { prompt_eval_count?: number; eval_count?: number }): AiU
 export function createOllamaModel(options: OllamaModelOptions): AiModelAdapter {
   const provider = 'ollama';
   const id = options.id ?? `ollama:${options.model}`;
-  const baseUrl = (options.baseUrl ?? 'http://localhost:11434').replace(/\/+$/, '');
+  const baseUrl = normalizeModelBaseUrl(
+    options.baseUrl,
+    'http://localhost:11434',
+    provider
+  );
   const fetchFn: FetchLike = options.fetch ?? globalThis.fetch;
 
   async function postChat(request: AiModelRequest, stream: boolean): Promise<Response> {
     const res = await fetchFn(`${baseUrl}/api/chat`, {
       method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        ...(options.headers ?? {}),
-      },
+      headers: sanitizeModelHeaders(
+        { 'content-type': 'application/json' },
+        options.headers,
+        provider
+      ),
       body: JSON.stringify(buildPayload(options.model, request, stream)),
       signal: request.signal,
+      redirect: 'manual',
     });
+    await assertNotModelRedirect(res, provider);
     if (!res.ok) {
       const detail = await readHttpErrorDetail(res);
       throw new ValdevraAiError(
@@ -157,16 +173,16 @@ export function createOllamaModel(options: OllamaModelOptions): AiModelAdapter {
 
     async generate(request: AiModelRequest): Promise<AiModelResponse> {
       const res = await postChat(request, false);
-      const json = (await res.json()) as {
+      const json = await readSafeModelJson<{
         model?: string;
         done_reason?: string;
         message?: {
           content?: string;
           tool_calls?: Array<{ function?: { name?: string; arguments?: Record<string, unknown> } }>;
         };
-        prompt_eval_count?: number;
-        eval_count?: number;
-      };
+        prompt_eval_count?: unknown;
+        eval_count?: unknown;
+      }>(res, provider);
 
       const parts: AiPart[] = [];
       if (json.message?.content) parts.push({ type: 'text', text: json.message.content });

@@ -1,4 +1,15 @@
-import { escapeHtml } from './ssr.ts';
+import {
+  CONTROL_CHAR_RE,
+  escapeHtmlAttr as escapeHtml,
+  escapeJsonForScript,
+  hasHttpUserinfo,
+  HTML_COMMENT_RE,
+  HTTP_HIER_RE,
+  safeNonceAttr,
+  scanTagEnd,
+  UNSAFE_KEYS as UNSAFE_SSE_HEADER_KEYS,
+} from './htmlInternals.ts';
+
 
 export interface PreloadAsset {
   href: string;
@@ -7,22 +18,28 @@ export interface PreloadAsset {
 }
 
 function isSafeAssetHref(href: string): boolean {
+  if (CONTROL_CHAR_RE.test(href) || /[<>]/.test(href)) return false;
   const trimmed = href.trim();
-  if (!trimmed) return false;
+  if (!trimmed || /\s/.test(trimmed)) return false;
+  const pathPart = trimmed.split('?')[0].split('#')[0];
+  if (/[;,\\]/.test(pathPart)) return false;
   if (trimmed.startsWith('/')) return !trimmed.startsWith('//');
-  try {
-    const parsed = new URL(trimmed);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
-  } catch {
-    return false;
-  }
+  return HTTP_HIER_RE.test(trimmed) && !hasHttpUserinfo(trimmed);
 }
 
-export function buildPreloadLinks(assets: PreloadAsset[]): {
+const ALLOWED_PRELOAD_AS = new Set<PreloadAsset['as']>(['script', 'style', 'font', 'fetch']);
+
+export function buildPreloadLinks(
+  assets: PreloadAsset[],
+  options: { nonce?: string } = {}
+): {
   linkHeader: string;
   headTagsHtml: string;
 } {
-  const safeAssets = assets.filter((a) => isSafeAssetHref(a.href));
+  const safeAssets = assets
+    .filter((a) => typeof a?.href === 'string' && ALLOWED_PRELOAD_AS.has(a.as) && isSafeAssetHref(a.href))
+    .map((a) => ({ ...a, href: a.href.trim() }));
+  const nonceAttr = safeNonceAttr(options.nonce);
   const linkHeader = safeAssets
     .map((a) => {
       const rel = a.as === 'script' ? 'modulepreload' : 'preload';
@@ -35,11 +52,173 @@ export function buildPreloadLinks(assets: PreloadAsset[]): {
     .map((a) => {
       const rel = a.as === 'script' ? 'modulepreload' : 'preload';
       const co = a.crossOrigin ? ' crossorigin="anonymous"' : '';
-      return `<link rel="${rel}" href="${escapeHtml(a.href)}" as="${escapeHtml(a.as)}"${co} />`;
+      return `<link rel="${rel}" href="${escapeHtml(a.href)}" as="${escapeHtml(a.as)}"${co}${nonceAttr} />`;
     })
     .join('\n    ');
 
   return { linkHeader, headTagsHtml };
+}
+
+function normalizePositiveStreamInt(
+  value: number | undefined,
+  fallback: number,
+  min = 1
+): number {
+  if (value === undefined || !Number.isFinite(value)) {
+    return Math.max(min, Math.floor(fallback));
+  }
+  const n = Math.floor(value);
+  return n >= min ? n : Math.max(min, Math.floor(fallback));
+}
+
+function serializeIslandJson(value: unknown, label: string): string {
+  try {
+    const json = JSON.stringify(value);
+    return escapeJsonForScript(json ?? '{}');
+  } catch (err) {
+    throw new Error(
+      `Failed to serialize ${label}: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+}
+
+const RAW_TEXT_TEMPLATE_IGNORE_TAGS = new Set([
+  'script',
+  'style',
+  'textarea',
+  'title',
+  'xmp',
+  'noembed',
+  'noframes',
+  'iframe',
+]);
+
+function isHtmlTagNameChar(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) || // 0-9
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    code === 45 || // -
+    code === 46 || // .
+    code === 58 || // :
+    code === 95 // _
+  );
+}
+
+function findRawTextCloseEnd(html: string, from: number, tagName: string): number {
+  const len = html.length;
+  const tagLen = tagName.length;
+  let i = from;
+  while (i < len) {
+    const lt = html.indexOf('<', i);
+    if (lt < 0) return len;
+    if (
+      lt + 2 + tagLen <= len &&
+      html.charCodeAt(lt + 1) === 47 &&
+      html.slice(lt + 2, lt + 2 + tagLen).toLowerCase() === tagName
+    ) {
+      const nextPos = lt + 2 + tagLen;
+      if (nextPos >= len) return len;
+      const nextCh = html.charCodeAt(nextPos);
+      if (nextCh === 62 || nextCh === 47 || nextCh <= 32) {
+        const gt = scanTagEnd(html, nextPos - 1);
+        return gt < 0 ? len : gt + 1;
+      }
+    }
+    i = lt + 1;
+  }
+  return len;
+}
+
+function neutralizeUnmatchedTemplateClose(html: string): string {
+  const len = html.length;
+  let depth = 0;
+  let i = 0;
+  let out = '';
+
+  while (i < len) {
+    const lt = html.indexOf('<', i);
+    if (lt < 0) {
+      out += html.slice(i);
+      break;
+    }
+    if (lt > i) {
+      out += html.slice(i, lt);
+    }
+
+    if (html.startsWith('<!--', lt)) {
+      HTML_COMMENT_RE.lastIndex = lt;
+      const cm = HTML_COMMENT_RE.exec(html);
+      const next = cm ? lt + cm[0].length : len;
+      out += html.slice(lt, next);
+      i = next;
+      continue;
+    }
+    if (html.startsWith('<![CDATA[', lt)) {
+      const endCdata = html.indexOf(']]>', lt + 9);
+      const next = endCdata >= 0 ? endCdata + 3 : len;
+      out += html.slice(lt, next);
+      i = next;
+      continue;
+    }
+    if (lt + 1 < len && (html.charCodeAt(lt + 1) === 33 || html.charCodeAt(lt + 1) === 63)) {
+      const endDecl = html.indexOf('>', lt + 2);
+      const next = endDecl >= 0 ? endDecl + 1 : len;
+      out += html.slice(lt, next);
+      i = next;
+      continue;
+    }
+
+    const isClose = lt + 1 < len && html.charCodeAt(lt + 1) === 47;
+    const nameStart = lt + (isClose ? 2 : 1);
+    if (nameStart >= len) {
+      out += html.slice(lt);
+      break;
+    }
+    const firstCode = html.charCodeAt(nameStart);
+    const isAsciiAlpha = (firstCode >= 65 && firstCode <= 90) || (firstCode >= 97 && firstCode <= 122);
+    if (!isAsciiAlpha) {
+      out += '<';
+      i = lt + 1;
+      continue;
+    }
+
+    let nameEnd = nameStart + 1;
+    while (nameEnd < len && isHtmlTagNameChar(html.charCodeAt(nameEnd))) {
+      nameEnd += 1;
+    }
+    const tagName = html.slice(nameStart, nameEnd).toLowerCase();
+    const gt = scanTagEnd(html, nameEnd - 1);
+    const tagEnd = gt < 0 ? len : gt + 1;
+
+    if (tagName === 'template') {
+      if (isClose) {
+        if (depth > 0) {
+          depth -= 1;
+          out += html.slice(lt, tagEnd);
+        } else {
+          out += `&lt;${html.slice(lt + 1, tagEnd)}`;
+        }
+      } else {
+        depth += 1;
+        out += html.slice(lt, tagEnd);
+      }
+      i = tagEnd;
+      continue;
+    }
+
+    if (!isClose && RAW_TEXT_TEMPLATE_IGNORE_TAGS.has(tagName)) {
+      const blockEnd = findRawTextCloseEnd(html, tagEnd, tagName);
+      out += html.slice(lt, blockEnd);
+      i = blockEnd;
+      continue;
+    }
+
+    out += html.slice(lt, tagEnd);
+    i = tagEnd;
+  }
+
+  return out;
 }
 
 export function defineIsland<TProps extends Record<string, unknown>>(
@@ -52,7 +231,7 @@ export function defineIsland<TProps extends Record<string, unknown>>(
   html: string;
 } {
   const safeName = escapeHtml(name);
-  const serializedProps = JSON.stringify(props ?? {}).replace(/</g, '\\u003c');
+  const serializedProps = serializeIslandJson(props ?? {}, `island "${name}" props`);
   const html = `<valdevra-island data-island="${safeName}" data-props="${escapeHtml(
     serializedProps
   )}">${fallbackHtml}</valdevra-island>`;
@@ -83,30 +262,98 @@ export interface StreamChunkTrace {
   preview: string;
 }
 
-export function renderStreamingSsr(options: {
+export interface RenderStreamingSsrOptions {
   title: string;
+  lang?: string;
+  headTags?: string;
   shellHtml: string;
   preload?: PreloadAsset[];
   islands?: StreamingIslandSlot[];
-}) {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  nonce?: string;
+  maxChunkTraces?: number;
+}
+
+const MAX_STREAM_TIMEOUT_MS = 2_147_483_647;
+
+export function renderStreamingSsr(options: RenderStreamingSsrOptions) {
   const encoder = new TextEncoder();
   const islands = options.islands ?? [];
-  const { linkHeader, headTagsHtml } = buildPreloadLinks(options.preload ?? []);
+  const { linkHeader, headTagsHtml } = buildPreloadLinks(options.preload ?? [], {
+    nonce: options.nonce,
+  });
+  const maxChunkTraces = normalizePositiveStreamInt(options.maxChunkTraces, 512);
+  const timeoutMs =
+    options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.min(MAX_STREAM_TIMEOUT_MS, Math.max(1, Math.floor(options.timeoutMs)))
+      : undefined;
   const chunkTraces: StreamChunkTrace[] = [];
   const startMs = performance.now();
+  let cancelled = Boolean(options.signal?.aborted);
+  let closed = false;
+  const cleanupCallbacks = new Set<() => void>();
+
+  const runCleanup = () => {
+    for (const fn of cleanupCallbacks) {
+      try {
+        fn();
+      } catch {
+        // Best-effort timer/signal cleanup
+      }
+    }
+    cleanupCallbacks.clear();
+  };
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
-      const pushChunk = (phase: string, text: string) => {
+      const pushChunk = (phase: string, text: string): boolean => {
+        if (cancelled || closed) return false;
         const bytes = encoder.encode(text);
+        if (chunkTraces.length >= maxChunkTraces) {
+          chunkTraces.shift();
+        }
         chunkTraces.push({
           phase,
           elapsedMs: Number((performance.now() - startMs).toFixed(2)),
           bytes: bytes.byteLength,
           preview: text.trim().slice(0, 140),
         });
-        controller.enqueue(bytes);
+        try {
+          controller.enqueue(bytes);
+          return true;
+        } catch {
+          cancelled = true;
+          closed = true;
+          runCleanup();
+          return false;
+        }
       };
+
+      const closeStream = () => {
+        runCleanup();
+        if (closed) return;
+        closed = true;
+        try {
+          controller.close();
+        } catch {
+          // Stream already closed or cancelled by consumer
+        }
+      };
+
+      if (options.signal) {
+        const onAbort = () => {
+          cancelled = true;
+          closeStream();
+        };
+        if (options.signal.aborted) {
+          cancelled = true;
+          closeStream();
+          return;
+        }
+        options.signal.addEventListener('abort', onAbort, { once: true });
+        cleanupCallbacks.add(() => options.signal?.removeEventListener('abort', onAbort));
+      }
 
       const safeTitle = escapeHtml(options.title);
       let resolvedShell = options.shellHtml;
@@ -115,54 +362,111 @@ export function renderStreamingSsr(options: {
         const marker = `<!--island:${slot.id}-->`;
         const placeholderHtml = `<div id="v-slot-${escapeHtml(slot.id)}" data-streaming="pending">${slot.fallbackHtml}</div>`;
         if (resolvedShell.includes(marker)) {
-          resolvedShell = resolvedShell.replace(marker, placeholderHtml);
+          resolvedShell = resolvedShell.replace(marker, () => placeholderHtml);
         } else {
           resolvedShell += `\n${placeholderHtml}`;
         }
       }
 
+      const rawLang = options.lang ?? '';
+      const safeLang = escapeHtml((!CONTROL_CHAR_RE.test(rawLang) && rawLang.trim()) || 'en');
       const shellDoc = `<!doctype html>
-<html lang="en">
+<html lang="${safeLang}">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>${safeTitle}</title>
     ${headTagsHtml}
+    ${options.headTags ?? ''}
   </head>
   <body>
     <div id="valdevra-stream-root">${resolvedShell}</div>`;
 
-      pushChunk('shell', shellDoc);
+      if (!pushChunk('shell', shellDoc)) {
+        closeStream();
+        return;
+      }
 
-      if (islands.length > 0) {
+      const scriptNonceAttr = safeNonceAttr(options.nonce);
+
+      if (islands.length > 0 && !cancelled && !closed) {
+        let abortSlotTimer: (() => void) | undefined;
+        let timeoutError: Error | null = null;
+        const timeoutPromise =
+          timeoutMs !== undefined
+            ? new Promise<never>((_resolve, reject) => {
+                const timer = setTimeout(() => {
+                  timeoutError = new Error(`Streaming island timed out after ${timeoutMs}ms`);
+                  reject(timeoutError);
+                }, timeoutMs);
+                const clear = () => clearTimeout(timer);
+                cleanupCallbacks.add(clear);
+                abortSlotTimer = clear;
+              })
+            : null;
+        timeoutPromise?.catch(() => {
+          // Prevent unhandled rejection when all islands finish before timeout
+        });
+
         await Promise.all(
           islands.map(async (slot) => {
+            if (cancelled || closed) return;
             const safeSlotId = escapeHtml(slot.id);
-            const safeSwapIdJson = JSON.stringify(`v-slot-${slot.id}`).replace(/</g, '\\u003c');
-            const safeContentIdJson = JSON.stringify(`v-chunk-${slot.id}`).replace(/</g, '\\u003c');
+            const safeSwapIdJson = serializeIslandJson(`v-slot-${slot.id}`, 'slot swap id');
+            const safeContentIdJson = serializeIslandJson(`v-chunk-${slot.id}`, 'slot chunk id');
 
             try {
-              const out = await slot.resolve();
+              const slotPromise = slot.resolve();
+              if (timeoutPromise) {
+                slotPromise.catch(() => {
+                  // Prevent unhandled rejection if slot rejects after timeout wins the race
+                });
+              }
+              const out = timeoutPromise
+                ? await Promise.race([slotPromise, timeoutPromise])
+                : await slotPromise;
+              if (cancelled || closed) return;
               const fragmentHtml = slot.islandName
                 ? defineIsland(slot.islandName, out.props ?? {}, out.html).html
                 : out.html;
+              const safeTemplateInner = neutralizeUnmatchedTemplateClose(fragmentHtml);
 
-              const chunkHtml = `\n<template id="v-chunk-${safeSlotId}">${fragmentHtml}</template><script>(function(){var s=document.getElementById(${safeSwapIdJson});var t=document.getElementById(${safeContentIdJson});if(s&&t&&t.content){s.replaceWith(t.content.cloneNode(true));t.remove();}})();</script>`;
+              const chunkHtml = `\n<template id="v-chunk-${safeSlotId}">${safeTemplateInner}</template><script${scriptNonceAttr}>(function(){var s=document.getElementById(${safeSwapIdJson});var t=document.getElementById(${safeContentIdJson});if(s&&t&&t.content){s.replaceWith(t.content.cloneNode(true));t.remove();}})();</script>`;
               pushChunk(`island:${slot.id}`, chunkHtml);
             } catch (err) {
-              const recoveredHtml = slot.onError
-                ? slot.onError(err)
-                : slot.errorHtml ??
-                  `<div data-island-error="true" data-island-id="${safeSlotId}">Island temporarily unavailable</div>`;
-              const errChunkHtml = `\n<template id="v-chunk-${safeSlotId}">${recoveredHtml}</template><script>(function(){var s=document.getElementById(${safeSwapIdJson});var t=document.getElementById(${safeContentIdJson});if(s&&t&&t.content){s.replaceWith(t.content.cloneNode(true));t.remove();}})();</script>`;
-              pushChunk(`island-error:${slot.id}`, errChunkHtml);
+              if (cancelled || closed) return;
+              const slotTimedOut = timeoutError !== null && err === timeoutError;
+              const defaultErrorHtml =
+                slot.errorHtml ??
+                `<div data-island-error="true" data-island-id="${safeSlotId}"${
+                  slotTimedOut ? ' data-island-timeout="true"' : ''
+                }>Island temporarily unavailable</div>`;
+              let recoveredHtml = defaultErrorHtml;
+              if (slot.onError) {
+                try {
+                  recoveredHtml = slot.onError(err);
+                } catch {
+                  recoveredHtml = defaultErrorHtml;
+                }
+              }
+              const safeErrInner = neutralizeUnmatchedTemplateClose(recoveredHtml);
+              const errChunkHtml = `\n<template id="v-chunk-${safeSlotId}">${safeErrInner}</template><script${scriptNonceAttr}>(function(){var s=document.getElementById(${safeSwapIdJson});var t=document.getElementById(${safeContentIdJson});if(s&&t&&t.content){s.replaceWith(t.content.cloneNode(true));t.remove();}})();</script>`;
+              pushChunk(`${slotTimedOut ? 'island-timeout' : 'island-error'}:${slot.id}`, errChunkHtml);
             }
           })
         );
+        abortSlotTimer?.();
       }
 
-      pushChunk('tail', '\n  </body>\n</html>');
-      controller.close();
+      if (!cancelled && !closed) {
+        pushChunk('tail', '\n  </body>\n</html>');
+      }
+      closeStream();
+    },
+    cancel() {
+      cancelled = true;
+      closed = true;
+      runCleanup();
     },
   });
 
@@ -176,13 +480,17 @@ export function renderStreamingSsr(options: {
     const reader = stream.getReader();
     const decoder = new TextDecoder();
     let result = '';
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      result += decoder.decode(value, { stream: true });
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        result += decoder.decode(value, { stream: true });
+      }
+      result += decoder.decode();
+      return result;
+    } finally {
+      reader.releaseLock();
     }
-    result += decoder.decode();
-    return result;
   }
 
   return {
@@ -200,8 +508,24 @@ export interface SseEventPayload {
   retry?: number;
 }
 
+export interface CreateSseStreamOptions {
+  signal?: AbortSignal;
+  heartbeatMs?: number;
+  retryMs?: number;
+  maxQueueSize?: number;
+}
+
 function sanitizeSseField(value: string): string {
-  return value.replace(/[\r\n]/g, '');
+  return value.replace(/[\r\n\0]/g, '');
+}
+
+function assertSafeHttpHeaderEntry(name: string, value: string): void {
+  if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) {
+    throw new Error(`Invalid SSE response header name "${name}"`);
+  }
+  if (CONTROL_CHAR_RE.test(value)) {
+    throw new Error(`Invalid SSE response header value for "${name}": forbidden control characters`);
+  }
 }
 
 export function formatSseFrame(payload: SseEventPayload): string {
@@ -211,23 +535,43 @@ export function formatSseFrame(payload: SseEventPayload): string {
   if (payload.retry !== undefined && Number.isFinite(payload.retry) && payload.retry >= 0) {
     lines.push(`retry: ${Math.floor(payload.retry)}`);
   }
-  const serialized =
-    typeof payload.data === 'string' ? payload.data : JSON.stringify(payload.data);
-  const dataLines = serialized.split(/\r?\n/);
+  let serialized: string;
+  if (typeof payload.data === 'string') {
+    serialized = payload.data;
+  } else {
+    try {
+      const json = JSON.stringify(payload.data);
+      serialized = (json ?? 'null')
+        .replace(/\u2028/g, '\\u2028')
+        .replace(/\u2029/g, '\\u2029');
+    } catch (err) {
+      throw new TypeError(
+        `Failed to serialize SSE event data: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+  const dataLines = serialized.split(/\r\n|\r|\n/);
   for (const line of dataLines) {
     lines.push(`data: ${line}`);
   }
   return `${lines.join('\n')}\n\n`;
 }
 
-export function createSseStream(options: {
-  signal?: AbortSignal;
-  heartbeatMs?: number;
-  retryMs?: number;
-} = {}) {
+export function createSseStream(options: CreateSseStreamOptions = {}) {
   const encoder = new TextEncoder();
+  const maxQueueSize = normalizePositiveStreamInt(options.maxQueueSize, 1024);
+  const retryMs =
+    options.retryMs !== undefined && Number.isFinite(options.retryMs) && options.retryMs >= 0
+      ? Math.floor(options.retryMs)
+      : undefined;
+  const heartbeatMs =
+    options.heartbeatMs !== undefined && Number.isFinite(options.heartbeatMs) && options.heartbeatMs > 0
+      ? Math.min(MAX_STREAM_TIMEOUT_MS, Math.max(1, Math.floor(options.heartbeatMs)))
+      : undefined;
+
   let controllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
   let closed = false;
+  let waitingForPull = false;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   const queue: Uint8Array[] = [];
 
@@ -237,21 +581,26 @@ export function createSseStream(options: {
       heartbeatTimer = null;
     }
     if (options.signal) {
-      options.signal.removeEventListener('abort', close);
+      options.signal.removeEventListener('abort', abortClose);
     }
   };
 
   const enqueueBytes = (bytes: Uint8Array) => {
     if (closed) return false;
-    if (controllerRef) {
+    if (controllerRef && waitingForPull && queue.length === 0) {
+      waitingForPull = false;
       try {
         controllerRef.enqueue(bytes);
         return true;
       } catch {
         closed = true;
+        queue.length = 0;
         cleanup();
         return false;
       }
+    }
+    if (queue.length >= maxQueueSize) {
+      queue.shift();
     }
     queue.push(bytes);
     return true;
@@ -260,52 +609,106 @@ export function createSseStream(options: {
   const close = () => {
     if (closed) return;
     closed = true;
+    waitingForPull = false;
     cleanup();
     if (controllerRef) {
+      while (queue.length > 0) {
+        const chunk = queue.shift();
+        if (chunk) {
+          try {
+            controllerRef.enqueue(chunk);
+          } catch {
+            queue.length = 0;
+            break;
+          }
+        }
+      }
       try {
         controllerRef.close();
       } catch {
         // Stream already closed by consumer
       }
+    } else {
+      queue.length = 0;
     }
+  };
+
+  const abortClose = () => {
+    queue.length = 0;
+    close();
   };
 
   if (options.signal) {
     if (options.signal.aborted) {
       closed = true;
     } else {
-      options.signal.addEventListener('abort', close, { once: true });
+      options.signal.addEventListener('abort', abortClose, { once: true });
     }
   }
 
-  const stream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      controllerRef = controller;
-      if (options.retryMs !== undefined && options.retryMs >= 0) {
-        controller.enqueue(encoder.encode(`retry: ${Math.floor(options.retryMs)}\n\n`));
-      }
-      while (queue.length > 0 && !closed) {
-        const chunk = queue.shift();
-        if (chunk) controller.enqueue(chunk);
-      }
-      if (closed) {
-        try {
-          controller.close();
-        } catch {
-          // Ignore double close
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        controllerRef = controller;
+        if (closed) {
+          queue.length = 0;
+          try {
+            controller.close();
+          } catch {
+            // Ignore double close
+          }
+          return;
         }
-        return;
-      }
-      if (options.heartbeatMs !== undefined && options.heartbeatMs > 0) {
-        heartbeatTimer = setInterval(() => {
-          enqueueBytes(encoder.encode(': heartbeat\n\n'));
-        }, options.heartbeatMs);
-      }
+        if (retryMs !== undefined) {
+          try {
+            controller.enqueue(encoder.encode(`retry: ${retryMs}\n\n`));
+          } catch {
+            closed = true;
+            queue.length = 0;
+            cleanup();
+            return;
+          }
+        }
+        if (heartbeatMs !== undefined) {
+          heartbeatTimer = setInterval(() => {
+            if (queue.length > 0) return;
+            enqueueBytes(encoder.encode(': heartbeat\n\n'));
+          }, heartbeatMs);
+        }
+      },
+      pull(controller) {
+        if (queue.length > 0) {
+          const chunk = queue.shift();
+          if (chunk) {
+            try {
+              controller.enqueue(chunk);
+            } catch {
+              closed = true;
+              queue.length = 0;
+              cleanup();
+              return;
+            }
+          }
+          waitingForPull = false;
+          return;
+        }
+        if (closed) {
+          try {
+            controller.close();
+          } catch {
+            // Ignore double close
+          }
+          return;
+        }
+        waitingForPull = true;
+      },
+      cancel() {
+        queue.length = 0;
+        close();
+      },
     },
-    cancel() {
-      close();
-    },
-  });
+    { highWaterMark: 0 }
+  );
 
   const headers: Record<string, string> = {
     'content-type': 'text/event-stream; charset=utf-8',
@@ -326,11 +729,25 @@ export function createSseStream(options: {
     },
     close,
     toResponse(init: { status?: number; headers?: Record<string, string> } = {}): Response {
+      const mergedHeaders = new Headers(headers);
+      for (const [k, v] of Object.entries(init.headers ?? {})) {
+        if (UNSAFE_SSE_HEADER_KEYS.has(k.toLowerCase())) continue;
+        assertSafeHttpHeaderEntry(k, v);
+        mergedHeaders.set(k, v);
+      }
+      const status = init.status ?? 200;
+      if (status === 101 || status === 204 || status === 205 || status === 304) {
+        abortClose();
+        mergedHeaders.delete('content-length');
+        mergedHeaders.delete('transfer-encoding');
+        return new Response(null, { status, headers: mergedHeaders });
+      }
       return new Response(stream, {
-        status: init.status ?? 200,
-        headers: { ...headers, ...(init.headers ?? {}) },
+        status,
+        headers: mergedHeaders,
       });
     },
   };
 }
+
 

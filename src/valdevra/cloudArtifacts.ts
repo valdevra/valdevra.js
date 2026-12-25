@@ -4,6 +4,8 @@ import type {
   StoredArtifact,
 } from './artifacts.ts';
 import { ValdevraArtifactError } from './artifacts.ts';
+import { CONTROL_CHAR_RE, HTTP_HIER_RE, UNSAFE_KEYS as UNSAFE_CLOUD_KEYS } from './htmlInternals.ts';
+import { setOwn } from './runtimeInternals.ts';
 
 function toHex(bytes: Uint8Array): string {
   let out = '';
@@ -38,7 +40,171 @@ function encodeRfc3986(str: string): string {
   return encodeURIComponent(str).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 
+function setSafeCloudHeader(target: Record<string, string>, key: string, value: string): void {
+  if (!key || UNSAFE_CLOUD_KEYS.has(key)) return;
+  setOwn(target, key, value);
+}
+
+function sanitizeCloudMeta<T>(
+  value: T,
+  depth = 0,
+  ancestors: WeakSet<object> = new WeakSet()
+): T {
+  if (depth > 16) {
+    throw new ValdevraArtifactError('INVALID_METADATA', 'Cloud artifact metadata exceeded maximum nesting depth');
+  }
+  if (value === null || typeof value !== 'object') return value;
+  if (ancestors.has(value)) {
+    throw new ValdevraArtifactError('INVALID_METADATA', 'Cloud artifact metadata contains cyclic reference');
+  }
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => sanitizeCloudMeta(item, depth + 1, ancestors)) as unknown as T;
+    }
+    const clean: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (!UNSAFE_CLOUD_KEYS.has(k)) setOwn(clean, k, sanitizeCloudMeta(v, depth + 1, ancestors));
+    }
+    return clean as T;
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+const MAX_CLOUD_LIST_BYTES = 16 * 1024 * 1024;
+
+async function readCloudTextWithLimit(
+  res: Response,
+  maxBytes: number,
+  errorCode: string,
+  label: string
+): Promise<string> {
+  const clHeader = res.headers?.get?.('content-length');
+  if (clHeader) {
+    const cl = Number(clHeader);
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      try {
+        await res.body?.cancel();
+      } catch {
+        // Ignore cancellation errors on oversized responses
+      }
+      throw new ValdevraArtifactError(errorCode, `${label} exceeded maximum size (${maxBytes} bytes)`);
+    }
+  }
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new ValdevraArtifactError(errorCode, `${label} exceeded maximum size (${maxBytes} bytes)`);
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return new TextDecoder().decode(merged);
+  }
+  const text = typeof res.text === 'function' ? await res.text() : JSON.stringify(await res.json());
+  if (new TextEncoder().encode(text).byteLength > maxBytes) {
+    throw new ValdevraArtifactError(errorCode, `${label} exceeded maximum size (${maxBytes} bytes)`);
+  }
+  return text;
+}
+
+function assertSafeBucketName(raw: string, provider: 'S3' | 'GCS'): string {
+  const rawStr = String(raw ?? '');
+  if (CONTROL_CHAR_RE.test(rawStr)) {
+    throw new ValdevraArtifactError('INVALID_CONFIG', `${provider} bucket name must be non-empty and free of spaces, slashes, or control characters`);
+  }
+  const bucket = rawStr.trim();
+  if (!bucket || /[\x00-\x1f\x7f\s/\\?#]/.test(bucket)) {
+    throw new ValdevraArtifactError('INVALID_CONFIG', `${provider} bucket name must be non-empty and free of spaces, slashes, or control characters`);
+  }
+  return bucket;
+}
+
+function parseHttpUrlStrict(raw: string | URL, label: string, protocolLabel = 'http or https'): URL {
+  let trimmed: string;
+  if (typeof raw === 'string') {
+    trimmed = raw.trim();
+    if (CONTROL_CHAR_RE.test(raw) || !HTTP_HIER_RE.test(trimmed)) {
+      throw new ValdevraArtifactError('INVALID_CONFIG', `${label} must use ${protocolLabel}`);
+    }
+  } else {
+    trimmed = raw.toString();
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new ValdevraArtifactError('INVALID_CONFIG', `${label} must be a valid URL`);
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new ValdevraArtifactError('INVALID_CONFIG', `${label} must use ${protocolLabel}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new ValdevraArtifactError('INVALID_CONFIG', `${label} must not contain embedded credentials`);
+  }
+  return parsed;
+}
+
+function assertSafeEndpointUrl(raw: string, provider: 'S3' | 'GCS'): string {
+  if (CONTROL_CHAR_RE.test(raw)) {
+    throw new ValdevraArtifactError('INVALID_CONFIG', `${provider} endpoint must not contain control characters`);
+  }
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  const parsed = parseHttpUrlStrict(trimmed, `${provider} endpoint`);
+  if (parsed.search || parsed.hash) {
+    throw new ValdevraArtifactError('INVALID_CONFIG', `${provider} endpoint must not include query or fragment`);
+  }
+  return trimmed;
+}
+
+function assertSigV4Method(raw: string): string {
+  const rawStr = String(raw ?? '');
+  if (CONTROL_CHAR_RE.test(rawStr)) {
+    throw new ValdevraArtifactError('INVALID_METHOD', `SigV4 HTTP method is invalid: "${raw}"`);
+  }
+  const method = rawStr.trim().toUpperCase();
+  if (!method || !/^[A-Z]+$/.test(method)) {
+    throw new ValdevraArtifactError('INVALID_METHOD', `SigV4 HTTP method is invalid: "${raw}"`);
+  }
+  return method;
+}
+
+function assertSigV4Credentials(creds: AwsSigV4Credentials): void {
+  if (
+    typeof creds.accessKeyId !== 'string' ||
+    !creds.accessKeyId.trim() ||
+    /[\x00-\x1f\x7f\s/,]/.test(creds.accessKeyId)
+  ) {
+    throw new ValdevraArtifactError('INVALID_CREDENTIALS', 'SigV4 accessKeyId must be a non-empty token free of control characters');
+  }
+  if (typeof creds.secretAccessKey !== 'string' || !creds.secretAccessKey) {
+    throw new ValdevraArtifactError('INVALID_CREDENTIALS', 'SigV4 secretAccessKey must be non-empty');
+  }
+}
+
 function formatAmzDate(now: Date): { amzDate: string; shortDate: string } {
+  if (!(now instanceof Date) || !Number.isFinite(now.getTime())) {
+    throw new ValdevraArtifactError('INVALID_DATE', 'SigV4 signing timestamp must be a valid Date');
+  }
   const iso = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
   return {
     amzDate: iso,
@@ -85,53 +251,21 @@ export interface SignAwsV4Options {
   now?: Date;
 }
 
-export async function signAwsV4Request(options: SignAwsV4Options): Promise<{
-  url: string;
-  headers: Record<string, string>;
-  amzDate: string;
-  credentialScope: string;
-  signature: string;
-}> {
-  const targetUrl = typeof options.url === 'string' ? new URL(options.url) : new URL(options.url.toString());
-  const method = options.method.toUpperCase();
-  const service = options.service ?? 's3';
-  const region = options.region;
-  const now = options.now ?? new Date();
-  const { amzDate, shortDate } = formatAmzDate(now);
-  const payloadHash = await sha256Hex(options.body ?? new Uint8Array(0));
-
-  const mergedHeaders: Record<string, string> = {};
-  for (const [k, v] of Object.entries(options.headers ?? {})) {
-    mergedHeaders[k.toLowerCase()] = v.trim();
-  }
-  mergedHeaders['host'] = targetUrl.host;
-  mergedHeaders['x-amz-date'] = amzDate;
-  mergedHeaders['x-amz-content-sha256'] = payloadHash;
-  if (options.credentials.sessionToken) {
-    mergedHeaders['x-amz-security-token'] = options.credentials.sessionToken;
-  }
-
-  const sortedHeaderKeys = Object.keys(mergedHeaders).sort();
-  const canonicalHeaders = sortedHeaderKeys.map((k) => `${k}:${mergedHeaders[k]}\n`).join('');
-  const signedHeaders = sortedHeaderKeys.join(';');
-
-  const queryEntries = Array.from(targetUrl.searchParams.entries()).sort(([a, av], [b, bv]) =>
-    a === b ? (av < bv ? -1 : av > bv ? 1 : 0) : a < b ? -1 : 1
-  );
-  const canonicalQuery = queryEntries
+function buildCanonicalQuery(url: URL): string {
+  return Array.from(url.searchParams.entries())
+    .sort(([a, av], [b, bv]) => (a === b ? (av < bv ? -1 : av > bv ? 1 : 0) : a < b ? -1 : 1))
     .map(([k, v]) => `${encodeRfc3986(k)}=${encodeRfc3986(v)}`)
     .join('&');
+}
 
-  const canonicalPath = targetUrl.pathname || '/';
-  const canonicalRequest = [
-    method,
-    canonicalPath,
-    canonicalQuery,
-    canonicalHeaders,
-    signedHeaders,
-    payloadHash,
-  ].join('\n');
-
+async function computeSigV4Signature(
+  secretAccessKey: string,
+  shortDate: string,
+  amzDate: string,
+  region: string,
+  service: string,
+  canonicalRequest: string
+): Promise<{ credentialScope: string; signature: string }> {
   const credentialScope = `${shortDate}/${region}/${service}/aws4_request`;
   const stringToSign = [
     'AWS4-HMAC-SHA256',
@@ -139,12 +273,61 @@ export async function signAwsV4Request(options: SignAwsV4Options): Promise<{
     credentialScope,
     await sha256Hex(canonicalRequest),
   ].join('\n');
-
-  const kDate = await hmacSha256Raw(`AWS4${options.credentials.secretAccessKey}`, shortDate);
+  const kDate = await hmacSha256Raw(`AWS4${secretAccessKey}`, shortDate);
   const kRegion = await hmacSha256Raw(kDate, region);
   const kService = await hmacSha256Raw(kRegion, service);
   const kSigning = await hmacSha256Raw(kService, 'aws4_request');
-  const signature = toHex(await hmacSha256Raw(kSigning, stringToSign));
+  return { credentialScope, signature: toHex(await hmacSha256Raw(kSigning, stringToSign)) };
+}
+
+export async function signAwsV4Request(options: SignAwsV4Options): Promise<{
+  url: string;
+  headers: Record<string, string>;
+  amzDate: string;
+  credentialScope: string;
+  signature: string;
+}> {
+  const targetUrl = parseHttpUrlStrict(options.url, 'SigV4 URL', 'http:// or https://');
+  const method = assertSigV4Method(options.method);
+  const service = assertSigV4ScopeSegment(options.service ?? 's3', 'service');
+  const region = assertSigV4ScopeSegment(options.region, 'region');
+  assertSigV4Credentials(options.credentials);
+  const { amzDate, shortDate } = formatAmzDate(options.now ?? new Date());
+  const payloadHash = await sha256Hex(options.body ?? new Uint8Array(0));
+
+  const mergedHeaders: Record<string, string> = {};
+  for (const [k, v] of Object.entries(options.headers ?? {})) {
+    const cleanKey = sanitizeSigV4HeaderName(k);
+    if (!cleanKey || cleanKey === 'authorization') continue;
+    setSafeCloudHeader(mergedHeaders, cleanKey, sanitizeSigV4HeaderValue(v));
+  }
+  mergedHeaders['host'] = targetUrl.host;
+  mergedHeaders['x-amz-date'] = amzDate;
+  mergedHeaders['x-amz-content-sha256'] = payloadHash;
+  if (options.credentials.sessionToken) {
+    mergedHeaders['x-amz-security-token'] = sanitizeSigV4HeaderValue(options.credentials.sessionToken);
+  }
+
+  const sortedHeaderKeys = Object.keys(mergedHeaders).sort();
+  const canonicalHeaders = sortedHeaderKeys.map((k) => `${k}:${mergedHeaders[k]}\n`).join('');
+  const signedHeaders = sortedHeaderKeys.join(';');
+  const canonicalRequest = [
+    method,
+    targetUrl.pathname || '/',
+    buildCanonicalQuery(targetUrl),
+    canonicalHeaders,
+    signedHeaders,
+    payloadHash,
+  ].join('\n');
+
+  const { credentialScope, signature } = await computeSigV4Signature(
+    options.credentials.secretAccessKey,
+    shortDate,
+    amzDate,
+    region,
+    service,
+    canonicalRequest
+  );
 
   mergedHeaders['authorization'] =
     `AWS4-HMAC-SHA256 Credential=${options.credentials.accessKeyId}/${credentialScope}, ` +
@@ -166,54 +349,63 @@ export async function createAwsV4PresignedUrl(options: {
   service?: string;
   credentials: AwsSigV4Credentials;
   expiresSeconds?: number;
+  headers?: Record<string, string>;
   now?: Date;
 }): Promise<string> {
-  const targetUrl = typeof options.url === 'string' ? new URL(options.url) : new URL(options.url.toString());
-  const method = (options.method ?? 'GET').toUpperCase();
-  const service = options.service ?? 's3';
-  const region = options.region;
-  const now = options.now ?? new Date();
-  const { amzDate, shortDate } = formatAmzDate(now);
-  const expiresSeconds = Math.max(1, Math.min(604800, Math.floor(options.expiresSeconds ?? 900)));
+  const targetUrl = parseHttpUrlStrict(options.url, 'SigV4 URL', 'http:// or https://');
+  const method = assertSigV4Method(options.method ?? 'GET');
+  const service = assertSigV4ScopeSegment(options.service ?? 's3', 'service');
+  const region = assertSigV4ScopeSegment(options.region, 'region');
+  assertSigV4Credentials(options.credentials);
+  const { amzDate, shortDate } = formatAmzDate(options.now ?? new Date());
+  const rawExpires =
+    options.expiresSeconds !== undefined &&
+    Number.isFinite(options.expiresSeconds) &&
+    options.expiresSeconds > 0
+      ? options.expiresSeconds
+      : 900;
+  const expiresSeconds = Math.max(1, Math.min(604800, Math.floor(rawExpires)));
   const credentialScope = `${shortDate}/${region}/${service}/aws4_request`;
+
+  const signedHeaderMap: Record<string, string> = {};
+  for (const [k, v] of Object.entries(options.headers ?? {})) {
+    const cleanKey = sanitizeSigV4HeaderName(k);
+    if (cleanKey) setSafeCloudHeader(signedHeaderMap, cleanKey, sanitizeSigV4HeaderValue(String(v)));
+  }
+  signedHeaderMap['host'] = targetUrl.host;
+  const sortedSignedKeys = Object.keys(signedHeaderMap).sort();
+  const signedHeaders = sortedSignedKeys.join(';');
+  const canonicalHeaders = sortedSignedKeys.map((k) => `${k}:${signedHeaderMap[k]}\n`).join('');
 
   targetUrl.searchParams.set('X-Amz-Algorithm', 'AWS4-HMAC-SHA256');
   targetUrl.searchParams.set('X-Amz-Credential', `${options.credentials.accessKeyId}/${credentialScope}`);
   targetUrl.searchParams.set('X-Amz-Date', amzDate);
   targetUrl.searchParams.set('X-Amz-Expires', String(expiresSeconds));
-  targetUrl.searchParams.set('X-Amz-SignedHeaders', 'host');
+  targetUrl.searchParams.set('X-Amz-SignedHeaders', signedHeaders);
   if (options.credentials.sessionToken) {
-    targetUrl.searchParams.set('X-Amz-Security-Token', options.credentials.sessionToken);
+    targetUrl.searchParams.set(
+      'X-Amz-Security-Token',
+      sanitizeSigV4HeaderValue(options.credentials.sessionToken)
+    );
   }
-
-  const queryEntries = Array.from(targetUrl.searchParams.entries()).sort(([a, av], [b, bv]) =>
-    a === b ? (av < bv ? -1 : av > bv ? 1 : 0) : a < b ? -1 : 1
-  );
-  const canonicalQuery = queryEntries
-    .map(([k, v]) => `${encodeRfc3986(k)}=${encodeRfc3986(v)}`)
-    .join('&');
 
   const canonicalRequest = [
     method,
     targetUrl.pathname || '/',
-    canonicalQuery,
-    `host:${targetUrl.host}\n`,
-    'host',
+    buildCanonicalQuery(targetUrl),
+    canonicalHeaders,
+    signedHeaders,
     'UNSIGNED-PAYLOAD',
   ].join('\n');
 
-  const stringToSign = [
-    'AWS4-HMAC-SHA256',
+  const { signature } = await computeSigV4Signature(
+    options.credentials.secretAccessKey,
+    shortDate,
     amzDate,
-    credentialScope,
-    await sha256Hex(canonicalRequest),
-  ].join('\n');
-
-  const kDate = await hmacSha256Raw(`AWS4${options.credentials.secretAccessKey}`, shortDate);
-  const kRegion = await hmacSha256Raw(kDate, region);
-  const kService = await hmacSha256Raw(kRegion, service);
-  const kSigning = await hmacSha256Raw(kService, 'aws4_request');
-  const signature = toHex(await hmacSha256Raw(kSigning, stringToSign));
+    region,
+    service,
+    canonicalRequest
+  );
 
   targetUrl.searchParams.set('X-Amz-Signature', signature);
   return targetUrl.toString();
@@ -236,13 +428,109 @@ export interface S3ArtifactBackend extends ArtifactStorageBackend {
   readonly bucket: string;
   readonly region: string;
   presignGetUrl(key: string, options?: { version?: number; expiresSeconds?: number }): Promise<string>;
+  presignPutUrl(
+    key: string,
+    options?: { version?: number; expiresSeconds?: number; contentType?: string }
+  ): Promise<string>;
+  presignUrl(
+    key: string,
+    options?: {
+      method?: 'GET' | 'PUT' | 'HEAD' | 'DELETE';
+      version?: number;
+      expiresSeconds?: number;
+      headers?: Record<string, string>;
+    }
+  ): Promise<string>;
 }
 
 const META_HEADER_B64 = 'valdevra-meta';
 
+function sanitizeSigV4HeaderName(rawKey: string): string {
+  const rawStr = String(rawKey ?? '');
+  if (CONTROL_CHAR_RE.test(rawStr)) {
+    throw new ValdevraArtifactError('INVALID_HEADER', `SigV4 header name contains unsafe characters: "${rawKey}"`);
+  }
+  const key = rawStr.toLowerCase().trim();
+  if (/[\x00-\x1f\x7f\r\n:]/.test(key)) {
+    throw new ValdevraArtifactError('INVALID_HEADER', `SigV4 header name contains unsafe characters: "${rawKey}"`);
+  }
+  return key;
+}
+
+function assertSigV4ScopeSegment(raw: string, label: 'region' | 'service'): string {
+  const rawStr = String(raw ?? '');
+  if (CONTROL_CHAR_RE.test(rawStr)) {
+    throw new ValdevraArtifactError('INVALID_SCOPE', `SigV4 ${label} must be non-empty and free of slashes or control characters`);
+  }
+  const value = rawStr.trim();
+  if (!value || /[\x00-\x1f\x7f\r\n/\\]/.test(value)) {
+    throw new ValdevraArtifactError('INVALID_SCOPE', `SigV4 ${label} must be non-empty and free of slashes or control characters`);
+  }
+  return value;
+}
+
+function sanitizeSigV4HeaderValue(rawValue: string): string {
+  const rawStr = String(rawValue ?? '');
+  if (/[\x00-\x08\x0a-\x1f\x7f]/.test(rawStr)) {
+    throw new ValdevraArtifactError('INVALID_HEADER', 'SigV4 header value contains control or newline characters');
+  }
+  return rawStr.trim();
+}
+
+function assertSafeCloudVersion(version: number | undefined): void {
+  if (version !== undefined && (!Number.isInteger(version) || version < 1)) {
+    throw new ValdevraArtifactError('INVALID_VERSION', 'Cloud artifact version must be a positive integer');
+  }
+}
+
+function assertSafeCloudKey(rawKey: string): string {
+  const rawStr = String(rawKey ?? '');
+  if (CONTROL_CHAR_RE.test(rawStr)) {
+    throw new ValdevraArtifactError('INVALID_KEY', `Object key contains forbidden characters: "${rawKey}"`);
+  }
+  const value = rawStr.trim();
+  if (
+    !value ||
+    /[\x00-\x1f\x7f\\]/.test(value) ||
+    /%(?:00|2e|2f|5c)/i.test(value)
+  ) {
+    throw new ValdevraArtifactError('INVALID_KEY', `Object key contains forbidden characters: "${rawKey}"`);
+  }
+  let decoded = value;
+  let converged = false;
+  for (let i = 0; i < 8; i++) {
+    let next: string;
+    try {
+      next = decodeURIComponent(decoded);
+    } catch {
+      throw new ValdevraArtifactError('INVALID_KEY', `Object key has malformed encoding: "${rawKey}"`);
+    }
+    if (next === decoded) {
+      converged = true;
+      break;
+    }
+    decoded = next;
+  }
+  if (!converged || /[\x00-\x1f\x7f\\]/.test(decoded) || /%(?:00|2e|2f|5c)/i.test(decoded)) {
+    throw new ValdevraArtifactError('INVALID_KEY', `Object key contains forbidden characters: "${rawKey}"`);
+  }
+  const segments = value.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+  const decodedSegments = decoded.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+  if (
+    segments.length === 0 ||
+    decodedSegments.length === 0 ||
+    segments.some((seg) => seg === '.' || seg === '..') ||
+    decodedSegments.some((seg) => seg === '.' || seg === '..')
+  ) {
+    throw new ValdevraArtifactError('INVALID_KEY', `Invalid or unsafe cloud object key: "${rawKey}"`);
+  }
+  return segments.join('/');
+}
+
 function buildVersionedObjectKey(prefix: string, logicalKey: string, version: number): string {
+  assertSafeCloudVersion(version);
   const cleanPrefix = prefix.replace(/^\/+|\/+$/g, '');
-  const cleanKey = logicalKey.replace(/^\/+/, '');
+  const cleanKey = assertSafeCloudKey(logicalKey);
   const base = cleanPrefix ? `${cleanPrefix}/${cleanKey}` : cleanKey;
   return `${base}.v${version}`;
 }
@@ -259,8 +547,10 @@ function parseVersionedObjectKey(
     trimmed = trimmed.slice(expected.length);
   }
   const match = trimmed.match(/^(.*)\.v(\d+)$/);
-  if (!match) return null;
-  return { logicalKey: match[1], version: Number(match[2]) };
+  if (!match || !match[1]) return null;
+  const version = Number(match[2]);
+  if (!Number.isSafeInteger(version) || version < 1) return null;
+  return { logicalKey: match[1], version };
 }
 
 function extractXmlTags(xml: string, tag: string): string[] {
@@ -268,20 +558,27 @@ function extractXmlTags(xml: string, tag: string): string[] {
   const regex = new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, 'g');
   let m: RegExpExecArray | null;
   while ((m = regex.exec(xml)) !== null) {
-    out.push(m[1].replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>'));
+    out.push(
+      m[1]
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&apos;/g, "'")
+        .replace(/&amp;/g, '&')
+    );
   }
   return out;
 }
 
 export function createS3ArtifactBackend(config: S3ArtifactBackendConfig): S3ArtifactBackend {
-  const bucket = config.bucket.trim();
-  if (!bucket) {
-    throw new ValdevraArtifactError('INVALID_CONFIG', 'S3 bucket name must be non-empty');
-  }
-  const region = config.region.trim() || 'us-east-1';
+  const bucket = assertSafeBucketName(config.bucket, 'S3');
+  const region = assertSigV4ScopeSegment(config.region || 'us-east-1', 'region');
+  const validatedEndpoint = config.endpoint?.trim()
+    ? assertSafeEndpointUrl(config.endpoint, 'S3')
+    : undefined;
   const prefix = config.prefix ?? '';
   const fetchFn = config.fetch ?? globalThis.fetch;
-  const forcePathStyle = config.forcePathStyle ?? Boolean(config.endpoint);
+  const forcePathStyle = config.forcePathStyle ?? Boolean(validatedEndpoint);
   const credentials: AwsSigV4Credentials = {
     accessKeyId: config.accessKeyId,
     secretAccessKey: config.secretAccessKey,
@@ -289,8 +586,8 @@ export function createS3ArtifactBackend(config: S3ArtifactBackendConfig): S3Arti
   };
 
   function buildObjectUrl(objectKey?: string, query?: Record<string, string>): URL {
-    const baseRaw = config.endpoint?.trim()
-      ? config.endpoint.trim().replace(/\/+$/, '')
+    const baseRaw = validatedEndpoint
+      ? validatedEndpoint
       : `https://${bucket}.s3.${region}.amazonaws.com`;
     const base = new URL(baseRaw);
 
@@ -329,18 +626,34 @@ export function createS3ArtifactBackend(config: S3ArtifactBackendConfig): S3Arti
       headers: options.headers,
       body: options.body,
     });
-    return fetchFn(signed.url, {
+    const res = await fetchFn(signed.url, {
       method,
       headers: signed.headers,
       ...(options.body !== undefined ? { body: options.body as BodyInit } : {}),
+      redirect: 'manual',
     });
+    if (res.status >= 300 && res.status < 400) {
+      try {
+        await res.body?.cancel();
+      } catch {
+        // Best-effort cancellation
+      }
+      throw new ValdevraArtifactError(
+        'S3_REDIRECT_BLOCKED',
+        `S3 request received unexpected redirect (${res.status}); redirects are disabled to protect signed credentials`
+      );
+    }
+    return res;
   }
+
 
   function decodeMetaHeader(headers: Headers): ArtifactRecordMetadata | null {
     const raw = headers.get(`x-amz-meta-${META_HEADER_B64}`);
     if (!raw) return null;
     try {
-      return JSON.parse(fromBase64Utf8(raw)) as ArtifactRecordMetadata;
+      const parsed = JSON.parse(fromBase64Utf8(raw));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+      return sanitizeCloudMeta(parsed) as ArtifactRecordMetadata;
     } catch {
       return null;
     }
@@ -351,30 +664,50 @@ export function createS3ArtifactBackend(config: S3ArtifactBackendConfig): S3Arti
     const cleanSub = subPrefix.replace(/^\/+/, '');
     const fullPrefix = cleanPfx ? (cleanSub ? `${cleanPfx}/${cleanSub}` : `${cleanPfx}/`) : cleanSub;
 
-    const url = buildObjectUrl(undefined, {
-      'list-type': '2',
-      ...(fullPrefix ? { prefix: fullPrefix } : {}),
-    });
-    const res = await s3Fetch('GET', url);
-    if (!res.ok) {
-      throw new ValdevraArtifactError('S3_LIST_FAILED', `S3 ListObjectsV2 failed with HTTP ${res.status}`);
-    }
-    const xml = await res.text();
-    const contentsBlocks = extractXmlTags(xml, 'Contents');
-    return contentsBlocks
-      .map((block) => {
+    const collected: Array<{ objectKey: string; sizeBytes: number; lastModified: string }> = [];
+    let continuationToken: string | undefined;
+
+    for (let page = 0; page < 100; page++) {
+      const url = buildObjectUrl(undefined, {
+        'list-type': '2',
+        ...(fullPrefix ? { prefix: fullPrefix } : {}),
+        ...(continuationToken ? { 'continuation-token': continuationToken } : {}),
+      });
+      const res = await s3Fetch('GET', url);
+      if (!res.ok) {
+        throw new ValdevraArtifactError('S3_LIST_FAILED', `S3 ListObjectsV2 failed with HTTP ${res.status}`);
+      }
+      const xml = await readCloudTextWithLimit(
+        res,
+        MAX_CLOUD_LIST_BYTES,
+        'S3_LIST_FAILED',
+        'S3 ListObjectsV2 response'
+      );
+      const contentsBlocks = extractXmlTags(xml, 'Contents');
+      for (const block of contentsBlocks) {
         const objectKey = extractXmlTags(block, 'Key')[0] ?? '';
-        const sizeBytes = Number(extractXmlTags(block, 'Size')[0] ?? '0');
+        if (!objectKey) continue;
+        const rawSize = Number(extractXmlTags(block, 'Size')[0] ?? '0');
+        const sizeBytes = Number.isFinite(rawSize) && rawSize >= 0 ? rawSize : 0;
         const lastModified = extractXmlTags(block, 'LastModified')[0] ?? new Date().toISOString();
-        return { objectKey, sizeBytes, lastModified };
-      })
-      .filter((item) => Boolean(item.objectKey));
+        collected.push({ objectKey, sizeBytes, lastModified });
+      }
+      const isTruncated = (extractXmlTags(xml, 'IsTruncated')[0] ?? '').toLowerCase() === 'true';
+      const nextToken = extractXmlTags(xml, 'NextContinuationToken')[0];
+      if (!isTruncated || !nextToken || nextToken === continuationToken) {
+        break;
+      }
+      continuationToken = nextToken;
+    }
+
+    return collected;
   }
 
   async function headMetadata(objectKey: string, fallbackSize: number, fallbackDate: string): Promise<ArtifactRecordMetadata | null> {
     const parsed = parseVersionedObjectKey(prefix, objectKey);
     if (!parsed) return null;
     const res = await s3Fetch('HEAD', buildObjectUrl(objectKey));
+    if (res.status === 404) return null;
     if (res.ok) {
       const meta = decodeMetaHeader(res.headers);
       if (meta) return meta;
@@ -410,11 +743,12 @@ export function createS3ArtifactBackend(config: S3ArtifactBackendConfig): S3Arti
   }
 
   async function listVersions(key: string): Promise<ArtifactRecordMetadata[]> {
-    const entries = await listObjectKeys(`${key.replace(/^\/+/, '')}.v`);
+    const cleanKey = assertSafeCloudKey(key);
+    const entries = await listObjectKeys(`${cleanKey}.v`);
     const resolved: ArtifactRecordMetadata[] = [];
     for (const entry of entries) {
       const parsed = parseVersionedObjectKey(prefix, entry.objectKey);
-      if (!parsed || parsed.logicalKey !== key.replace(/^\/+/, '')) continue;
+      if (!parsed || parsed.logicalKey !== cleanKey) continue;
       const meta = await headMetadata(entry.objectKey, entry.sizeBytes, entry.lastModified);
       if (meta) resolved.push(meta);
     }
@@ -432,6 +766,7 @@ export function createS3ArtifactBackend(config: S3ArtifactBackendConfig): S3Arti
   }
 
   async function get(key: string, version?: number): Promise<StoredArtifact | null> {
+    assertSafeCloudVersion(version);
     let targetVersion = version;
     if (targetVersion === undefined) {
       const versions = await listVersions(key);
@@ -452,7 +787,7 @@ export function createS3ArtifactBackend(config: S3ArtifactBackendConfig): S3Arti
       return { ...meta, data: buf };
     }
     return {
-      key,
+      key: assertSafeCloudKey(key),
       version: targetVersion,
       ownerId: res.headers.get('x-amz-meta-owner-id') ?? 'unknown',
       contentType: res.headers.get('content-type') ?? 'application/octet-stream',
@@ -466,6 +801,7 @@ export function createS3ArtifactBackend(config: S3ArtifactBackendConfig): S3Arti
   }
 
   async function remove(key: string, version?: number): Promise<number> {
+    assertSafeCloudVersion(version);
     const versionsToDelete =
       version !== undefined
         ? [version]
@@ -484,19 +820,48 @@ export function createS3ArtifactBackend(config: S3ArtifactBackendConfig): S3Arti
     return removed;
   }
 
-  async function presignGetUrl(
+  async function presignUrl(
     key: string,
-    options: { version?: number; expiresSeconds?: number } = {}
+    options: {
+      method?: 'GET' | 'PUT' | 'HEAD' | 'DELETE';
+      version?: number;
+      expiresSeconds?: number;
+      headers?: Record<string, string>;
+    } = {}
   ): Promise<string> {
     const vNum = options.version ?? 1;
     const objectKey = buildVersionedObjectKey(prefix, key, vNum);
     return createAwsV4PresignedUrl({
       url: buildObjectUrl(objectKey),
-      method: 'GET',
+      method: options.method ?? 'GET',
       region,
       service: 's3',
       credentials,
       expiresSeconds: options.expiresSeconds ?? 900,
+      headers: options.headers,
+    });
+  }
+
+  async function presignGetUrl(
+    key: string,
+    options: { version?: number; expiresSeconds?: number } = {}
+  ): Promise<string> {
+    return presignUrl(key, {
+      method: 'GET',
+      version: options.version,
+      expiresSeconds: options.expiresSeconds,
+    });
+  }
+
+  async function presignPutUrl(
+    key: string,
+    options: { version?: number; expiresSeconds?: number; contentType?: string } = {}
+  ): Promise<string> {
+    return presignUrl(key, {
+      method: 'PUT',
+      version: options.version,
+      expiresSeconds: options.expiresSeconds,
+      headers: options.contentType ? { 'content-type': options.contentType } : undefined,
     });
   }
 
@@ -510,6 +875,8 @@ export function createS3ArtifactBackend(config: S3ArtifactBackendConfig): S3Arti
     listAll,
     delete: remove,
     presignGetUrl,
+    presignPutUrl,
+    presignUrl,
   };
 }
 
@@ -529,20 +896,39 @@ export interface GcsArtifactBackend extends ArtifactStorageBackend {
 }
 
 export function createGcsArtifactBackend(config: GcsArtifactBackendConfig): GcsArtifactBackend {
-  const bucket = config.bucket.trim();
-  if (!bucket) {
-    throw new ValdevraArtifactError('INVALID_CONFIG', 'GCS bucket name must be non-empty');
-  }
-  const baseEndpoint = (config.endpoint?.trim() || 'https://storage.googleapis.com').replace(/\/+$/, '');
+  const bucket = assertSafeBucketName(config.bucket, 'GCS');
+  const baseEndpoint = config.endpoint?.trim()
+    ? assertSafeEndpointUrl(config.endpoint, 'GCS')
+    : 'https://storage.googleapis.com';
   const prefix = config.prefix ?? '';
   const fetchFn = config.fetch ?? globalThis.fetch;
 
   async function resolveToken(): Promise<string> {
-    const tok = config.getAccessToken ? await config.getAccessToken() : config.accessToken ?? '';
-    if (!tok.trim()) {
+    const raw = config.getAccessToken ? await config.getAccessToken() : config.accessToken ?? '';
+    if (typeof raw === 'string' && CONTROL_CHAR_RE.test(raw)) {
+      throw new ValdevraArtifactError('INVALID_HEADER', 'GCS access token contains control or newline characters');
+    }
+    const tok = typeof raw === 'string' ? raw.trim() : '';
+    if (!tok) {
       throw new ValdevraArtifactError('GCS_AUTH_REQUIRED', 'GCS backend requires accessToken or getAccessToken()');
     }
-    return tok.trim();
+    return tok;
+  }
+
+  async function gcsFetch(url: string, init: RequestInit): Promise<Response> {
+    const res = await fetchFn(url, { ...init, redirect: 'manual' });
+    if (res.status >= 300 && res.status < 400) {
+      try {
+        await res.body?.cancel();
+      } catch {
+        // Best-effort cancellation
+      }
+      throw new ValdevraArtifactError(
+        'GCS_REDIRECT_BLOCKED',
+        `GCS request received unexpected redirect (${res.status}); redirects are disabled to protect bearer tokens`
+      );
+    }
+    return res;
   }
 
   function objectApiUrl(objectName: string, query?: Record<string, string>): string {
@@ -572,26 +958,63 @@ export function createGcsArtifactBackend(config: GcsArtifactBackendConfig): GcsA
     const cleanSub = subPrefix.replace(/^\/+/, '');
     const fullPrefix = cleanPfx ? (cleanSub ? `${cleanPfx}/${cleanSub}` : `${cleanPfx}/`) : cleanSub;
 
-    const u = new URL(`${baseEndpoint}/storage/v1/b/${encodeURIComponent(bucket)}/o`);
-    if (fullPrefix) u.searchParams.set('prefix', fullPrefix);
+    const collected: Array<{
+      name: string;
+      size?: string;
+      contentType?: string;
+      timeCreated?: string;
+      metadata?: Record<string, string>;
+    }> = [];
+    let pageToken: string | undefined;
 
-    const res = await fetchFn(u.toString(), {
-      method: 'GET',
-      headers: { authorization: `Bearer ${tok}` },
-    });
-    if (!res.ok) {
-      throw new ValdevraArtifactError('GCS_LIST_FAILED', `GCS object list failed with HTTP ${res.status}`);
+    for (let page = 0; page < 100; page++) {
+      const u = new URL(`${baseEndpoint}/storage/v1/b/${encodeURIComponent(bucket)}/o`);
+      if (fullPrefix) u.searchParams.set('prefix', fullPrefix);
+      if (pageToken) u.searchParams.set('pageToken', pageToken);
+
+      const res = await gcsFetch(u.toString(), {
+        method: 'GET',
+        headers: { authorization: `Bearer ${tok}` },
+      });
+      if (!res.ok) {
+        throw new ValdevraArtifactError('GCS_LIST_FAILED', `GCS object list failed with HTTP ${res.status}`);
+      }
+      const rawText = await readCloudTextWithLimit(
+        res,
+        MAX_CLOUD_LIST_BYTES,
+        'GCS_LIST_FAILED',
+        'GCS object list response'
+      );
+      let rawJson: unknown;
+      try {
+        rawJson = JSON.parse(rawText) as unknown;
+      } catch {
+        throw new ValdevraArtifactError('GCS_LIST_FAILED', 'GCS object list returned invalid JSON');
+      }
+      const safeJson =
+        rawJson && typeof rawJson === 'object' && !Array.isArray(rawJson)
+          ? sanitizeCloudMeta(rawJson)
+          : {};
+      const json = safeJson as {
+        nextPageToken?: string;
+        items?: Array<{
+          name: string;
+          size?: string;
+          contentType?: string;
+          timeCreated?: string;
+          metadata?: Record<string, string>;
+        }>;
+      };
+      if (Array.isArray(json.items)) {
+        collected.push(...json.items);
+      }
+      if (!json.nextPageToken || json.nextPageToken === pageToken) {
+        break;
+      }
+      pageToken = json.nextPageToken;
     }
-    const json = (await res.json()) as {
-      items?: Array<{
-        name: string;
-        size?: string;
-        contentType?: string;
-        timeCreated?: string;
-        metadata?: Record<string, string>;
-      }>;
-    };
-    return json.items ?? [];
+
+    return collected;
   }
 
   function itemToMeta(item: {
@@ -603,9 +1026,12 @@ export function createGcsArtifactBackend(config: GcsArtifactBackendConfig): GcsA
   }): ArtifactRecordMetadata | null {
     const parsed = parseVersionedObjectKey(prefix, item.name);
     if (!parsed) return null;
-    if (item.metadata?.[META_HEADER_B64]) {
+    if (typeof item.metadata?.[META_HEADER_B64] === 'string') {
       try {
-        return JSON.parse(fromBase64Utf8(item.metadata[META_HEADER_B64])) as ArtifactRecordMetadata;
+        const parsedMeta = JSON.parse(fromBase64Utf8(item.metadata[META_HEADER_B64]));
+        if (parsedMeta && typeof parsedMeta === 'object' && !Array.isArray(parsedMeta)) {
+          return sanitizeCloudMeta(parsedMeta) as ArtifactRecordMetadata;
+        }
       } catch {
         // Fallback to fields below
       }
@@ -615,7 +1041,10 @@ export function createGcsArtifactBackend(config: GcsArtifactBackendConfig): GcsA
       version: parsed.version,
       ownerId: item.metadata?.['owner-id'] ?? 'unknown',
       contentType: item.contentType ?? 'application/octet-stream',
-      sizeBytes: Number(item.size ?? '0'),
+      sizeBytes: (() => {
+        const parsedSize = Number(item.size ?? '0');
+        return Number.isFinite(parsedSize) && parsedSize >= 0 ? parsedSize : 0;
+      })(),
       digestSha256: item.metadata?.['digest-sha256'] ?? '',
       metadata: {},
       createdAt: item.timeCreated ?? new Date().toISOString(),
@@ -628,7 +1057,7 @@ export function createGcsArtifactBackend(config: GcsArtifactBackendConfig): GcsA
     const { data, ...metaOnly } = record;
     const objectName = buildVersionedObjectKey(prefix, record.key, record.version);
 
-    const uploadRes = await fetchFn(uploadApiUrl(objectName), {
+    const uploadRes = await gcsFetch(uploadApiUrl(objectName), {
       method: 'POST',
       headers: {
         authorization: `Bearer ${tok}`,
@@ -640,7 +1069,7 @@ export function createGcsArtifactBackend(config: GcsArtifactBackendConfig): GcsA
       throw new ValdevraArtifactError('GCS_PUT_FAILED', `GCS media upload failed for "${record.key}" (HTTP ${uploadRes.status})`);
     }
 
-    const patchRes = await fetchFn(objectApiUrl(objectName), {
+    const patchRes = await gcsFetch(objectApiUrl(objectName), {
       method: 'PATCH',
       headers: {
         authorization: `Bearer ${tok}`,
@@ -661,8 +1090,8 @@ export function createGcsArtifactBackend(config: GcsArtifactBackendConfig): GcsA
   }
 
   async function listVersions(key: string): Promise<ArtifactRecordMetadata[]> {
-    const items = await gcsListObjects(`${key.replace(/^\/+/, '')}.v`);
-    const cleanKey = key.replace(/^\/+/, '');
+    const cleanKey = assertSafeCloudKey(key);
+    const items = await gcsListObjects(`${cleanKey}.v`);
     return items
       .map(itemToMeta)
       .filter((m): m is ArtifactRecordMetadata => Boolean(m && m.key === cleanKey))
@@ -678,6 +1107,7 @@ export function createGcsArtifactBackend(config: GcsArtifactBackendConfig): GcsA
   }
 
   async function get(key: string, version?: number): Promise<StoredArtifact | null> {
+    assertSafeCloudVersion(version);
     const tok = await resolveToken();
     let targetVersion = version;
     if (targetVersion === undefined) {
@@ -687,7 +1117,7 @@ export function createGcsArtifactBackend(config: GcsArtifactBackendConfig): GcsA
     }
 
     const objectName = buildVersionedObjectKey(prefix, key, targetVersion);
-    const metaRes = await fetchFn(objectApiUrl(objectName), {
+    const metaRes = await gcsFetch(objectApiUrl(objectName), {
       method: 'GET',
       headers: { authorization: `Bearer ${tok}` },
     });
@@ -695,7 +1125,11 @@ export function createGcsArtifactBackend(config: GcsArtifactBackendConfig): GcsA
     if (!metaRes.ok) {
       throw new ValdevraArtifactError('GCS_GET_FAILED', `GCS metadata read failed for "${key}" (HTTP ${metaRes.status})`);
     }
-    const itemJson = (await metaRes.json()) as {
+    const rawItemJson: unknown = await metaRes.json();
+    if (!rawItemJson || typeof rawItemJson !== 'object' || Array.isArray(rawItemJson)) {
+      throw new ValdevraArtifactError('GCS_GET_FAILED', `GCS metadata response was malformed for "${key}"`);
+    }
+    const itemJson = rawItemJson as {
       name: string;
       size?: string;
       contentType?: string;
@@ -703,7 +1137,7 @@ export function createGcsArtifactBackend(config: GcsArtifactBackendConfig): GcsA
       metadata?: Record<string, string>;
     };
 
-    const mediaRes = await fetchFn(objectApiUrl(objectName, { alt: 'media' }), {
+    const mediaRes = await gcsFetch(objectApiUrl(objectName, { alt: 'media' }), {
       method: 'GET',
       headers: { authorization: `Bearer ${tok}` },
     });
@@ -716,7 +1150,7 @@ export function createGcsArtifactBackend(config: GcsArtifactBackendConfig): GcsA
     if (meta) return { ...meta, data: bytes };
 
     return {
-      key,
+      key: assertSafeCloudKey(key),
       version: targetVersion,
       ownerId: 'unknown',
       contentType: itemJson.contentType ?? 'application/octet-stream',
@@ -730,6 +1164,7 @@ export function createGcsArtifactBackend(config: GcsArtifactBackendConfig): GcsA
   }
 
   async function remove(key: string, version?: number): Promise<number> {
+    assertSafeCloudVersion(version);
     const tok = await resolveToken();
     const versions =
       version !== undefined
@@ -739,7 +1174,7 @@ export function createGcsArtifactBackend(config: GcsArtifactBackendConfig): GcsA
     let removed = 0;
     for (const vNum of versions) {
       const objectName = buildVersionedObjectKey(prefix, key, vNum);
-      const res = await fetchFn(objectApiUrl(objectName), {
+      const res = await gcsFetch(objectApiUrl(objectName), {
         method: 'DELETE',
         headers: { authorization: `Bearer ${tok}` },
       });

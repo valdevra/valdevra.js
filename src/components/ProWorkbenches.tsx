@@ -1,39 +1,52 @@
-import { type FormEvent, useEffect, useRef, useState } from 'react';
+import { type FormEvent, type KeyboardEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { SelectSheet } from './SelectSheet';
 import {
   auditAccessibilityHtml,
   auditSecurityConfig,
   auditSeoMetadata,
   authenticateJwtOrApiKey,
   buildAssetManifest,
+  buildAssetManifestAsync,
   buildCspHeader,
   buildHref,
+  buildHreflangAlternates,
   buildPreloadLinks,
+  buildSecurityHeaders,
   buildStaticSite,
   compileCssModule,
   compileFileRoutes,
   compileSqlQuery,
   compileValdevraProject,
   compileValdevraSource,
+  computeContrastRatio,
+  computed,
   createAccountLockoutManager,
   createApiKeyStore,
   createAsyncResource,
+  createSelector,
   createAwsV4PresignedUrl,
+  createBreadcrumbJsonLd,
+  createCsrfTokenManager,
   createDataLoader,
   createDeploymentPlan,
-  createForm,
   createI18n,
   createJwtManager,
   createMetricsRegistry,
   createMigrationRunner,
+  createOrganizationJsonLd,
   createPasswordHasher,
   createPipeline,
   createRepository,
+  createRequestSigner,
   createRouter,
+  createStyleRegistry,
   createTagCache,
   createTenantRegistry,
   createTracer,
   createValdevraApp,
   defineConfig,
+  defineCssPlugin,
+  defineDesignTokens,
   defineExtensionPoint,
   defineGraphqlSchema,
   definePolicy,
@@ -41,6 +54,8 @@ import {
   defineStaticRoute,
   defineTable,
   detectLocaleFromRequest,
+  effect,
+  effectScope,
   errorBoundary,
   escapeHtml,
   executeGraphql,
@@ -49,11 +64,15 @@ import {
   generatePluginScaffold,
   generateResourceScaffold,
   generateRobotsTxt,
+  generateSitemapIndexXml,
   generateSitemapXml,
   graphqlQuery,
   mergePageMetadata,
   nextTick,
+  normalizeCanonicalUrl,
   onReactiveTrace,
+  onScopeDispose,
+  processCss,
   reactive,
   renderAssetPreloadTags,
   renderRscFlightStream,
@@ -65,6 +84,7 @@ import {
   rscSuspense,
   sanitizeFilename,
   sanitizeHtmlSubset,
+  sanitizeUrl,
   scopeCss,
   defineClientReference,
   defineComponent,
@@ -87,6 +107,7 @@ import {
   validateUploadFile,
   ValdevraHttpError,
   ValdevraSecurityError,
+  VALDEVRA_RELEASE,
   watch,
   type A11yAuditReport,
   type ApiKeyPublicRecord,
@@ -99,12 +120,14 @@ import {
   type DeployPlatform,
   type DeploymentPlan,
   type FileRouteEntry,
-  type FormSnapshot,
   type GeneratedScaffoldFile,
   type I18nCatalogDiagnostic,
   type LatencyHistogram,
+  type LocaleDetectionSource,
   type LockoutStatus,
+  type MountStats,
   type OutboundUrlValidationResult,
+  type ProcessedCssResult,
   type ProjectModuleInput,
   type RouterState,
   type ScopedCssResult,
@@ -117,16 +140,94 @@ import {
   type TenantRecord,
   type TraceRecord,
   type UploadValidationResult,
-  type ValdevraForm,
   type VwfDiagnosticsReport,
 } from '../valdevra';
 import {
   callRscAction,
   consumeRscFlightStream,
   decodeRscFlightText,
+  useFieldArray,
+  useForm,
   ValdevraRscOutlet,
   type DecodedRscPayload,
 } from '../valdevra/react';
+import { computeVirtualWindow, inspectRenderTree } from '../valdevra/view';
+import {
+  auditRenderTreeA11y,
+  createRenderDiagnosticsSession,
+  renderResourceHintTags,
+  runViewTransition,
+} from '../valdevra/viewInterop';
+import {
+  Accordion,
+  Alert,
+  Breadcrumb,
+  Checkbox,
+  Combobox,
+  createToastStore,
+  DataTable,
+  Dialog,
+  Drawer,
+  DropdownMenu,
+  Pagination,
+  ProgressBar,
+  RadioGroup,
+  Select,
+  Skeleton,
+  Switch,
+  Tabs,
+  ToastRegion,
+  Tooltip,
+  VirtualList,
+} from '../valdevra/viewComponents';
+import {
+  Avatar,
+  AvatarGroup,
+  Badge,
+  Banner,
+  Card,
+  Checklist,
+  CodeBlock,
+  Collapsible,
+  ColorSwatchPicker,
+  CommandList,
+  ConfirmDialog,
+  CopyButton,
+  DescriptionList,
+  EmptyState,
+  FileDropzone,
+  FilterChips,
+  InlineAlert,
+  JsonViewer,
+  Kbd,
+  KeyValueEditor,
+  MeterBar,
+  MultiSelect,
+  NumberInput,
+  PasswordInput,
+  PinInput,
+  Popover,
+  ProgressRing,
+  Rating,
+  ScrollArea,
+  SearchField,
+  SegmentedControl,
+  Separator,
+  SkipLink,
+  Slider,
+  Sparkline,
+  Spinner,
+  SplitPane,
+  StatCard,
+  StatusDot,
+  Stepper,
+  TagInput,
+  Textarea,
+  TimeAgo,
+  Timeline,
+  ToggleButton,
+  TreeView,
+} from '../valdevra/viewProComponents';
 
 type ServiceRecord = {
   id: string;
@@ -484,19 +585,22 @@ export function RepositoryWorkbench() {
           />
         </div>
         <div className="sm:col-span-3">
-          <label htmlFor="repo-region" className="text-xs font-medium text-slate-700 dark:text-slate-300">
+          <label htmlFor="repo-region" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
             Region
           </label>
-          <select
+          <SelectSheet
             id="repo-region"
+            title="Region"
             value={regionInput}
-            onChange={(e) => setRegionInput(e.target.value as 'us-east' | 'eu-west' | 'ap-south')}
-            className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
-          >
-            <option value="eu-west">eu-west</option>
-            <option value="us-east">us-east</option>
-            <option value="ap-south">ap-south</option>
-          </select>
+            mono
+            size="compact"
+            options={[
+              { value: 'eu-west', label: 'eu-west', description: 'Europe (Dublin)' },
+              { value: 'us-east', label: 'us-east', description: 'US East (Virginia)' },
+              { value: 'ap-south', label: 'ap-south', description: 'Asia Pacific (Mumbai)' },
+            ]}
+            onChange={(next) => setRegionInput(next as 'us-east' | 'eu-west' | 'ap-south')}
+          />
         </div>
         <div className="sm:col-span-2">
           <label htmlFor="repo-replicas" className="text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -538,17 +642,22 @@ export function RepositoryWorkbench() {
           <label htmlFor="repo-filter-region" className="text-xs font-medium text-slate-700 dark:text-slate-300">
             Filter Region:
           </label>
-          <select
-            id="repo-filter-region"
-            value={filterRegion}
-            onChange={(e) => setFilterRegion(e.target.value as 'all' | 'us-east' | 'eu-west' | 'ap-south')}
-            className="rounded border border-slate-300 bg-white px-2.5 py-1 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
-          >
-            <option value="all">all</option>
-            <option value="eu-west">eu-west</option>
-            <option value="us-east">us-east</option>
-            <option value="ap-south">ap-south</option>
-          </select>
+          <div className="w-36">
+            <SelectSheet
+              id="repo-filter-region"
+              title="Filter by Region"
+              value={filterRegion}
+              mono
+              size="compact"
+              options={[
+                { value: 'all', label: 'all', description: 'Show all regions' },
+                { value: 'eu-west', label: 'eu-west' },
+                { value: 'us-east', label: 'us-east' },
+                { value: 'ap-south', label: 'ap-south' },
+              ]}
+              onChange={(next) => setFilterRegion(next as 'all' | 'us-east' | 'eu-west' | 'ap-south')}
+            />
+          </div>
 
           <label htmlFor="repo-min-replicas" className="text-xs font-medium text-slate-700 dark:text-slate-300">
             Min Replicas &ge;
@@ -569,13 +678,13 @@ export function RepositoryWorkbench() {
         </pre>
 
         <div className="overflow-x-auto rounded border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-          <table className="w-full text-left text-xs">
+          <table aria-label="Repository query results" className="w-full text-left text-xs">
             <thead>
               <tr className="border-b border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-800 dark:bg-slate-950">
-                <th className="px-3 py-2">ID</th>
-                <th className="px-3 py-2">Slug</th>
-                <th className="px-3 py-2">Region</th>
-                <th className="px-3 py-2 text-right">Replicas</th>
+                <th scope="col" className="px-3 py-2">ID</th>
+                <th scope="col" className="px-3 py-2">Slug</th>
+                <th scope="col" className="px-3 py-2">Region</th>
+                <th scope="col" className="px-3 py-2 text-right">Replicas</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -708,14 +817,14 @@ export function TelemetryWorkbench() {
       {telemetryData && (
         <div className="space-y-4">
           <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
-            <table className="w-full text-left text-xs">
+            <table aria-label="Route latency histograms" className="w-full text-left text-xs">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-800 dark:bg-slate-950">
-                  <th className="px-3 py-2">Route</th>
-                  <th className="px-3 py-2 text-right">Count</th>
-                  <th className="px-3 py-2 text-right">p50 (ms)</th>
-                  <th className="px-3 py-2 text-right">p95 (ms)</th>
-                  <th className="px-3 py-2 text-right">p99 (ms)</th>
+                  <th scope="col" className="px-3 py-2">Route</th>
+                  <th scope="col" className="px-3 py-2 text-right">Count</th>
+                  <th scope="col" className="px-3 py-2 text-right">p50 (ms)</th>
+                  <th scope="col" className="px-3 py-2 text-right">p95 (ms)</th>
+                  <th scope="col" className="px-3 py-2 text-right">p99 (ms)</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -856,20 +965,24 @@ export function AuthRbacWorkbench() {
       </div>
 
       <div className="flex flex-wrap items-end gap-3">
-        <div>
-          <label htmlFor="rbac-role" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+        <div className="w-full sm:w-56">
+          <label htmlFor="rbac-role" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
             Subject Role
           </label>
-          <select
+          <SelectSheet
             id="rbac-role"
+            title="Subject Role"
+            subtitle="Role claim embedded in the signed JWT."
             value={role}
-            onChange={(e) => setRole(e.target.value as 'admin' | 'developer' | 'viewer')}
-            className="mt-1 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
-          >
-            <option value="admin">admin (read + deploy)</option>
-            <option value="developer">developer (read only)</option>
-            <option value="viewer">viewer (denied)</option>
-          </select>
+            mono
+            size="compact"
+            options={[
+              { value: 'admin', label: 'admin', description: 'Read + deploy permissions' },
+              { value: 'developer', label: 'developer', description: 'Read-only access' },
+              { value: 'viewer', label: 'viewer', description: 'Denied by policy guard' },
+            ]}
+            onChange={(next) => setRole(next as 'admin' | 'developer' | 'viewer')}
+          />
         </div>
 
         <button
@@ -934,14 +1047,14 @@ export function AuthRbacWorkbench() {
 
       {keyList.length > 0 && (
         <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
-          <table className="w-full text-left text-xs">
+          <table aria-label="API key registry" className="w-full text-left text-xs">
             <thead>
               <tr className="border-b border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-800 dark:bg-slate-950">
-                <th className="px-3 py-2">Prefix</th>
-                <th className="px-3 py-2">Name</th>
-                <th className="px-3 py-2">Roles</th>
-                <th className="px-3 py-2">Status</th>
-                <th className="px-3 py-2 text-right">Action</th>
+                <th scope="col" className="px-3 py-2">Prefix</th>
+                <th scope="col" className="px-3 py-2">Name</th>
+                <th scope="col" className="px-3 py-2">Roles</th>
+                <th scope="col" className="px-3 py-2">Status</th>
+                <th scope="col" className="px-3 py-2 text-right">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -1063,13 +1176,13 @@ export function StreamingWorkbench() {
 
       {chunks.length > 0 && (
         <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
-          <table className="w-full text-left text-xs">
+          <table aria-label="Streaming SSR chunk trace" className="w-full text-left text-xs">
             <thead>
               <tr className="border-b border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-800 dark:bg-slate-950">
-                <th className="px-3 py-2">Chunk Phase</th>
-                <th className="px-3 py-2 text-right">Offset (ms)</th>
-                <th className="px-3 py-2 text-right">Bytes</th>
-                <th className="px-3 py-2">Wire Preview</th>
+                <th scope="col" className="px-3 py-2">Chunk Phase</th>
+                <th scope="col" className="px-3 py-2 text-right">Offset (ms)</th>
+                <th scope="col" className="px-3 py-2 text-right">Bytes</th>
+                <th scope="col" className="px-3 py-2">Wire Preview</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -1313,11 +1426,13 @@ export function MultiTenancyCloudWorkbench() {
   } | null>(null);
   const [cloudProvider, setCloudProvider] = useState<'s3' | 'gcs'>('s3');
   const [deployPlatform, setDeployPlatform] = useState<DeployPlatform>('cloudflare-workers');
+  const [deployHealthPath, setDeployHealthPath] = useState<'/api/health' | '/readyz'>('/api/health');
   const [deployPlan, setDeployPlan] = useState<DeploymentPlan>(() =>
     createDeploymentPlan({
       platform: 'cloudflare-workers',
       config: defineConfig({ appName: 'valdevra-tenant-edge', target: 'edge', port: 3000 }),
       region: 'iad',
+      healthPath: '/api/health',
     })
   );
 
@@ -1382,8 +1497,12 @@ export function MultiTenancyCloudWorkbench() {
     void runTenantIsolationProbe('acme-cloud');
   }, [cloudProvider]);
 
-  const handlePlatformChange = (nextPlatform: DeployPlatform) => {
+  const handlePlatformChange = (
+    nextPlatform: DeployPlatform,
+    nextHealthPath: '/api/health' | '/readyz' = deployHealthPath
+  ) => {
     setDeployPlatform(nextPlatform);
+    setDeployHealthPath(nextHealthPath);
     const isNode = nextPlatform === 'fly-io' || nextPlatform === 'docker-node';
     setDeployPlan(
       createDeploymentPlan({
@@ -1394,6 +1513,7 @@ export function MultiTenancyCloudWorkbench() {
           port: 3000,
         }),
         region: 'iad',
+        healthPath: nextHealthPath,
       })
     );
   };
@@ -1489,10 +1609,17 @@ export function MultiTenancyCloudWorkbench() {
               Edge &amp; Cloud Platform CLI Deployer
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              CLI:{' '}<code className="font-mono">npx valdevra deploy {deployPlatform} --write</code>
+              <span>CLI:</span>
+              <code className="ml-1.5 font-mono">
+                npx valdevra deploy {deployPlatform}
+                {deployPlatform === 'fly-io' || deployPlatform === 'docker-node'
+                  ? ` --health-path ${deployHealthPath}`
+                  : ''}{' '}
+                --write
+              </code>
             </p>
           </div>
-          <div className="flex flex-wrap gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             {(
               [
                 'cloudflare-workers',
@@ -1505,6 +1632,7 @@ export function MultiTenancyCloudWorkbench() {
               <button
                 key={plat}
                 type="button"
+                aria-pressed={deployPlatform === plat}
                 onClick={() => handlePlatformChange(plat)}
                 className={`rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap ${
                   deployPlatform === plat
@@ -1515,6 +1643,24 @@ export function MultiTenancyCloudWorkbench() {
                 {plat}
               </button>
             ))}
+            {(deployPlatform === 'fly-io' || deployPlatform === 'docker-node') && (
+              <div className="w-36">
+                <SelectSheet
+                  ariaLabel="Container health probe path"
+                  title="Health Probe Path"
+                  value={deployHealthPath}
+                  mono
+                  size="compact"
+                  options={[
+                    { value: '/api/health', label: '/api/health', description: 'JSON liveness probe' },
+                    { value: '/readyz', label: '/readyz', description: '503 drain readiness' },
+                  ]}
+                  onChange={(next) =>
+                    handlePlatformChange(deployPlatform, next as '/api/health' | '/readyz')
+                  }
+                />
+              </div>
+            )}
           </div>
         </div>
 
@@ -1627,8 +1773,11 @@ export function GraphqlRscWorkbench() {
   const [actionResult, setActionResult] = useState<string>('');
   const [streamingRsc, setStreamingRsc] = useState<boolean>(false);
 
-  const runGraphqlQuery = async (overrideQuery?: string) => {
-    const src = overrideQuery ?? queryText;
+  const queryTextRef = useRef(queryText);
+  queryTextRef.current = queryText;
+
+  const runGraphqlQuery = useCallback(async (overrideQuery?: string) => {
+    const src = overrideQuery ?? queryTextRef.current;
     setRunningGql(true);
     try {
       const res = await fetch('/api/graphql', {
@@ -1686,7 +1835,7 @@ export function GraphqlRscWorkbench() {
       query: {
         runtimeStats: graphqlQuery({
           type: 'RuntimeStats!',
-          resolve: () => ({ release: '1.0.0', phase: 'ready', projectsCount: 1, tenantsCount: 2 }),
+          resolve: () => ({ release: VALDEVRA_RELEASE, phase: 'ready', projectsCount: 1, tenantsCount: 2 }),
         }),
         projects: graphqlQuery({
           type: '[Project!]!',
@@ -1700,9 +1849,9 @@ export function GraphqlRscWorkbench() {
     setGqlSdl(localSchema.printSdl());
     setGqlOutput(JSON.stringify({ ...out, extensions: { ...out.extensions, dataLoader: fallbackLoader.getStats() } }, null, 2));
     setRunningGql(false);
-  };
+  }, []);
 
-  const loadSdl = async () => {
+  const loadSdl = useCallback(async () => {
     try {
       const res = await fetch('/api/graphql/sdl');
       if (res.ok) {
@@ -1712,9 +1861,9 @@ export function GraphqlRscWorkbench() {
     } catch {
       // Keep default SDL when offline
     }
-  };
+  }, []);
 
-  const runFlightStream = async () => {
+  const runFlightStream = useCallback(async () => {
     setStreamingRsc(true);
     try {
       const res = await fetch('/api/valdevra/rsc/flight');
@@ -1761,7 +1910,7 @@ export function GraphqlRscWorkbench() {
     setFlightText(text.trim());
     setDecodedRsc(decodeRscFlightText(text));
     setStreamingRsc(false);
-  };
+  }, []);
 
   const triggerRscServerAction = async () => {
     try {
@@ -1783,8 +1932,7 @@ export function GraphqlRscWorkbench() {
     void runGraphqlQuery(GQL_PRESETS.projects.query);
     void loadSdl();
     void runFlightStream();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [runGraphqlQuery, loadSdl, runFlightStream]);
 
   return (
     <div className="space-y-6">
@@ -1963,7 +2111,7 @@ export function GraphqlRscWorkbench() {
   );
 }
 
-type NativePresetId = 'counter' | 'list' | 'boundary' | 'context';
+type NativePresetId = 'counter' | 'list' | 'boundary' | 'context' | 'svg-virtual' | 'pro-components' | 'diagnostics';
 
 const ThemeCtx = createComponentContext<{ badge: string }>({ badge: 'emerald' }, 'ThemeCtx');
 
@@ -1984,10 +2132,25 @@ const NativeBadgeCard = defineComponent<{ label: string }>(
 
 export function NativeViewWorkbench() {
   const [preset, setPreset] = useState<NativePresetId>('counter');
-  const [domStats, setDomStats] = useState({ nodesCreated: 0, reactiveUpdates: 0, activeDisposers: 0 });
+  const [domStats, setDomStats] = useState<MountStats>({
+    nodesCreated: 0,
+    nodesAdopted: 0,
+    nodesReused: 0,
+    nodesMoved: 0,
+    nodesRemoved: 0,
+    reactiveUpdates: 0,
+    activeDisposers: 0,
+    errorsRecovered: 0,
+    hydrationMismatches: 0,
+  });
   const [ssrPreview, setSsrPreview] = useState('');
   const [serverSnapshot, setServerSnapshot] = useState('');
+  const [diagnosticsSummary, setDiagnosticsSummary] = useState('');
   const sandboxRef = useRef<HTMLDivElement | null>(null);
+  const diagSessionRef = useRef<ReturnType<typeof createRenderDiagnosticsSession> | null>(null);
+  if (!diagSessionRef.current) {
+    diagSessionRef.current = createRenderDiagnosticsSession({ maxEvents: 25 });
+  }
 
   const loadServerNativeView = async () => {
     try {
@@ -2019,6 +2182,8 @@ export function NativeViewWorkbench() {
     const count = signal(1);
     const items = signal<string[]>(['edge-router', 'signal-dom']);
     const shouldFail = signal(false);
+    const diagHook: { bump?: () => void } = {};
+    const extraCleanups: Array<() => void> = [];
 
     const buildTree = () => {
       if (preset === 'counter') {
@@ -2062,16 +2227,29 @@ export function NativeViewWorkbench() {
           { className: 'space-y-3' },
           h(
             'div',
-            { className: 'flex items-center justify-between gap-2' },
+            { className: 'flex flex-wrap items-center justify-between gap-2' },
             h('span', { className: 'text-xs font-semibold text-slate-800 dark:text-slate-200' }, () => `Active Nodes: ${items.get().length}`),
             h(
-              'button',
-              {
-                type: 'button',
-                className: 'rounded-md bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800',
-                onClick: () => items.set((arr) => [...arr, `worker-0${arr.length + 1}`]),
-              },
-              'Add Keyed Node'
+              'div',
+              { className: 'flex flex-wrap gap-2' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'rounded-md border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200',
+                  onClick: () => items.set((arr) => [...arr].reverse()),
+                },
+                'Reverse Keyed Order'
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'rounded-md bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800',
+                  onClick: () => items.set((arr) => [...arr, `worker-0${arr.length + 1}`]),
+                },
+                'Add Keyed Node'
+              )
             )
           ),
           h(
@@ -2089,12 +2267,13 @@ export function NativeViewWorkbench() {
 
       if (preset === 'boundary') {
         const RiskyWidget = defineComponent(
-          () => {
-            if (shouldFail.get()) {
-              throw new Error('Simulated native component fault');
-            }
-            return h('p', { className: 'text-xs text-emerald-700 dark:text-emerald-400' }, 'Healthy native subtree rendering normally.');
-          },
+          () =>
+            h('span', null, () => {
+              if (shouldFail.get()) {
+                throw new Error('Simulated native component fault');
+              }
+              return 'Healthy native subtree rendering normally.';
+            }),
           { name: 'RiskyWidget' }
         );
         return h(
@@ -2105,23 +2284,1390 @@ export function NativeViewWorkbench() {
             {
               type: 'button',
               className: 'rounded-md border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200',
-              onClick: () => shouldFail.set((f) => !f),
+              onClick: () => shouldFail.set(true),
             },
-            'Toggle Render Error'
+            'Trigger Render Error'
           ),
-          () => {
-            shouldFail.get();
-            return h(ErrorBoundary, {
-              fallback: (err) =>
+          h(ErrorBoundary, {
+            fallback: (err, reset) =>
+              h(
+                'div',
+                { className: 'flex flex-wrap items-center justify-between gap-2 rounded-md border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200' },
+                h('span', null, `ErrorBoundary recovered: ${err.message}`),
                 h(
-                  'div',
-                  { className: 'rounded-md border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-800' },
-                  `ErrorBoundary recovered: ${err.message}`
-                ),
-              children: h(RiskyWidget, null),
-            });
-          }
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'rounded border border-red-400 bg-white px-2.5 py-1 text-xs font-semibold text-red-800 hover:bg-red-100',
+                    onClick: () => {
+                      shouldFail.set(false);
+                      reset();
+                    },
+                  },
+                  'Reset Boundary'
+                )
+              ),
+            children: h(
+              'p',
+              { className: 'text-xs text-emerald-700 dark:text-emerald-400' },
+              h(RiskyWidget, null)
+            ),
+          })
         );
+      }
+
+      if (preset === 'svg-virtual') {
+        const scrollTop = signal(320);
+        const totalItems = 10_000;
+        const itemHeight = 32;
+        const viewportHeight = 160;
+        const series = [18, 34, 29, 48, 41, 63, 57, 74, 68, 86];
+        const polylinePoints = series
+          .map((val, idx) => `${idx * 24 + 8},${56 - Math.round((val / 100) * 44)}`)
+          .join(' ');
+        const SvgVirtualDemo = defineComponent(
+          () =>
+            h(
+              'div',
+              { className: 'space-y-3' },
+              h(
+                'div',
+                { className: 'flex flex-wrap items-center justify-between gap-2' },
+                h('span', { className: 'text-xs font-semibold text-slate-800 dark:text-slate-200' }, 'Native SVG Namespace & 10k Virtual Window'),
+                h(
+                  'svg',
+                  {
+                    width: '232',
+                    height: '60',
+                    viewBox: '0 0 232 60',
+                    role: 'img',
+                    'aria-label': 'Native SVG throughput sparkline',
+                    className: 'rounded border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900',
+                  },
+                  h('polyline', {
+                    fill: 'none',
+                    stroke: '#1d4ed8',
+                    'stroke-width': '2.5',
+                    'stroke-linecap': 'round',
+                    'stroke-linejoin': 'round',
+                    points: polylinePoints,
+                  }),
+                  ...series.map((val, idx) =>
+                    h('circle', {
+                      cx: String(idx * 24 + 8),
+                      cy: String(56 - Math.round((val / 100) * 44)),
+                      r: '2.5',
+                      fill: '#2563eb',
+                    })
+                  )
+                )
+              ),
+              h(
+                'label',
+                { className: 'block space-y-1 text-xs text-slate-700 dark:text-slate-300' },
+                h('span', null, () => {
+                  const win = computeVirtualWindow({
+                    itemCount: totalItems,
+                    itemHeight,
+                    viewportHeight,
+                    scrollTop: scrollTop.get(),
+                    overscan: 1,
+                  });
+                  return `Scroll offset: ${scrollTop.get()}px · rows ${win.startIndex}–${win.endIndex} of ${totalItems.toLocaleString()} (offsetTop=${win.offsetTop}px, total=${win.totalHeight.toLocaleString()}px)`;
+                }),
+                h('input', {
+                  type: 'range',
+                  min: '0',
+                  max: String(totalItems * itemHeight - viewportHeight),
+                  step: String(itemHeight),
+                  value: () => String(scrollTop.get()),
+                  'aria-label': 'Virtual window scroll offset',
+                  className: 'w-full accent-blue-700',
+                  onInput: (ev: Event) => {
+                    const next = Number((ev.target as HTMLInputElement)?.value ?? 0);
+                    if (Number.isFinite(next)) scrollTop.set(next);
+                  },
+                })
+              ),
+              h(
+                'ul',
+                { className: 'space-y-1 font-mono text-xs text-slate-700 dark:text-slate-300' },
+                h(For<number>, {
+                  each: () => {
+                    const win = computeVirtualWindow({
+                      itemCount: totalItems,
+                      itemHeight,
+                      viewportHeight,
+                      scrollTop: scrollTop.get(),
+                      overscan: 1,
+                    });
+                    const indices: number[] = [];
+                    for (let i = win.startIndex; i < Math.min(win.endIndex, win.startIndex + 4); i += 1) {
+                      indices.push(i);
+                    }
+                    return indices;
+                  },
+                  keyFn: (i) => i,
+                  children: (i) =>
+                    h(
+                      'li',
+                      { className: 'rounded border border-slate-200 bg-white px-2.5 py-1 dark:border-slate-800 dark:bg-slate-900' },
+                      `row[${i}] · y=${i * itemHeight}px · edge-worker-${String(i % 64).padStart(2, '0')}`
+                    ),
+                })
+              )
+            ),
+          { name: 'SvgVirtualDemo', island: true }
+        );
+        return h(SvgVirtualDemo, null);
+      }
+
+      if (preset === 'pro-components') {
+        const dialogOpen = signal(false);
+        const drawerOpen = signal(false);
+        const toastStore = createToastStore({ maxToasts: 3, defaultDurationMs: 5000 });
+        extraCleanups.push(() => toastStore.dispose());
+        const rows = Array.from({ length: 1000 }, (_, i) => `edge-node-${String(i).padStart(4, '0')}`);
+
+        const ProKitDemo = defineComponent(
+          () =>
+            h(
+              'div',
+              { className: 'space-y-3' },
+              h(Tabs, {
+                ariaLabel: 'Native Pro Component tabs',
+                tabListClassName: 'flex flex-wrap gap-1 border-b border-slate-200 pb-2 dark:border-slate-800',
+                tabClassName: 'whitespace-nowrap rounded-md px-2 py-1 text-xs font-medium transition-colors',
+                activeTabClassName: 'bg-blue-700 text-white dark:bg-blue-600 dark:text-white',
+                inactiveTabClassName: 'text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800',
+                panelClassName: 'pt-2',
+                items: [
+                  {
+                    id: 'controls',
+                    label: 'Overlays',
+                    content: () =>
+                      h(
+                        'div',
+                        { className: 'space-y-2' },
+                        h(
+                          'div',
+                          { className: 'flex flex-wrap gap-2' },
+                          h(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'rounded-md bg-blue-700 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-800',
+                              onClick: () => dialogOpen.set(true),
+                            },
+                            'Open Dialog'
+                          ),
+                          h(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100',
+                              onClick: () => drawerOpen.set(true),
+                            },
+                            'Open Drawer'
+                          ),
+                          h(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200',
+                              onClick: () =>
+                                toastStore.push({
+                                  title: 'Edge deploy ready',
+                                  description: 'Native ToastRegion (zero React).',
+                                  tone: 'success',
+                                }),
+                            },
+                            'Push Toast'
+                          )
+                        ),
+                        h(ToastRegion, {
+                          store: toastStore,
+                          className: 'space-y-1.5',
+                          itemClassName: 'flex items-center justify-between gap-2 rounded-md border border-emerald-300 bg-emerald-50 px-2.5 py-1.5 text-xs text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200',
+                          dismissClassName: 'rounded px-1.5 py-0.5 text-sm font-bold hover:bg-emerald-200/70 dark:hover:bg-emerald-900/70',
+                        })
+                      ),
+                  },
+                  {
+                    id: 'accordion',
+                    label: 'FAQ',
+                    content: () =>
+                      h(Accordion, {
+                        defaultExpandedIds: ['render'],
+                        className: 'space-y-1.5',
+                        itemClassName: 'rounded-md border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900',
+                        triggerClassName: 'w-full px-3 py-2 text-left text-xs font-semibold text-slate-800 hover:bg-slate-50 dark:text-slate-100 dark:hover:bg-slate-800/60',
+                        panelClassName: 'border-t border-slate-200 px-3 py-2 text-xs text-slate-600 dark:border-slate-800 dark:text-slate-300',
+                        items: [
+                          {
+                            id: 'render',
+                            title: 'Zero-React Direct DOM',
+                            content: 'Updates only bound text nodes and keyed LIS list positions.',
+                          },
+                          {
+                            id: 'a11y',
+                            title: 'WAI-ARIA 1.2 Semantics',
+                            content: 'Roving tabindex, Escape dismissal, focus trapping, and live regions included.',
+                          },
+                        ],
+                      }),
+                  },
+                  {
+                    id: 'virtual',
+                    label: 'List',
+                    content: () =>
+                      h(VirtualList<string>, {
+                        items: rows,
+                        itemHeight: 28,
+                        viewportHeight: 112,
+                        overscan: 2,
+                        ariaLabel: 'Virtualized 1,000 edge nodes',
+                        className: 'rounded-md border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900',
+                        itemClassName: 'flex items-center border-b border-slate-100 px-2.5 font-mono text-xs text-slate-700 dark:border-slate-800/60 dark:text-slate-300',
+                        renderItem: (item, idx) => `#${idx} · ${item}`,
+                      }),
+                  },
+                  {
+                    id: 'data-controls',
+                    label: 'Data',
+                    content: () => {
+                      const canaryEnabled = signal(true);
+                      const pageSig = signal(2);
+                      const progressSig = signal(72);
+                      const tableRows = [
+                        { id: 'n1', region: 'eu-west-2', p95Ms: 14, status: 'Healthy' },
+                        { id: 'n2', region: 'us-east-1', p95Ms: 9, status: 'Healthy' },
+                        { id: 'n3', region: 'ap-south-1', p95Ms: 28, status: 'Warm' },
+                      ];
+                      return h(
+                        'div',
+                        { className: 'space-y-2.5 text-xs' },
+                        h(Breadcrumb, {
+                          ariaLabel: 'Demo breadcrumb',
+                          listClassName: 'flex flex-wrap items-center gap-1.5 text-slate-600 dark:text-slate-400',
+                          itemClassName: 'inline-flex items-center gap-1.5',
+                          linkClassName: 'underline hover:text-slate-900 dark:hover:text-slate-100',
+                          currentClassName: 'font-semibold text-slate-900 dark:text-slate-100',
+                          items: [
+                            { label: 'Valdevra', href: '#overview' },
+                            { label: 'Pro Kit', href: '#pro-kit' },
+                            { label: 'Data & Controls' },
+                          ],
+                        }),
+                        h(
+                          'div',
+                          { className: 'flex flex-wrap items-center justify-between gap-2' },
+                          h(Switch, {
+                            checked: canaryEnabled,
+                            label: 'Canary Traffic',
+                            className: 'inline-flex items-center gap-2 rounded-md border px-2.5 py-1 font-medium transition-colors',
+                            checkedClassName: 'border-emerald-600 bg-emerald-50 text-emerald-900 dark:border-emerald-500 dark:bg-emerald-950/50 dark:text-emerald-200',
+                            uncheckedClassName: 'border-slate-300 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300',
+                            thumbClassName: 'inline-block h-2.5 w-2.5 rounded-full transition-colors',
+                            checkedThumbClassName: 'bg-emerald-600 dark:bg-emerald-400',
+                            uncheckedThumbClassName: 'bg-slate-400 dark:bg-slate-500',
+                            onChange: (next) => progressSig.set(next ? 72 : 18),
+                          }),
+                          h(DropdownMenu, {
+                            label: 'Actions',
+                            className: 'relative inline-block',
+                            triggerClassName: 'rounded-md border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200',
+                            menuClassName: 'absolute right-0 z-20 mt-1 min-w-[140px] rounded-md border border-slate-200 bg-white p-1 shadow-lg dark:border-slate-700 dark:bg-slate-900',
+                            itemClassName: 'block w-full rounded px-2 py-1 text-left text-xs text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800',
+                            items: [
+                              { id: 'boost', label: 'Boost to 100%', onSelect: () => progressSig.set(100) },
+                              { id: 'reset', label: 'Reset to 50%', onSelect: () => progressSig.set(50) },
+                              { id: 'locked', label: 'Locked Action', disabled: true },
+                            ],
+                          })
+                        ),
+                        h(ProgressBar, {
+                          value: progressSig,
+                          min: 0,
+                          max: 100,
+                          ariaLabel: 'Rollout progress',
+                          valueText: () => `${progressSig.get()}% complete`,
+                          trackClassName: 'h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800',
+                          fillClassName: 'h-full rounded-full bg-blue-700 transition-all dark:bg-blue-500',
+                        }),
+                        h(DataTable<typeof tableRows[number]>, {
+                          rows: tableRows,
+                          keyFn: (r) => r.id,
+                          ariaLabel: 'Edge cluster latency',
+                          tableClassName: 'w-full border-collapse text-left font-mono text-xs',
+                          headerCellClassName: 'border-b border-slate-200 px-2 py-1.5 font-sans font-semibold text-slate-700 dark:border-slate-800 dark:text-slate-300',
+                          cellClassName: 'border-b border-slate-100 px-2 py-1 text-slate-800 dark:border-slate-800/60 dark:text-slate-200',
+                          columns: [
+                            { key: 'region', header: 'Region', sortable: true },
+                            { key: 'p95Ms', header: 'p95 (ms)', sortable: true, sortValue: (r) => r.p95Ms },
+                            { key: 'status', header: 'Status' },
+                          ],
+                        }),
+                        h(Pagination, {
+                          page: pageSig,
+                          totalPages: 8,
+                          className: 'flex flex-wrap items-center gap-1 pt-1',
+                          buttonClassName: 'rounded border px-2 py-0.5 text-xs font-medium disabled:opacity-40',
+                          inactiveButtonClassName: 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200',
+                          activeButtonClassName: 'border-blue-700 bg-blue-700 text-white hover:bg-blue-800 dark:border-blue-500 dark:bg-blue-600 dark:text-white',
+                        })
+                      );
+                    },
+                  },
+                  {
+                    id: 'inputs',
+                    label: 'Inputs',
+                    content: () => {
+                      const regionSig = signal('eu-west-2');
+                      const showSkeleton = signal(false);
+                      const strictMode = signal(true);
+                      const tierSig = signal('pro');
+                      const envSig = signal('production');
+                      return h(
+                        'div',
+                        { className: 'space-y-2.5 text-xs' },
+                        h(
+                          'div',
+                          { className: 'flex flex-wrap items-center justify-between gap-2' },
+                          h(Combobox, {
+                            value: regionSig,
+                            ariaLabel: 'Select edge region',
+                            placeholder: 'Filter regions...',
+                            className: 'relative w-48',
+                            inputClassName: 'w-full rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100',
+                            listboxClassName: 'absolute left-0 right-0 z-20 mt-1 max-h-36 overflow-auto rounded-md border border-slate-200 bg-white p-1 shadow-lg dark:border-slate-700 dark:bg-slate-900',
+                            optionClassName: 'block w-full rounded px-2 py-1 text-left text-xs disabled:opacity-40',
+                            activeOptionClassName: 'bg-blue-700 text-white',
+                            inactiveOptionClassName: 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800',
+                            options: [
+                              { value: 'eu-west-2', label: 'London (eu-west-2)' },
+                              { value: 'us-east-1', label: 'Virginia (us-east-1)' },
+                              { value: 'ap-south-1', label: 'Mumbai (ap-south-1)' },
+                              { value: 'eu-north-1', label: 'Stockholm (locked)', disabled: true },
+                            ],
+                          }),
+                          h(
+                            Tooltip,
+                            {
+                              content: 'Keyboard-linked via aria-describedby',
+                              className: 'relative inline-block',
+                              tooltipClassName: 'absolute right-0 bottom-full z-30 mb-1.5 w-44 rounded bg-slate-900 px-2 py-1 text-[11px] font-medium text-white shadow-md dark:bg-slate-100 dark:text-slate-900',
+                            },
+                            h(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200',
+                                onClick: () => showSkeleton.set((v) => !v),
+                              },
+                              () => (showSkeleton.get() ? 'Hide Skeleton' : 'Toggle Skeleton')
+                            )
+                          )
+                        ),
+                        h(
+                          'div',
+                          { className: 'grid grid-cols-1 gap-3 rounded-md border border-slate-200 bg-white p-2.5 dark:border-slate-800 dark:bg-slate-900 sm:grid-cols-2' },
+                          h(Select, {
+                            label: 'Environment',
+                            value: envSig,
+                            labelClassName: 'block font-medium text-slate-700 dark:text-slate-300 mb-1',
+                            selectClassName: 'w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100',
+                            options: [
+                              { value: 'production', label: 'Production' },
+                              { value: 'staging', label: 'Staging' },
+                              { value: 'preview', label: 'Preview' },
+                            ],
+                          }),
+                          h(RadioGroup, {
+                            legend: 'Tier',
+                            value: tierSig,
+                            legendClassName: 'font-medium text-slate-700 dark:text-slate-300 mb-1',
+                            listClassName: 'flex flex-wrap items-center gap-3 py-1 text-slate-700 dark:text-slate-300',
+                            optionClassName: 'inline-flex items-center gap-1 cursor-pointer',
+                            options: [
+                              { value: 'free', label: 'Core' },
+                              { value: 'pro', label: 'Pro' },
+                            ],
+                          })
+                        ),
+                        h(Checkbox, {
+                          label: 'Strict audit gating',
+                          checked: strictMode,
+                          labelClassName: 'inline-flex items-center gap-1.5 font-medium text-slate-800 dark:text-slate-200 cursor-pointer',
+                        }),
+                        h(Alert, {
+                          tone: 'info',
+                          title: 'Selected config',
+                          description: 'Zero-dep Alert with role="status" and dismissal.',
+                          dismissible: true,
+                          className: 'flex items-start justify-between gap-2 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-2 text-blue-900 dark:border-blue-900/60 dark:bg-blue-950/40 dark:text-blue-200',
+                          dismissClassName: 'rounded px-1.5 text-sm font-bold hover:bg-blue-200/70 dark:hover:bg-blue-900/70',
+                          children: h(
+                            'p',
+                            { className: 'mt-0.5 font-mono text-[11px]' },
+                            () => `region=${regionSig.get()} env=${envSig.get()} tier=${tierSig.get()} strict=${strictMode.get()}`
+                          ),
+                        }),
+                        h(Show, {
+                          when: () => showSkeleton.get(),
+                          children: h(Skeleton, {
+                            lines: 3,
+                            label: 'Loading cluster metrics',
+                            className: 'space-y-1.5 rounded-md border border-slate-200 bg-white p-2.5 dark:border-slate-800 dark:bg-slate-900',
+                            lineClassName: 'h-2.5 animate-pulse rounded bg-slate-200 dark:bg-slate-700',
+                          }),
+                        })
+                      );
+                    },
+                  },
+                  {
+                    id: 'uikit',
+                    label: 'UI Kit',
+                    content: () => {
+                      const noteSig = signal('Rollout window cleared for edge clusters.');
+                      const rateSig = signal(40);
+                      const popOpen = signal(false);
+                      const stepSig = signal(1);
+                      const replicasSig = signal(3);
+                      const tagsSig = signal(['edge', 'ssr']);
+                      const advOpen = signal(false);
+                      const ratingSig = signal(4);
+                      const splitSig = signal(45);
+                      const cmdSelected = signal('none');
+                      const rangeSig = signal('7d');
+                      const pwSig = signal('Valdevra99!');
+                      const uploadNote = signal('0 files selected');
+                      const bannerOpen = signal(true);
+                      const treeNodeSig = signal('core/ui.ts');
+                      const chipSig = signal(['ssr', 'edge']);
+                      const swatchSig = signal('#2563eb');
+                      const pinSig = signal('42');
+                      const searchSig = signal('');
+                      const watchSig = signal(true);
+                      const sparkSig = signal<number[]>([22, 28, 25, 34, 31, 42, 39, 48]);
+                      const kvSig = signal([
+                        { id: 'kv-1', key: 'TARGET', value: 'edge' },
+                        { id: 'kv-2', key: 'MODE', value: 'ssr' },
+                      ]);
+                      const multiSig = signal<string[]>(['ssr', 'edge']);
+                      const checkSig = signal([
+                        { id: 'c-1', label: 'Run unit tests', checked: true },
+                        { id: 'c-2', label: 'Verify Chromium UI', checked: true },
+                        { id: 'c-3', label: 'Publish release', checked: false },
+                      ]);
+                      const confirmOpen = signal(false);
+                      const confirmStatus = signal('Idle');
+                      const sampleDeployMs = Date.now() - 12 * 60 * 1000;
+                      return h(
+                        'div',
+                        { className: 'space-y-2.5' },
+                        h(
+                          Card,
+                          {
+                            as: 'section',
+                            ariaLabel: 'Pro UI Kit showcase',
+                            className: 'rounded-md border border-slate-200 bg-white p-2.5 text-xs dark:border-slate-800 dark:bg-slate-900',
+                            headerClassName: 'mb-2 flex items-center justify-between gap-2 border-b border-slate-200 pb-2 dark:border-slate-800',
+                            bodyClassName: 'space-y-2.5',
+                            footerClassName: 'mt-2 flex items-center justify-between border-t border-slate-200 pt-2 text-[11px] text-slate-600 dark:border-slate-800 dark:text-slate-400',
+                            header: h(
+                              'div',
+                              { className: 'flex w-full items-center justify-between gap-2' },
+                              h(
+                                'div',
+                                { className: 'flex items-center gap-2' },
+                                h(Avatar, {
+                                  name: 'Valdevra Core',
+                                  status: 'online',
+                                  statusLabel: 'Valdevra Core online',
+                                  className: 'relative inline-flex h-7 w-7 items-center justify-center rounded-full bg-blue-700 text-[11px] font-semibold text-white',
+                                  statusClassName: 'absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full border-2 border-white bg-emerald-500 dark:border-slate-900',
+                                }),
+                                h(
+                                  'div',
+                                  null,
+                                  h('p', { className: 'font-semibold text-slate-900 dark:text-slate-100' }, 'Release Ops'),
+                                  h(
+                                    Badge,
+                                    {
+                                      tone: 'success',
+                                      dot: true,
+                                      className: 'inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium bg-emerald-50 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300',
+                                      dotClassName: 'h-1.5 w-1.5 rounded-full bg-emerald-500',
+                                    },
+                                    'Ready'
+                                  )
+                                )
+                              ),
+                              h(Popover, {
+                                open: popOpen,
+                                triggerLabel: 'Details',
+                                placement: 'bottom-end',
+                                ariaLabel: 'Release policy details',
+                                className: 'relative',
+                                triggerClassName: 'rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200',
+                                panelClassName: 'absolute right-0 z-20 mt-1.5 w-48 rounded-md border border-slate-200 bg-white p-2.5 text-[11px] text-slate-700 shadow-lg dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200',
+                                children: h(
+                                  'p',
+                                  null,
+                                  'Loaded from optional @valdevra/core/ui (zero runtime deps). Press Escape to dismiss.'
+                                ),
+                              })
+                            ),
+                            footer: h(
+                              'span',
+                              { className: 'font-mono' },
+                              () => `rollout=${rateSig.get()}% · notes=${noteSig.get().length} chars`
+                            ),
+                            children: [
+                              h(Slider, {
+                                label: 'Canary rollout',
+                                value: rateSig,
+                                min: 0,
+                                max: 100,
+                                step: 10,
+                                formatValue: (v) => `${v}%`,
+                                ariaValueText: (v) => `${v} percent traffic`,
+                                headerClassName: 'mb-1 flex items-center justify-between',
+                                labelClassName: 'font-medium text-slate-700 dark:text-slate-300',
+                                outputClassName: 'font-mono text-[11px] text-blue-700 dark:text-blue-400',
+                                inputClassName: 'w-full accent-blue-700 dark:accent-blue-500',
+                              }),
+                              h(Textarea, {
+                                label: 'Release note',
+                                value: noteSig,
+                                rows: 2,
+                                maxLength: 120,
+                                showCount: true,
+                                metaClassName: 'mb-1 flex items-center justify-between',
+                                labelClassName: 'font-medium text-slate-700 dark:text-slate-300',
+                                countClassName: 'font-mono text-[10px] text-slate-500 dark:text-slate-400',
+                                textareaClassName: 'w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100',
+                              }),
+                            ],
+                          }
+                        ),
+                        h(Separator, {
+                          orientation: 'horizontal',
+                          className: 'h-px w-full bg-slate-200 dark:bg-slate-800',
+                        }),
+                        h(
+                          Card,
+                          {
+                            as: 'section',
+                            ariaLabel: 'Release workflow controls',
+                            className: 'rounded-md border border-slate-200 bg-white p-2.5 text-xs dark:border-slate-800 dark:bg-slate-900',
+                            bodyClassName: 'space-y-2.5',
+                            children: [
+                              h(Stepper, {
+                                ariaLabel: 'Deployment pipeline steps',
+                                activeIndex: stepSig,
+                                allowClick: true,
+                                listClassName: 'flex flex-wrap items-center gap-1.5',
+                                stepClassName: 'rounded px-2 py-1 text-[11px] font-medium transition-colors',
+                                activeStepClassName: 'bg-blue-700 text-white dark:bg-blue-600 dark:text-white',
+                                completedStepClassName: 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300',
+                                upcomingStepClassName: 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300',
+                                steps: [
+                                  { id: 'build', label: 'Build' },
+                                  { id: 'verify', label: 'Verify' },
+                                  { id: 'ship', label: 'Ship' },
+                                ],
+                              }),
+                              h(
+                                'div',
+                                { className: 'grid grid-cols-1 gap-2.5 sm:grid-cols-2' },
+                                h(NumberInput, {
+                                  label: 'Replicas',
+                                  value: replicasSig,
+                                  min: 1,
+                                  max: 12,
+                                  step: 1,
+                                  labelClassName: 'mb-1 block font-medium text-slate-700 dark:text-slate-300',
+                                  controlClassName: 'inline-flex items-center rounded border border-slate-300 dark:border-slate-700',
+                                  buttonClassName: 'px-2 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800',
+                                  inputClassName: 'w-12 border-x border-slate-300 bg-white px-1.5 py-1 text-center text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100',
+                                }),
+                                h(TagInput, {
+                                  label: 'Labels',
+                                  tags: tagsSig,
+                                  maxTags: 5,
+                                  placeholder: 'Add tag...',
+                                  labelClassName: 'mb-1 block font-medium text-slate-700 dark:text-slate-300',
+                                  containerClassName: 'flex flex-wrap items-center gap-1 rounded border border-slate-300 bg-white px-1.5 py-1 dark:border-slate-700 dark:bg-slate-950',
+                                  tagClassName: 'inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-800 dark:bg-slate-800 dark:text-slate-100',
+                                  removeButtonClassName: 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white',
+                                  inputClassName: 'min-w-[64px] flex-1 bg-transparent text-xs text-slate-900 outline-none dark:text-slate-100',
+                                })
+                              ),
+                              h(
+                                Collapsible,
+                                {
+                                  open: advOpen,
+                                  triggerLabel: 'Advanced config',
+                                  triggerClassName: 'w-full rounded border border-slate-200 bg-slate-50 px-2 py-1 text-left text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300',
+                                  panelClassName: 'mt-1.5 rounded border border-slate-200 px-2 py-1.5 font-mono text-[11px] text-slate-700 dark:border-slate-800 dark:text-slate-300',
+                                },
+                                () => `step=${stepSig.get()} · replicas=${replicasSig.get()} · tags=${tagsSig.get().join(',') || 'none'}`
+                              ),
+                            ],
+                          }
+                        ),
+                        h(Separator, {
+                          orientation: 'horizontal',
+                          className: 'h-px w-full bg-slate-200 dark:bg-slate-800',
+                        }),
+                        h(
+                          Card,
+                          {
+                            as: 'section',
+                            ariaLabel: 'Interactive workspace utilities',
+                            className: 'rounded-md border border-slate-200 bg-white p-2.5 text-xs dark:border-slate-800 dark:bg-slate-900',
+                            bodyClassName: 'space-y-2.5',
+                            children: [
+                              h(
+                                'div',
+                                { className: 'flex flex-wrap items-center justify-between gap-2' },
+                                h(Rating, {
+                                  label: 'Release confidence rating',
+                                  value: ratingSig,
+                                  max: 5,
+                                  className: 'inline-flex items-center gap-0.5',
+                                  itemClassName: 'rounded px-1 py-0.5 text-sm leading-none transition-colors',
+                                  activeItemClassName: 'text-amber-500 dark:text-amber-400',
+                                  inactiveItemClassName: 'text-slate-300 dark:text-slate-600',
+                                }),
+                                h(CopyButton, {
+                                  value: () => `valdevra deploy --replicas=${replicasSig.get()} --rating=${ratingSig.get()}`,
+                                  label: 'Copy CLI',
+                                  copiedLabel: 'Copied CLI',
+                                  className: 'rounded border border-slate-300 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100',
+                                  copiedClassName: 'border-emerald-600 bg-emerald-50 text-emerald-800 dark:border-emerald-500 dark:bg-emerald-950/60 dark:text-emerald-300',
+                                })
+                              ),
+                              h(SplitPane, {
+                                orientation: 'horizontal',
+                                ratio: splitSig,
+                                minRatio: 30,
+                                maxRatio: 70,
+                                step: 5,
+                                ariaLabel: 'Resize command and preview panes',
+                                className: 'overflow-hidden rounded border border-slate-200 dark:border-slate-800',
+                                paneClassName: 'p-2',
+                                dividerClassName: 'w-1.5 shrink-0 cursor-col-resize bg-slate-200 hover:bg-blue-500 focus:bg-blue-600 focus:outline-none dark:bg-slate-700',
+                                primary: h(CommandList, {
+                                  label: 'Quick workspace commands',
+                                  placeholder: 'Filter commands...',
+                                  className: 'space-y-1.5',
+                                  inputClassName: 'w-full rounded border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100',
+                                  listClassName: 'space-y-0.5',
+                                  optionClassName: 'flex w-full items-center justify-between rounded px-2 py-1 text-left text-[11px] text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800',
+                                  activeOptionClassName: 'bg-blue-50 font-medium text-blue-800 dark:bg-blue-950/60 dark:text-blue-200',
+                                  shortcutClassName: 'font-mono text-[10px] text-slate-500 dark:text-slate-400',
+                                  emptyClassName: 'py-1.5 text-[11px] text-slate-500 dark:text-slate-400',
+                                  items: [
+                                    { id: 'build', label: 'Build packages', group: 'CLI', shortcut: '⌘B', keywords: ['compile', 'dist'] },
+                                    { id: 'doctor', label: 'Run doctor', group: 'Audit', shortcut: '⌘D', keywords: ['health', 'check'] },
+                                    { id: 'publish', label: 'Dry-run publish', group: 'Release', keywords: ['npm', 'pack'] },
+                                  ],
+                                  onSelect: (item) => cmdSelected.set(item.id),
+                                }),
+                                secondary: h(EmptyState, {
+                                  live: true,
+                                  headingTag: 'p',
+                                  title: 'Preview Pane',
+                                  description: 'Drag or use Arrow keys on the divider.',
+                                  className: 'flex h-full flex-col items-center justify-center rounded bg-slate-50 p-2 text-center dark:bg-slate-950',
+                                  titleClassName: 'text-[11px] font-semibold text-slate-800 dark:text-slate-200',
+                                  descriptionClassName: 'mt-0.5 text-[10px] text-slate-500 dark:text-slate-400',
+                                  actions: h(
+                                    'span',
+                                    { className: 'mt-1 inline-block font-mono text-[10px] text-blue-700 dark:text-blue-300' },
+                                    () => `split=${Math.round(splitSig.get())}% · cmd=${cmdSelected.get()}`
+                                  ),
+                                }),
+                              }),
+                            ],
+                          }
+                        ),
+                        h(Separator, {
+                          orientation: 'horizontal',
+                          className: 'h-px w-full bg-slate-200 dark:bg-slate-800',
+                        }),
+                        h(
+                          Card,
+                          {
+                            as: 'section',
+                            ariaLabel: 'Metrics, timeline, upload and password controls',
+                            className: 'rounded-md border border-slate-200 bg-white p-2.5 text-xs dark:border-slate-800 dark:bg-slate-900',
+                            bodyClassName: 'space-y-2.5',
+                            children: [
+                              h(
+                                'div',
+                                { className: 'flex flex-wrap items-center justify-between gap-2' },
+                                h(SegmentedControl, {
+                                  label: 'Telemetry window',
+                                  value: rangeSig,
+                                  options: [
+                                    { value: '24h', label: '24h' },
+                                    { value: '7d', label: '7d' },
+                                    { value: '30d', label: '30d' },
+                                  ],
+                                  className: 'inline-flex rounded border border-slate-300 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-950',
+                                  itemClassName: 'rounded px-2 py-0.5 text-[11px] font-medium transition-colors',
+                                  activeItemClassName: 'bg-white text-slate-900 shadow-xs dark:bg-slate-800 dark:text-slate-100',
+                                  inactiveItemClassName: 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200',
+                                }),
+                                h(StatCard, {
+                                  label: 'Edge cache hit rate',
+                                  value: () => (rangeSig.get() === '24h' ? '99.4%' : rangeSig.get() === '7d' ? '98.7%' : '97.9%'),
+                                  trend: 'up',
+                                  delta: '+0.6%',
+                                  className: 'flex min-w-[160px] flex-1 flex-col gap-0.5 rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 dark:border-slate-800 dark:bg-slate-950',
+                                  labelClassName: 'flex items-center justify-between text-[10px] font-medium text-slate-500 dark:text-slate-400',
+                                  valueClassName: 'font-mono text-sm font-semibold text-slate-900 dark:text-slate-100',
+                                  deltaClassName: 'text-[10px] font-medium text-emerald-700 dark:text-emerald-400',
+                                })
+                              ),
+                              h(
+                                'div',
+                                { className: 'grid grid-cols-1 gap-2 sm:grid-cols-2' },
+                                h(Timeline, {
+                                  ariaLabel: 'Release pipeline activity',
+                                  className: 'space-y-1.5 border-l border-slate-200 pl-3 dark:border-slate-700',
+                                  itemClassName: 'relative text-[11px]',
+                                  markerClassName: 'absolute -left-[15px] top-1 h-2 w-2 rounded-full bg-blue-600 dark:bg-blue-400',
+                                  titleClassName: 'font-medium text-slate-800 dark:text-slate-200',
+                                  timeClassName: 'block font-mono text-[10px] text-slate-500 dark:text-slate-400',
+                                  descriptionClassName: 'text-[10px] text-slate-600 dark:text-slate-400',
+                                  items: [
+                                    { id: 't1', title: 'Packages built', timestamp: '09:40 UTC', status: 'complete' },
+                                    { id: 't2', title: 'Chromium check', timestamp: '09:42 UTC', status: 'active', description: 'Desktop & mobile sweeps' },
+                                    { id: 't3', title: 'Publish release', status: 'pending' },
+                                  ],
+                                }),
+                                h(
+                                  'div',
+                                  { className: 'space-y-2' },
+                                  h(PasswordInput, {
+                                    id: 'uikit-token-pw',
+                                    label: 'Deploy token',
+                                    value: pwSig,
+                                    showStrength: true,
+                                    className: 'space-y-1',
+                                    labelClassName: 'block text-[11px] font-medium text-slate-700 dark:text-slate-300',
+                                    inputClassName: 'min-w-0 flex-1 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px] text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100',
+                                    toggleClassName: 'shrink-0 rounded border border-slate-300 bg-slate-50 px-2 py-1 text-[10px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200',
+                                    meterClassName: 'flex items-center gap-2 text-[10px] text-slate-600 dark:text-slate-400',
+                                    meterBarClassName: 'h-1.5 flex-1 overflow-hidden rounded bg-slate-200 dark:bg-slate-800 [&_div]:bg-emerald-600 dark:[&_div]:bg-emerald-500',
+                                  }),
+                                  h(FileDropzone, {
+                                    id: 'uikit-bundle-drop',
+                                    label: 'Select config bundle',
+                                    accept: '.json,.toml,application/json',
+                                    maxFiles: 2,
+                                    maxSizeBytes: 512_000,
+                                    hint: 'JSON or TOML up to 500 KB',
+                                    className: 'rounded border border-dashed border-slate-300 bg-slate-50 p-2 text-center dark:border-slate-700 dark:bg-slate-950',
+                                    activeClassName: 'border-blue-500 bg-blue-50/50 dark:bg-blue-950/30',
+                                    buttonClassName: 'rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100',
+                                    hintClassName: 'mt-1 text-[10px] text-slate-500 dark:text-slate-400',
+                                    statusClassName: 'mt-0.5 font-mono text-[10px] text-slate-600 dark:text-slate-300',
+                                    onFilesAccepted: (files) => uploadNote.set(`${files.length} accepted`),
+                                    onFilesRejected: (rej) => uploadNote.set(`${rej.length} rejected`),
+                                  })
+                                )
+                              ),
+                              h(
+                                'p',
+                                { className: 'font-mono text-[10px] text-slate-500 dark:text-slate-400' },
+                                () => `window=${rangeSig.get()} · upload=${uploadNote.get()}`
+                              ),
+                            ],
+                          }
+                        ),
+                        h(Separator, {
+                          orientation: 'horizontal',
+                          className: 'h-px w-full bg-slate-200 dark:bg-slate-800',
+                        }),
+                        h(
+                          Card,
+                          {
+                            as: 'section',
+                            ariaLabel: 'Code, banner, avatars, shortcuts and tree view',
+                            className: 'rounded-md border border-slate-200 bg-white p-2.5 text-xs dark:border-slate-800 dark:bg-slate-900',
+                            bodyClassName: 'space-y-2.5',
+                            children: [
+                              h(Banner, {
+                                tone: 'info',
+                                title: 'ADR-118 ready:',
+                                message: '67 native zero-dependency UI components available.',
+                                open: bannerOpen,
+                                dismissible: true,
+                                className: 'flex items-center justify-between gap-2 rounded border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-[11px] text-blue-900 dark:border-blue-900 dark:bg-blue-950/50 dark:text-blue-200',
+                                dismissClassName: 'rounded px-1.5 py-0.5 text-xs font-semibold hover:bg-blue-100 dark:hover:bg-blue-900',
+                              }),
+                              h(
+                                'div',
+                                { className: 'flex flex-wrap items-center justify-between gap-2' },
+                                h(AvatarGroup, {
+                                  label: 'Release maintainers',
+                                  max: 3,
+                                  className: 'gap-1',
+                                  avatarClassName: 'inline-flex h-6 w-6 items-center justify-center rounded-full border border-white bg-slate-800 text-[10px] font-semibold text-white dark:border-slate-900 dark:bg-slate-200 dark:text-slate-900',
+                                  overflowClassName: 'inline-flex h-6 items-center justify-center rounded-full bg-slate-200 px-1.5 text-[10px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300',
+                                  items: [
+                                    { name: 'Ada Lovelace', status: 'online' },
+                                    { name: 'Grace Hopper', status: 'online' },
+                                    { name: 'Alan Turing', status: 'away' },
+                                    { name: 'Linus Torvalds' },
+                                    { name: 'Margaret Hamilton' },
+                                  ],
+                                }),
+                                h(
+                                  'div',
+                                  { className: 'flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-400' },
+                                  'Quick jump:',
+                                  h(Kbd, {
+                                    keys: ['⌘', 'K'],
+                                    className: 'inline-flex items-center gap-0.5',
+                                    keyClassName: 'rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200',
+                                  })
+                                )
+                              ),
+                              h(
+                                'div',
+                                { className: 'grid grid-cols-1 gap-2 sm:grid-cols-2' },
+                                h(TreeView, {
+                                  ariaLabel: 'Package file tree',
+                                  selectedId: treeNodeSig,
+                                  defaultExpandedIds: ['core'],
+                                  className: 'rounded border border-slate-200 bg-slate-50 p-1.5 dark:border-slate-800 dark:bg-slate-950',
+                                  itemClassName: 'rounded px-1.5 py-1 text-[11px] text-slate-700 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800',
+                                  selectedItemClassName: 'bg-blue-100 font-medium text-blue-900 dark:bg-blue-950 dark:text-blue-200',
+                                  items: [
+                                    {
+                                      id: 'core',
+                                      label: '@valdevra/core',
+                                      children: [
+                                        { id: 'core/ui.ts', label: 'ui.ts' },
+                                        { id: 'core/view.ts', label: 'view.ts' },
+                                      ],
+                                    },
+                                    {
+                                      id: 'server',
+                                      label: '@valdevra/server',
+                                      children: [{ id: 'server/ssr.ts', label: 'ssr.ts' }],
+                                    },
+                                  ],
+                                }),
+                                h(CodeBlock, {
+                                  filename: 'app.ts',
+                                  language: 'ts',
+                                  showLineNumbers: true,
+                                  code: `import { TreeView, Kbd } from '@valdevra/core/ui';\nexport const ok = true;`,
+                                  className: 'overflow-hidden rounded border border-slate-200 bg-slate-950 text-[10px] text-slate-100 dark:border-slate-700',
+                                  headerClassName: 'border-b border-slate-800 px-2 py-1 text-slate-300',
+                                  metaClassName: 'font-mono text-[10px]',
+                                  copyButtonClassName: 'rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-200 hover:bg-slate-800',
+                                  preClassName: 'overflow-x-auto p-2 font-mono leading-relaxed',
+                                  lineNumberClassName: 'text-slate-500',
+                                })
+                              ),
+                              h(
+                                'p',
+                                { className: 'font-mono text-[10px] text-slate-500 dark:text-slate-400' },
+                                () => `tree=${treeNodeSig.get()} · banner=${bannerOpen.get() ? 'open' : 'dismissed'}`
+                              ),
+                            ],
+                          }
+                        ),
+                        h(Separator, {
+                          orientation: 'horizontal',
+                          className: 'h-px w-full bg-slate-200 dark:bg-slate-800',
+                        }),
+                        h(
+                          Card,
+                          {
+                            as: 'section',
+                            ariaLabel: 'Filters, swatches, metadata, meter and OTP input',
+                            className: 'rounded-md border border-slate-200 bg-white p-2.5 text-xs dark:border-slate-800 dark:bg-slate-900',
+                            bodyClassName: 'space-y-2.5',
+                            children: [
+                              h(
+                                'div',
+                                { className: 'flex flex-wrap items-center justify-between gap-2' },
+                                h(FilterChips, {
+                                  label: 'Runtime targets',
+                                  selected: chipSig,
+                                  options: [
+                                    { value: 'ssr', label: 'SSR' },
+                                    { value: 'edge', label: 'Edge' },
+                                    { value: 'isr', label: 'ISR' },
+                                    { value: 'rsc', label: 'RSC' },
+                                  ],
+                                  chipClassName: 'rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors',
+                                  activeChipClassName: 'border-blue-600 bg-blue-600 text-white dark:border-blue-500 dark:bg-blue-500',
+                                  inactiveChipClassName: 'border-slate-300 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300',
+                                }),
+                                h(ColorSwatchPicker, {
+                                  label: 'Accent color',
+                                  value: swatchSig,
+                                  swatchClassName: 'h-5 w-5 rounded-full border border-slate-300 transition-transform dark:border-slate-600',
+                                  activeSwatchClassName: 'ring-2 ring-slate-900 ring-offset-1 dark:ring-white dark:ring-offset-slate-900',
+                                  options: [
+                                    { value: '#2563eb', label: 'Blue' },
+                                    { value: '#059669', label: 'Emerald' },
+                                    { value: '#d97706', label: 'Amber' },
+                                    { value: '#e11d48', label: 'Rose' },
+                                  ],
+                                })
+                              ),
+                              h(MeterBar, {
+                                label: 'Browser ESM budget (@valdevra/core/ui)',
+                                value: 89.7,
+                                max: 90,
+                                unit: ' KB',
+                                className: 'space-y-1',
+                                labelClassName: 'text-[10px] font-medium text-slate-600 dark:text-slate-400',
+                                trackClassName: 'h-1.5 w-full overflow-hidden rounded bg-slate-200 dark:bg-slate-800',
+                                fillClassName: 'bg-blue-600 dark:bg-blue-400',
+                              }),
+                              h(
+                                'div',
+                                { className: 'grid grid-cols-1 gap-2 sm:grid-cols-2 sm:items-center' },
+                                h(DescriptionList, {
+                                  ariaLabel: 'Release summary',
+                                  columns: 2,
+                                  className: 'rounded border border-slate-200 bg-slate-50 p-2 dark:border-slate-800 dark:bg-slate-950',
+                                  termClassName: 'text-[10px] font-medium text-slate-500 dark:text-slate-400',
+                                  descriptionClassName: 'font-mono text-[11px] text-slate-900 dark:text-slate-100',
+                                  items: [
+                                    { term: 'Components', description: '67' },
+                                    { term: 'Accent', description: () => swatchSig.get() },
+                                  ],
+                                }),
+                                h(
+                                  'div',
+                                  { className: 'space-y-1' },
+                                  h(
+                                    'span',
+                                    { className: 'block text-[10px] font-medium text-slate-600 dark:text-slate-400' },
+                                    'MFA Verification Code'
+                                  ),
+                                  h(PinInput, {
+                                    label: 'Verification code',
+                                    length: 4,
+                                    value: pinSig,
+                                    slotClassName: 'h-8 w-8 rounded border border-slate-300 bg-white text-center font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100',
+                                  })
+                                )
+                              ),
+                              h(
+                                'p',
+                                { className: 'font-mono text-[10px] text-slate-500 dark:text-slate-400' },
+                                () => `chips=${chipSig.get().join(',') || 'none'} · pin=${pinSig.get() || 'empty'}`
+                              ),
+                            ],
+                          }
+                        ),
+                        h(Separator, {
+                          orientation: 'horizontal',
+                          className: 'h-px w-full bg-slate-200 dark:bg-slate-800',
+                        }),
+                        h(
+                          Card,
+                          {
+                            as: 'section',
+                            ariaLabel: 'Sparkline, inline alert, toggle, search and key-value editor',
+                            className: 'rounded-md border border-slate-200 bg-white p-2.5 text-xs dark:border-slate-800 dark:bg-slate-900',
+                            bodyClassName: 'space-y-2.5',
+                            children: [
+                              h(
+                                'div',
+                                { className: 'flex flex-wrap items-center justify-between gap-2' },
+                                h(Sparkline, {
+                                  label: 'Edge throughput trend',
+                                  values: sparkSig,
+                                  width: 168,
+                                  height: 36,
+                                  stroke: '#059669',
+                                  showArea: true,
+                                  className: 'rounded border border-slate-200 bg-slate-50 p-1 dark:border-slate-800 dark:bg-slate-950',
+                                }),
+                                h(
+                                  'div',
+                                  { className: 'flex items-center gap-1.5' },
+                                  h(ToggleButton, {
+                                    label: 'Watch mode',
+                                    pressedLabel: 'Watching',
+                                    unpressedLabel: 'Watch off',
+                                    pressed: watchSig,
+                                    className: 'rounded-md border px-2 py-1 text-[11px] font-medium transition-colors',
+                                    pressedClassName: 'border-emerald-600 bg-emerald-600 text-white dark:border-emerald-500 dark:bg-emerald-500',
+                                    unpressedClassName: 'border-slate-300 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300',
+                                  }),
+                                  h(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      className: 'rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800',
+                                      onClick: () => {
+                                        const curr = sparkSig.get();
+                                        const last = curr[curr.length - 1] ?? 30;
+                                        sparkSig.set([...curr.slice(-7), last >= 55 ? 24 : last + 7]);
+                                      },
+                                    },
+                                    'Sample +1'
+                                  )
+                                )
+                              ),
+                              h(InlineAlert, {
+                                tone: 'success',
+                                title: 'Healthy:',
+                                message: () =>
+                                  `67 native components ready · watch=${watchSig.get() ? 'on' : 'off'}`,
+                                className: 'rounded border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-200',
+                              }),
+                              h(SearchField, {
+                                label: 'Filter environment variables',
+                                placeholder: 'Search keys (Esc clears)...',
+                                value: searchSig,
+                                resultCount: () => {
+                                  const q = searchSig.get().trim().toLowerCase();
+                                  const rows = kvSig.get();
+                                  if (!q) return rows.length;
+                                  return rows.filter(
+                                    (r) =>
+                                      r.key.toLowerCase().includes(q) ||
+                                      r.value.toLowerCase().includes(q)
+                                  ).length;
+                                },
+                                inputClassName: 'rounded border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100',
+                                clearButtonClassName: 'rounded border border-slate-300 px-1.5 py-0.5 text-[11px] text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800',
+                                countClassName: 'font-mono text-[10px] text-slate-500 dark:text-slate-400',
+                              }),
+                              h(KeyValueEditor, {
+                                label: 'Runtime env',
+                                rows: kvSig,
+                                keyPlaceholder: 'ENV_KEY',
+                                valuePlaceholder: 'value',
+                                maxRows: 6,
+                                inputClassName: 'rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[10px] text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100',
+                                addButtonClassName: 'rounded border border-slate-300 bg-slate-50 px-2 py-1 text-[10px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800',
+                                removeButtonClassName: 'rounded border border-slate-300 px-1.5 py-0.5 text-[11px] text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800',
+                                warningClassName: 'text-[10px] font-medium text-amber-700 dark:text-amber-400',
+                              }),
+                            ],
+                          }
+                        ),
+                        h(Separator, {
+                          orientation: 'horizontal',
+                          className: 'h-px w-full bg-slate-200 dark:bg-slate-800',
+                        }),
+                        h(
+                          Card,
+                          {
+                            as: 'section',
+                            ariaLabel: 'Progress ring, multi-select, checklist, status dot and JSON viewer',
+                            className: 'rounded-md border border-slate-200 bg-white p-2.5 text-xs dark:border-slate-800 dark:bg-slate-900',
+                            bodyClassName: 'space-y-2.5',
+                            children: [
+                              h(
+                                'div',
+                                { className: 'flex flex-wrap items-center justify-between gap-2' },
+                                h(
+                                  'div',
+                                  { className: 'flex items-center gap-2.5' },
+                                  h(ProgressRing, {
+                                    label: 'Release checklist completion',
+                                    size: 44,
+                                    strokeWidth: 4,
+                                    color: '#10b981',
+                                    trackColor: '#64748b',
+                                    value: () => {
+                                      const list = checkSig.get();
+                                      if (list.length === 0) return 0;
+                                      return Math.round(
+                                        (list.filter((i) => i.checked).length / list.length) * 100
+                                      );
+                                    },
+                                    textClassName: 'text-slate-900 dark:text-slate-100',
+                                  }),
+                                  h(
+                                    'div',
+                                    { className: 'space-y-0.5' },
+                                    h(StatusDot, {
+                                      tone: 'online',
+                                      label: 'Edge runtime healthy',
+                                      labelClassName: 'text-[11px] font-medium text-slate-700 dark:text-slate-200',
+                                    }),
+                                    h(
+                                      'p',
+                                      { className: 'font-mono text-[10px] text-slate-500 dark:text-slate-400' },
+                                      () => `targets=${multiSig.get().join(',') || 'none'}`
+                                    )
+                                  )
+                                ),
+                                h(MultiSelect, {
+                                  label: 'Deploy regions',
+                                  selected: multiSig,
+                                  placeholder: 'Pick targets...',
+                                  options: [
+                                    { value: 'ssr', label: 'Node SSR' },
+                                    { value: 'edge', label: 'Edge Worker' },
+                                    { value: 'static', label: 'Static SSG' },
+                                    { value: 'isr', label: 'ISR Cache' },
+                                  ],
+                                  triggerClassName: 'rounded-md border border-slate-300 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800',
+                                  listboxClassName: 'w-40 rounded-md border border-slate-200 bg-white p-1 shadow-lg dark:border-slate-700 dark:bg-slate-900',
+                                  optionClassName: 'rounded px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800',
+                                  selectedOptionClassName: 'bg-blue-50 font-medium text-blue-700 dark:bg-blue-950 dark:text-blue-200',
+                                })
+                              ),
+                              h(Checklist, {
+                                label: 'Release gates',
+                                items: checkSig,
+                                className: 'rounded border border-slate-200 bg-slate-50 p-2 dark:border-slate-800 dark:bg-slate-950',
+                                headerClassName: 'text-[10px] font-medium text-slate-600 dark:text-slate-400',
+                                itemClassName: 'text-[11px] text-slate-800 dark:text-slate-200',
+                                checkedLabelClassName: 'text-slate-400 dark:text-slate-500',
+                              }),
+                              h(JsonViewer, {
+                                label: 'Release manifest',
+                                defaultOpen: false,
+                                data: () => ({
+                                  release: VALDEVRA_RELEASE,
+                                  components: 67,
+                                  targets: multiSig.get(),
+                                  done: checkSig.get().filter((i) => i.checked).length,
+                                }),
+                                className: 'overflow-hidden rounded border border-slate-200 bg-slate-950 text-[10px] text-slate-100 dark:border-slate-700',
+                                headerClassName: 'border-b border-slate-800 px-2 py-1 text-slate-200',
+                                buttonClassName: 'rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-200 hover:bg-slate-800',
+                                preClassName: 'p-2 font-mono leading-relaxed text-emerald-300',
+                              }),
+                            ],
+                          }
+                        ),
+                        h(Separator, {
+                          orientation: 'horizontal',
+                          className: 'h-px w-full bg-slate-200 dark:bg-slate-800',
+                        }),
+                        h(
+                          Card,
+                          {
+                            as: 'section',
+                            ariaLabel: 'Essential accessibility and modal utilities',
+                            className: 'rounded-md border border-slate-200 bg-white p-2.5 text-xs dark:border-slate-800 dark:bg-slate-900',
+                            bodyClassName: 'space-y-2.5',
+                            children: [
+                              h(
+                                'div',
+                                { className: 'flex flex-wrap items-center justify-between gap-2' },
+                                h(
+                                  'div',
+                                  { className: 'flex items-center gap-2' },
+                                  h(Spinner, {
+                                    label: 'Syncing deployment state',
+                                    size: 16,
+                                    color: '#2563eb',
+                                    className: 'shrink-0',
+                                  }),
+                                  h(
+                                    'span',
+                                    { className: 'text-[11px] font-medium text-slate-700 dark:text-slate-200' },
+                                    'Last deploy: ',
+                                    h(TimeAgo, {
+                                      value: sampleDeployMs,
+                                      className: 'font-mono text-slate-500 dark:text-slate-400',
+                                    })
+                                  )
+                                ),
+                                h(SkipLink, {
+                                  targetId: 'vwf-kit-scroll',
+                                  label: 'Jump to log',
+                                  className: 'rounded border border-slate-300 bg-slate-50 px-2 py-0.5 text-[10px] font-medium text-slate-700 hover:bg-slate-100 focus:ring-2 focus:ring-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200',
+                                })
+                              ),
+                              h(
+                                'div',
+                                { id: 'vwf-kit-scroll' },
+                                h(
+                                  ScrollArea,
+                                  {
+                                    label: 'Recent deploy events',
+                                    maxHeight: '84px',
+                                    className: 'rounded border border-slate-200 bg-slate-50 p-2 font-mono text-[10px] leading-relaxed text-slate-700 focus:ring-2 focus:ring-blue-500 focus:outline-none dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300',
+                                  },
+                                  h('p', null, '12:04:11 [edge] bundle verified (0 node:* leaks)'),
+                                  h('p', null, '12:04:14 [ssr] streaming shell flushed in 3.2ms'),
+                                  h('p', null, '12:04:18 [ui] 67 native components ready'),
+                                  h('p', null, '12:04:22 [a11y] WAI-ARIA 1.2 contract checks green'),
+                                  h('p', null, '12:04:29 [cache] warm snapshot committed')
+                                )
+                              ),
+                              h(
+                                'div',
+                                { className: 'flex flex-wrap items-center justify-between gap-2' },
+                                h(
+                                  'span',
+                                  {
+                                    role: 'status',
+                                    'aria-live': 'polite',
+                                    className: 'font-mono text-[10px] text-slate-600 dark:text-slate-400',
+                                  },
+                                  () => `action=${confirmStatus.get()}`
+                                ),
+                                h(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    className: 'rounded-md border border-rose-300 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-800 hover:bg-rose-100 dark:border-rose-900 dark:bg-rose-950/60 dark:text-rose-200 dark:hover:bg-rose-900/60',
+                                    onClick: () => confirmOpen.set(true),
+                                  },
+                                  'Rollback release...'
+                                )
+                              ),
+                              h(ConfirmDialog, {
+                                open: confirmOpen,
+                                title: 'Rollback Canary Release',
+                                description: 'Revert edge traffic back to the previous verified snapshot.',
+                                tone: 'danger',
+                                confirmLabel: 'Confirm rollback',
+                                cancelLabel: 'Keep canary',
+                                backdropClassName: 'fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/55 p-4',
+                                className: 'w-full max-w-sm rounded-xl border border-slate-200 bg-white p-5 text-slate-900 shadow-2xl dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100',
+                                headerClassName: 'flex items-start justify-between gap-3 border-b border-slate-200 pb-3 text-sm font-semibold dark:border-slate-800 [&>div>p]:mt-1 [&>div>p]:text-xs [&>div>p]:font-normal [&>div>p]:text-slate-600 dark:[&>div>p]:text-slate-400',
+                                bodyClassName: 'pt-2 text-xs text-slate-600 dark:text-slate-300',
+                                closeButtonClassName: 'rounded-md px-2 py-0.5 text-lg font-semibold text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:hover:bg-slate-800 dark:hover:text-slate-100',
+                                cancelClassName: 'rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700',
+                                confirmClassName: 'rounded-md bg-rose-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-800',
+                                onConfirm: () => {
+                                  confirmStatus.set('Rollback confirmed');
+                                  confirmOpen.set(false);
+                                },
+                                onCancel: () => {
+                                  confirmStatus.set('Cancelled');
+                                },
+                              }),
+                            ],
+                          }
+                        )
+                      );
+                    },
+                  },
+                ],
+              }),
+              h(Drawer, {
+                open: drawerOpen,
+                side: 'right',
+                title: 'Native Slide-Over Drawer',
+                description: 'Built directly on Dialog + Portal with full focus trap and Escape close.',
+                backdropClassName: 'fixed inset-0 z-[80] flex justify-end bg-slate-950/45',
+                className: 'flex h-full w-full max-w-xs flex-col border-l border-slate-200 bg-white p-5 text-slate-900 shadow-2xl dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100',
+                headerClassName: 'flex items-start justify-between gap-3 border-b border-slate-200 pb-3 dark:border-slate-800',
+                bodyClassName: 'pt-3 text-sm text-slate-600 dark:text-slate-300',
+                closeButtonClassName: 'rounded-md px-2 py-1 text-lg font-semibold text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:hover:bg-slate-800 dark:hover:text-slate-100',
+                children: h('p', null, 'Press Escape or click outside to close and restore focus to the trigger.'),
+              }),
+              h(Dialog, {
+                open: dialogOpen,
+                title: 'Native Valdevra Portal Dialog',
+                description: 'Rendered directly into document.body with focus wraparound and Escape close.',
+                backdropClassName: 'fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/55 p-4',
+                className: 'w-full max-w-md rounded-xl border border-slate-200 bg-white p-5 text-slate-900 shadow-2xl dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100',
+                headerClassName: 'flex items-start justify-between gap-3 border-b border-slate-200 pb-3 dark:border-slate-800',
+                bodyClassName: 'pt-3 text-sm text-slate-600 dark:text-slate-300',
+                closeButtonClassName: 'rounded-md px-2 py-1 text-lg font-semibold text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:hover:bg-slate-800 dark:hover:text-slate-100',
+                children: h(
+                  'div',
+                  { className: 'space-y-3' },
+                  h('p', null, 'Press Escape or click the close button to dismiss and restore focus to the trigger.'),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'rounded-md bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800',
+                      onClick: () => dialogOpen.set(false),
+                    },
+                    'Done'
+                  )
+                ),
+              })
+            ),
+          { name: 'ProKitDemo', island: true }
+        );
+        return h(ProKitDemo, null);
+      }
+
+      if (preset === 'diagnostics') {
+        const phase = signal<'idle' | 'active'>('idle');
+        const diagRev = signal(0);
+        diagHook.bump = () => diagRev.set((r) => r + 1);
+        const session = diagSessionRef.current!;
+        const DiagnosticsDemo = defineComponent(
+          () =>
+            h(
+              'div',
+              { className: 'space-y-3' },
+              h(
+                'div',
+                { className: 'flex flex-wrap items-center gap-2' },
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'rounded-md bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800',
+                    onClick: () => {
+                      const t0 = performance.now();
+                      void runViewTransition(() => {
+                        phase.set((p) => (p === 'idle' ? 'active' : 'idle'));
+                      }).finished.finally(() => {
+                        session.record({
+                          kind: 'update',
+                          component: 'DiagnosticsDemo',
+                          durationMs: Math.max(0.01, performance.now() - t0),
+                          detail: `phase=${phase.get()}`,
+                        });
+                        diagRev.set((r) => r + 1);
+                        setDiagnosticsSummary(JSON.stringify(session.getSummary(), null, 2));
+                      });
+                    },
+                  },
+                  'Run View Transition'
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'rounded-md border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200',
+                    onClick: () => {
+                      session.reset();
+                      diagRev.set((r) => r + 1);
+                      setDiagnosticsSummary(JSON.stringify(session.getSummary(), null, 2));
+                    },
+                  },
+                  'Reset Diagnostics'
+                )
+              ),
+              h(
+                'p',
+                { className: 'rounded-md border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200' },
+                () => {
+                  diagRev.get();
+                  return `Transition state: ${phase.get()} · recorded events in session: ${session.getSummary().totalEvents}`;
+                }
+              )
+            ),
+          { name: 'DiagnosticsDemo', island: true }
+        );
+        return h(DiagnosticsDemo, null);
       }
 
       const ContextProviderDemo = defineComponent(
@@ -2141,19 +3687,50 @@ export function NativeViewWorkbench() {
       return h(ContextProviderDemo, null);
     };
 
+    const t0 = performance.now();
     const tree = buildTree();
     const ssr = renderViewToString(tree);
     setSsrPreview(ssr.html);
 
     const handle = mountView(host as any, tree);
-    setDomStats(handle.getStats());
+    const session = diagSessionRef.current!;
+    session.record({
+      kind: 'mount',
+      component: preset,
+      durationMs: Math.max(0.01, performance.now() - t0),
+    });
+    diagHook.bump?.();
+    const treeReport = inspectRenderTree(tree);
+    const a11yReport = auditRenderTreeA11y(tree);
+    const headHintSample = renderResourceHintTags(
+      [
+        { rel: 'preload', href: '/assets/app.js', as: 'script' },
+        { rel: 'preload', href: '/assets/app.js', as: 'script' },
+        { rel: 'preload', href: 'javascript:alert(1)', as: 'script' },
+        { rel: 'stylesheet', href: '/assets/app.css', integrity: 'sha384-abc123==' },
+      ],
+      { nonce: 'demo-nonce' }
+    );
+    setDiagnosticsSummary(
+      JSON.stringify({ tree: treeReport, a11y: a11yReport, resourceHints: headHintSample, session: session.getSummary() }, null, 2)
+    );
 
-    const timer = window.setInterval(() => {
-      setDomStats(handle.getStats());
-    }, 120);
+    let lastKey = '';
+    const syncStats = () => {
+      const next = handle.getStats();
+      const key = `${next.nodesCreated}|${next.nodesAdopted}|${next.nodesReused}|${next.nodesMoved}|${next.nodesRemoved}|${next.reactiveUpdates}|${next.activeDisposers}|${next.errorsRecovered}|${next.hydrationMismatches}`;
+      if (key !== lastKey) {
+        lastKey = key;
+        setDomStats(next);
+      }
+    };
+    syncStats();
+
+    const timer = window.setInterval(syncStats, 150);
 
     return () => {
       window.clearInterval(timer);
+      for (const cleanup of extraCleanups) cleanup();
       handle.unmount();
     };
   }, [preset]);
@@ -2181,15 +3758,19 @@ export function NativeViewWorkbench() {
       <div className="flex flex-wrap gap-2">
         {(
           [
-            ['counter', 'Counter Island (O(1))'],
+            ['counter', 'Counter Island'],
             ['list', 'Keyed List (<For>)'],
-            ['boundary', 'ErrorBoundary Recovery'],
+            ['boundary', 'ErrorBoundary'],
             ['context', 'Context & Show'],
+            ['svg-virtual', 'SVG & Virtual'],
+            ['pro-components', 'Pro Components'],
+            ['diagnostics', 'Diagnostics'],
           ] as Array<[NativePresetId, string]>
         ).map(([id, label]) => (
           <button
             key={id}
             type="button"
+            aria-pressed={preset === id}
             onClick={() => setPreset(id)}
             className={`whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium ${
               preset === id
@@ -2204,12 +3785,12 @@ export function NativeViewWorkbench() {
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <div className="space-y-3 rounded-lg border border-slate-200 p-4 dark:border-slate-800">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+          <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+            <span className="whitespace-nowrap text-xs font-semibold text-slate-700 dark:text-slate-300">
               Live Native DOM Mount (mountView)
             </span>
-            <span className="font-mono text-xs tabular-nums text-slate-500">
-              nodes={domStats.nodesCreated} · updates={domStats.reactiveUpdates}
+            <span className="whitespace-nowrap font-mono text-xs tabular-nums text-slate-500">
+              nodes={domStats.nodesCreated} · reused={domStats.nodesReused} · updates={domStats.reactiveUpdates}
             </span>
           </div>
           <div
@@ -2227,13 +3808,15 @@ export function NativeViewWorkbench() {
           </div>
         </div>
 
-        <div className="min-w-0 space-y-1.5">
-          <span className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
-            Live Node Server SSR (GET /api/valdevra/native-view)
-          </span>
-          <pre className="h-[268px] overflow-auto whitespace-pre-wrap break-words rounded-lg border border-slate-200 bg-slate-950 p-3 font-mono text-xs text-slate-100 dark:border-slate-800">
-            <code>{serverSnapshot || 'Fetching /api/valdevra/native-view...'}</code>
-          </pre>
+        <div className="min-w-0 space-y-3">
+          <div className="space-y-1.5">
+            <span className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+              {preset === 'diagnostics' ? 'Tree Inspector & Diagnostics Session' : 'Live Node Server SSR (GET /api/valdevra/native-view)'}
+            </span>
+            <pre className="h-[268px] overflow-auto whitespace-pre-wrap break-words rounded-lg border border-slate-200 bg-slate-950 p-3 font-mono text-xs text-slate-100 dark:border-slate-800">
+              <code>{preset === 'diagnostics' ? (diagnosticsSummary || 'Collecting diagnostics...') : (serverSnapshot || 'Fetching /api/valdevra/native-view...')}</code>
+            </pre>
+          </div>
         </div>
       </div>
     </div>
@@ -2578,13 +4161,13 @@ export function LayoutsSsgWorkbench() {
               />
 
               <div className="overflow-x-auto rounded-md border border-slate-200 dark:border-slate-800">
-                <table className="w-full text-left text-xs">
+                <table aria-label="Compiled file-based routes" className="w-full text-left text-xs">
                   <thead>
                     <tr className="border-b border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
-                      <th className="px-3 py-2 whitespace-nowrap">Public Path</th>
-                      <th className="px-3 py-2 whitespace-nowrap">Groups</th>
-                      <th className="px-3 py-2 whitespace-nowrap">Kind</th>
-                      <th className="px-3 py-2 text-right whitespace-nowrap">Score</th>
+                      <th scope="col" className="px-3 py-2 whitespace-nowrap">Public Path</th>
+                      <th scope="col" className="px-3 py-2 whitespace-nowrap">Groups</th>
+                      <th scope="col" className="px-3 py-2 whitespace-nowrap">Kind</th>
+                      <th scope="col" className="px-3 py-2 text-right whitespace-nowrap">Score</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -2742,26 +4325,26 @@ export function LayoutsSsgWorkbench() {
           )}
 
           {isrPayload && (
-            <div className="grid grid-cols-2 divide-x divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white sm:grid-cols-4 sm:divide-y-0 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900">
-              <div className="p-4">
+            <div className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-slate-200 bg-slate-200 sm:grid-cols-4 dark:border-slate-800 dark:bg-slate-800">
+              <div className="bg-white p-3.5 sm:p-4 dark:bg-slate-900">
                 <p className="text-xs text-slate-500">X-Valdevra-Cache</p>
                 <p className="mt-1 font-mono text-lg font-bold text-slate-950 dark:text-slate-50">
                   {isrPayload.cacheStatus}
                 </p>
               </div>
-              <div className="p-4">
+              <div className="bg-white p-3.5 sm:p-4 dark:bg-slate-900">
                 <p className="text-xs text-slate-500">Generation Count</p>
                 <p className="mt-1 font-mono text-lg font-bold tabular-nums text-slate-950 dark:text-slate-50">
                   #{isrPayload.generationCount}
                 </p>
               </div>
-              <div className="p-4">
+              <div className="bg-white p-3.5 sm:p-4 dark:bg-slate-900">
                 <p className="text-xs text-slate-500">Cache Hits / Misses</p>
                 <p className="mt-1 font-mono text-lg font-bold tabular-nums text-slate-950 dark:text-slate-50">
                   {isrPayload.stats.hits} / {isrPayload.stats.misses}
                 </p>
               </div>
-              <div className="p-4">
+              <div className="bg-white p-3.5 sm:p-4 dark:bg-slate-900">
                 <p className="text-xs text-slate-500">Revalidations</p>
                 <p className="mt-1 font-mono text-lg font-bold tabular-nums text-slate-950 dark:text-slate-50">
                   {isrPayload.stats.onDemandInvalidations}
@@ -2776,13 +4359,13 @@ export function LayoutsSsgWorkbench() {
                 Static Build Manifest ({(isrPayload?.manifest ?? localBuildManifest)?.totalPages ?? 0} prerendered pages)
               </span>
               <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
-                <table className="w-full text-left text-xs">
+                <table aria-label="Static build manifest" className="w-full text-left text-xs">
                   <thead>
                     <tr className="border-b border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
-                      <th className="px-3 py-2 whitespace-nowrap">Path</th>
-                      <th className="px-3 py-2 whitespace-nowrap">Mode</th>
-                      <th className="px-3 py-2 whitespace-nowrap">ETag</th>
-                      <th className="px-3 py-2 text-right whitespace-nowrap">Bytes</th>
+                      <th scope="col" className="px-3 py-2 whitespace-nowrap">Path</th>
+                      <th scope="col" className="px-3 py-2 whitespace-nowrap">Mode</th>
+                      <th scope="col" className="px-3 py-2 whitespace-nowrap">ETag</th>
+                      <th scope="col" className="px-3 py-2 text-right whitespace-nowrap">Bytes</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -2829,21 +4412,39 @@ interface OnboardingFormValues extends Record<string, unknown> {
   team: OnboardingMember[];
 }
 
-const ONBOARDING_CLIENT_SCHEMA = v.object({
-  workspaceName: v.string().trim().min(3).max(48),
-  ownerEmail: v.string().trim().email(),
-  target: v.enum(['edge', 'node', 'static']),
-  replicas: v.number().int().min(1).max(32),
-});
+const ONBOARDING_CLIENT_SCHEMA = v
+  .object({
+    workspaceName: v.string().trim().min(3).max(48),
+    ownerEmail: v.string().trim().email(),
+    target: v.enum(['edge', 'node', 'static']),
+    replicas: v.number().int().min(1).max(32),
+    team: v
+      .array(
+        v.object({
+          email: v.string().trim().email('Valid member email required.'),
+          role: v.enum(['owner', 'developer', 'viewer']),
+        })
+      )
+      .min(1, 'At least one collaborator is required.'),
+  })
+  .superRefine((values, ctx) => {
+    if (values.target === 'static' && values.replicas > 2) {
+      ctx.addIssue({
+        path: 'replicas',
+        code: 'static_replica_limit',
+        message: 'Static CDN deployments allow at most 2 edge PoP replicas.',
+      });
+    }
+  });
 
 const INITIAL_COMPILER_MODULES: ProjectModuleInput[] = [
   {
     file: 'src/main.ts',
-    source: `import { WorkspaceView } from './View';\nexport const ttlMs = 1000 * 60;\nexport function boot() {\n  if (import.meta.env.SSR) {\n    return 'ssr-mode';\n  }\n  return [WorkspaceView, () => import('./ChartIsland')];\n}`,
+    source: `import { WorkspaceView } from './View';\nimport './styles/workspace.css';\nexport const ttlMs = 1000 * 60;\nexport function boot() {\n  const mode = process.env.NODE_ENV;\n  if (import.meta.env.SSR) {\n    return 'ssr-mode';\n  }\n  return [mode, WorkspaceView, () => import('./ChartIsland'), () => import('./LogsPanel')];\n}`,
   },
   {
     file: 'src/View.tsx',
-    source: `import { h, signal } from '@valdevra/core';\nconst status = signal('Nominal');\nexport function WorkspaceView() {\n  return <vwf-template><section className="panel"><h2>Valdevra Workspace</h2><span>{status()}</span></section></vwf-template>;\n}`,
+    source: `import { h, signal } from '@valdevra/core';\nconst status = signal('Nominal');\n// ignore dynamic import("./not-real")\nexport function WorkspaceView() {\n  return <vwf-template><section className="panel"><h2>Valdevra Workspace</h2><span>{status()}</span></section></vwf-template>;\n}`,
   },
   {
     file: 'src/actions.ts',
@@ -2851,7 +4452,15 @@ const INITIAL_COMPILER_MODULES: ProjectModuleInput[] = [
   },
   {
     file: 'src/ChartIsland.tsx',
-    source: `import { defineComponent, h } from '@valdevra/core';\nexport const ChartIsland = defineComponent(() => h('div', { className: 'chart' }, 'Edge Latency Histogram'), { name: 'ChartIsland', island: true });`,
+    source: `import { defineComponent, h } from '@valdevra/core';\nimport { formatMetric } from './sharedFormat';\nexport const ChartIsland = defineComponent(() => h('div', { className: 'chart' }, formatMetric(42)), { name: 'ChartIsland', island: true });`,
+  },
+  {
+    file: 'src/LogsPanel.tsx',
+    source: `import { h } from '@valdevra/core';\nimport { formatMetric } from './sharedFormat';\nexport function LogsPanel() {\n  return h('pre', null, formatMetric(99));\n}`,
+  },
+  {
+    file: 'src/sharedFormat.ts',
+    source: `export function formatMetric(ms: number) { return ms + 'ms'; }\nexport const unusedFormatFlag = 'dead-export';`,
   },
   {
     file: 'src/unusedHelper.ts',
@@ -2862,13 +4471,17 @@ const INITIAL_COMPILER_MODULES: ProjectModuleInput[] = [
 export function FormsCompilerWorkbench() {
   const [activeTab, setActiveTab] = useState<'forms' | 'compiler'>('forms');
 
-  const formRef = useRef<ValdevraForm<OnboardingFormValues, Record<string, unknown>> | null>(null);
-  if (!formRef.current) {
-    formRef.current = createForm<OnboardingFormValues, Record<string, unknown>>({
+  const formSnap = useForm<OnboardingFormValues, Record<string, unknown>>(
+    {
       id: 'onboarding-studio',
       action: '/api/valdevra/forms/submit',
       method: 'POST',
       schema: ONBOARDING_CLIENT_SCHEMA,
+      persistDraft: {
+        key: 'vwf:studio:onboarding-draft',
+        debounceMs: 250,
+        exclude: ['attachments'],
+      },
       initialValues: {
         workspaceName: 'acme-edge',
         ownerEmail: 'ops@valdevra.dev',
@@ -2878,20 +4491,6 @@ export function FormsCompilerWorkbench() {
           { email: 'lead@valdevra.dev', role: 'owner' },
           { email: 'sre@valdevra.dev', role: 'developer' },
         ],
-      },
-      validate: (values) => {
-        const errs: Record<string, string | undefined> = {};
-        if (values.target === 'static' && Number(values.replicas) > 2) {
-          errs.replicas = 'Static CDN deployments allow at most 2 edge PoP replicas.';
-        }
-        if (Array.isArray(values.team)) {
-          values.team.forEach((m, idx) => {
-            if (!m?.email || !String(m.email).includes('@')) {
-              errs[`team.${idx}.email`] = 'Valid member email required.';
-            }
-          });
-        }
-        return errs;
       },
       asyncValidators: {
         workspaceName: {
@@ -2912,6 +4511,7 @@ export function FormsCompilerWorkbench() {
         const res = await fetch('/api/valdevra/forms/submit', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
+          signal: ctx.signal,
           body: JSON.stringify({
             ...values,
             attachments,
@@ -2935,21 +4535,13 @@ export function FormsCompilerWorkbench() {
         }
         return json;
       },
-    });
-  }
-
-  const form = formRef.current;
-  const [formSnap, setFormSnap] = useState<FormSnapshot<OnboardingFormValues, Record<string, unknown>>>(() =>
-    form.snapshot()
+    },
+    { destroyOnUnmount: false }
   );
-  const [serverReceipt, setServerReceipt] = useState<string>('Not submitted to Node server yet.');
 
-  useEffect(() => {
-    const unsub = form.subscribe((snap) => setFormSnap(snap));
-    return () => {
-      unsub();
-    };
-  }, [form]);
+  const form = formSnap.form;
+  const teamArray = useFieldArray<OnboardingFormValues, OnboardingMember>(form, 'team');
+  const [serverReceipt, setServerReceipt] = useState<string>('Not submitted to Node server yet.');
 
   const workspaceField = form.register('workspaceName', { required: true });
   const ownerEmailField = form.register('ownerEmail', { required: true });
@@ -2965,7 +4557,6 @@ export function FormsCompilerWorkbench() {
       maxFiles: 5,
     },
   });
-  const teamArray = form.fieldArray<OnboardingMember>('team');
   const teamEntries = formSnap.values.team ?? [];
   const attachedFiles = formSnap.files.attachments ?? [];
 
@@ -2982,14 +4573,18 @@ export function FormsCompilerWorkbench() {
 
   const [compilerTarget, setCompilerTarget] = useState<CompilerTarget>('client');
   const [minifyOutput, setMinifyOutput] = useState(false);
+  const [splitSharedChunks, setSplitSharedChunks] = useState(true);
+  const [treeShakeExports, setTreeShakeExports] = useState(true);
+  const [defineNodeEnv, setDefineNodeEnv] = useState<'production' | 'development'>('production');
   const [modules, setModules] = useState<ProjectModuleInput[]>(INITIAL_COMPILER_MODULES);
-  const [selectedFile, setSelectedFile] = useState<string>('src/View.tsx');
+  const [selectedFile, setSelectedFile] = useState<string>('src/main.ts');
   const [sourceCompileResult, setSourceCompileResult] = useState<CompileSourceResult>(() =>
     compileValdevraSource({
-      file: INITIAL_COMPILER_MODULES[1].file,
-      source: INITIAL_COMPILER_MODULES[1].source,
+      file: INITIAL_COMPILER_MODULES[0].file,
+      source: INITIAL_COMPILER_MODULES[0].source,
       target: 'client',
       minify: false,
+      define: { 'process.env.NODE_ENV': 'production' },
     })
   );
   const [projectCompileResult, setProjectCompileResult] = useState<CompileProjectResult>(() =>
@@ -2998,6 +4593,9 @@ export function FormsCompilerWorkbench() {
       modules: INITIAL_COMPILER_MODULES,
       target: 'client',
       minify: false,
+      splitSharedChunks: true,
+      treeShakeExports: true,
+      define: { 'process.env.NODE_ENV': 'production' },
     })
   );
   const [compileSourceOrigin, setCompileSourceOrigin] = useState<'local' | 'server'>('local');
@@ -3011,13 +4609,21 @@ export function FormsCompilerWorkbench() {
     );
   }
 
-  async function runCompilerPipeline(nextTarget = compilerTarget, nextMinify = minifyOutput) {
+  async function runCompilerPipeline(
+    nextTarget = compilerTarget,
+    nextMinify = minifyOutput,
+    nextSplitShared = splitSharedChunks,
+    nextTreeShake = treeShakeExports,
+    nextNodeEnv = defineNodeEnv
+  ) {
     setCompiling(true);
+    const defineMap = { 'process.env.NODE_ENV': nextNodeEnv };
     const localSingle = compileValdevraSource({
       file: activeModule.file,
       source: activeModule.source,
       target: nextTarget,
       minify: nextMinify,
+      define: defineMap,
     });
     setSourceCompileResult(localSingle);
 
@@ -3032,6 +4638,9 @@ export function FormsCompilerWorkbench() {
           target: nextTarget,
           minify: nextMinify,
           sourceMaps: true,
+          splitSharedChunks: nextSplitShared,
+          treeShakeExports: nextTreeShake,
+          define: defineMap,
         }),
       });
       if (res.ok) {
@@ -3064,6 +4673,9 @@ export function FormsCompilerWorkbench() {
         modules,
         target: nextTarget,
         minify: nextMinify,
+        splitSharedChunks: nextSplitShared,
+        treeShakeExports: nextTreeShake,
+        define: defineMap,
       })
     );
     setCompileSourceOrigin('local');
@@ -3078,7 +4690,7 @@ export function FormsCompilerWorkbench() {
             Reactive Form Engine &amp; Standalone Compiler
           </h3>
           <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
-            Signal-backed forms with async AbortController validation, field arrays, and native template/server-strip compilation.
+            Signal-backed forms with superRefine combinators, async AbortController validation, field arrays, FormData parity, and native compiler transforms.
           </p>
         </div>
 
@@ -3110,8 +4722,8 @@ export function FormsCompilerWorkbench() {
 
       {activeTab === 'forms' ? (
         <div className="space-y-6">
-          <div className="grid grid-cols-2 divide-x divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white sm:grid-cols-4 sm:divide-y-0 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900">
-            <div className="p-4">
+          <div className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-slate-200 bg-slate-200 sm:grid-cols-4 dark:border-slate-800 dark:bg-slate-800">
+            <div className="bg-white p-3.5 sm:p-4 dark:bg-slate-900">
               <p className="text-xs text-slate-500">Validation Status</p>
               <p
                 className={`mt-1 font-mono text-base font-bold ${
@@ -3123,19 +4735,19 @@ export function FormsCompilerWorkbench() {
                 {formSnap.isValidating ? 'VALIDATING' : formSnap.isValid ? 'VALID' : 'INVALID'}
               </p>
             </div>
-            <div className="p-4">
+            <div className="bg-white p-3.5 sm:p-4 dark:bg-slate-900">
               <p className="text-xs text-slate-500">Dirty State</p>
               <p className="mt-1 font-mono text-base font-bold text-slate-950 dark:text-slate-50">
                 {formSnap.isDirty ? 'MODIFIED' : 'PRISTINE'}
               </p>
             </div>
-            <div className="p-4">
+            <div className="bg-white p-3.5 sm:p-4 dark:bg-slate-900">
               <p className="text-xs text-slate-500">Collaborators</p>
               <p className="mt-1 font-mono text-base font-bold tabular-nums text-slate-950 dark:text-slate-50">
-                {teamEntries.length} members
+                {teamArray.length} members
               </p>
             </div>
-            <div className="p-4">
+            <div className="bg-white p-3.5 sm:p-4 dark:bg-slate-900">
               <p className="text-xs text-slate-500">Submit Count</p>
               <p className="mt-1 font-mono text-base font-bold tabular-nums text-slate-950 dark:text-slate-50">
                 #{formSnap.submitCount}
@@ -3213,20 +4825,25 @@ export function FormsCompilerWorkbench() {
                 <div>
                   <label
                     htmlFor={targetField.id}
-                    className="text-xs font-semibold text-slate-800 dark:text-slate-200"
+                    className="mb-1 block text-xs font-semibold text-slate-800 dark:text-slate-200"
                   >
                     Runtime Target
                   </label>
-                  <select
-                    {...targetField.getA11yProps()}
+                  <SelectSheet
+                    id={targetField.id}
+                    ariaInvalid={targetField.getA11yProps()['aria-invalid']}
+                    ariaDescribedBy={targetField.getA11yProps()['aria-describedby']}
+                    title="Runtime Target"
                     value={formSnap.values.target}
-                    onChange={(e) => targetField.onChange(e)}
-                    className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                  >
-                    <option value="edge">edge</option>
-                    <option value="node">node</option>
-                    <option value="static">static (max 2 replicas)</option>
-                  </select>
+                    mono
+                    size="compact"
+                    options={[
+                      { value: 'edge', label: 'edge', description: 'Global edge worker pool' },
+                      { value: 'node', label: 'node', description: 'Standard Node.js runtime' },
+                      { value: 'static', label: 'static', description: 'Static output (max 2 replicas)' },
+                    ]}
+                    onChange={(next) => form.setValue('target', next as 'edge' | 'node' | 'static')}
+                  />
                 </div>
 
                 <div>
@@ -3260,9 +4877,21 @@ export function FormsCompilerWorkbench() {
               <div className="space-y-2 border-t border-slate-200 pt-3 dark:border-slate-800">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                    Field Array: Collaborators ({teamEntries.length})
+                    Field Array: Collaborators ({teamArray.length})
                   </span>
                   <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        teamArray.prepend({
+                          email: `lead${teamEntries.length + 1}@valdevra.dev`,
+                          role: 'owner',
+                        })
+                      }
+                      className="whitespace-nowrap shrink-0 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                    >
+                      Prepend Member
+                    </button>
                     <button
                       type="button"
                       onClick={() =>
@@ -3286,10 +4915,16 @@ export function FormsCompilerWorkbench() {
                   </div>
                 </div>
 
+                {formSnap.fieldErrors.team && (
+                  <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+                    {formSnap.fieldErrors.team}
+                  </p>
+                )}
+
                 <div className="space-y-2">
-                  {teamArray.fields.get().map((item) => {
-                    const emailPath = `team.${item.index}.email`;
-                    const errMsg = formSnap.fieldErrors[emailPath];
+                  {teamArray.fields.map((item) => {
+                    const emailPath = `${item.path}.email`;
+                    const errMsg = form.getError(emailPath);
                     return (
                       <div
                         key={item.key}
@@ -3303,27 +4938,32 @@ export function FormsCompilerWorkbench() {
                           aria-label={`Collaborator ${item.index + 1} email`}
                           value={item.value.email}
                           onChange={(e) => form.setValue(emailPath, e.target.value)}
-                          className="min-w-[180px] flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                          className="min-h-[40px] min-w-0 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1 font-mono text-base text-slate-900 sm:min-h-0 sm:min-w-[180px] sm:w-auto sm:flex-1 sm:text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                         />
-                        <select
-                          aria-label={`Collaborator ${item.index + 1} role`}
-                          value={item.value.role}
-                          onChange={(e) => form.setValue(`team.${item.index}.role`, e.target.value)}
-                          className="rounded-md border border-slate-300 bg-white px-2 py-1 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                        >
-                          <option value="owner">owner</option>
-                          <option value="developer">developer</option>
-                          <option value="viewer">viewer</option>
-                        </select>
+                        <div className="w-full sm:w-32">
+                          <SelectSheet
+                            ariaLabel={`Collaborator ${item.index + 1} role`}
+                            title="Collaborator Role"
+                            value={item.value.role}
+                            mono
+                            size="compact"
+                            options={[
+                              { value: 'owner', label: 'owner', description: 'Full workspace control' },
+                              { value: 'developer', label: 'developer', description: 'Edit & deploy access' },
+                              { value: 'viewer', label: 'viewer', description: 'Read-only access' },
+                            ]}
+                            onChange={(next) => form.setValue(`${item.path}.role`, next)}
+                          />
+                        </div>
                         <button
                           type="button"
                           onClick={() => teamArray.remove(item.index)}
-                          className="whitespace-nowrap shrink-0 rounded-md border border-slate-300 px-2 py-1 text-xs font-medium text-red-700 hover:bg-red-50 dark:border-slate-700 dark:text-red-400"
+                          className="min-h-[40px] whitespace-nowrap shrink-0 rounded-md border border-slate-300 px-3 py-1 text-xs font-medium text-red-700 hover:bg-red-50 sm:min-h-0 sm:px-2 dark:border-slate-700 dark:text-red-400"
                         >
                           Remove
                         </button>
                         {errMsg && (
-                          <p className="w-full text-xs text-red-600 dark:text-red-400">{errMsg}</p>
+                          <p role="alert" className="w-full text-xs text-red-600 dark:text-red-400">{errMsg}</p>
                         )}
                       </div>
                     );
@@ -3397,7 +5037,7 @@ export function FormsCompilerWorkbench() {
                 )}
               </div>
 
-              <div className="flex flex-wrap items-center gap-3 border-t border-slate-200 pt-3 dark:border-slate-800">
+              <div className="flex flex-wrap items-center gap-2 border-t border-slate-200 pt-3 dark:border-slate-800">
                 <button
                   type="submit"
                   disabled={formSnap.isSubmitting}
@@ -3415,6 +5055,27 @@ export function FormsCompilerWorkbench() {
                 <button
                   type="button"
                   onClick={() => {
+                    form.saveDraft();
+                    setServerReceipt('Saved form draft to browser storage.');
+                  }}
+                  className="whitespace-nowrap shrink-0 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                >
+                  Save Draft
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const ok = form.restoreDraft();
+                    setServerReceipt(ok ? 'Restored saved form draft.' : 'No saved draft found.');
+                  }}
+                  className="whitespace-nowrap shrink-0 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                >
+                  Restore Draft
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    form.clearDraft();
                     form.reset();
                     setServerReceipt('Form reset to initial baseline.');
                   }}
@@ -3438,6 +5099,7 @@ export function FormsCompilerWorkbench() {
                         isValid: formSnap.isValid,
                         isDirty: formSnap.isDirty,
                         isValidating: formSnap.isValidating,
+                        isSubmitted: formSnap.isSubmitted,
                         fieldErrors: formSnap.fieldErrors,
                         a11yWorkspace: workspaceField.getA11yProps(),
                         values: formSnap.values,
@@ -3453,7 +5115,7 @@ export function FormsCompilerWorkbench() {
           </div>
         </div>
       ) : (
-        <div className="space-y-6">
+        <div className="min-w-0 space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-950">
             <div className="flex flex-wrap items-center gap-2">
               {(['client', 'server', 'edge'] as const).map((t) => (
@@ -3462,7 +5124,7 @@ export function FormsCompilerWorkbench() {
                   type="button"
                   onClick={() => {
                     setCompilerTarget(t);
-                    void runCompilerPipeline(t, minifyOutput);
+                    void runCompilerPipeline(t, minifyOutput, splitSharedChunks, treeShakeExports, defineNodeEnv);
                   }}
                   className={`whitespace-nowrap shrink-0 rounded-md px-3 py-1 font-mono text-xs uppercase ${
                     compilerTarget === t
@@ -3478,7 +5140,7 @@ export function FormsCompilerWorkbench() {
                 onClick={() => {
                   const next = !minifyOutput;
                   setMinifyOutput(next);
-                  void runCompilerPipeline(compilerTarget, next);
+                  void runCompilerPipeline(compilerTarget, next, splitSharedChunks, treeShakeExports, defineNodeEnv);
                 }}
                 className={`whitespace-nowrap shrink-0 rounded-md px-3 py-1 font-mono text-xs ${
                   minifyOutput
@@ -3487,6 +5149,47 @@ export function FormsCompilerWorkbench() {
                 }`}
               >
                 Minify: {minifyOutput ? 'ON' : 'OFF'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !splitSharedChunks;
+                  setSplitSharedChunks(next);
+                  void runCompilerPipeline(compilerTarget, minifyOutput, next, treeShakeExports, defineNodeEnv);
+                }}
+                className={`whitespace-nowrap shrink-0 rounded-md px-3 py-1 font-mono text-xs ${
+                  splitSharedChunks
+                    ? 'border border-blue-600 bg-blue-50 text-blue-700 dark:bg-blue-950/40 dark:text-blue-300'
+                    : 'border border-slate-300 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                }`}
+              >
+                Shared Chunks: {splitSharedChunks ? 'ON' : 'OFF'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !treeShakeExports;
+                  setTreeShakeExports(next);
+                  void runCompilerPipeline(compilerTarget, minifyOutput, splitSharedChunks, next, defineNodeEnv);
+                }}
+                className={`whitespace-nowrap shrink-0 rounded-md px-3 py-1 font-mono text-xs ${
+                  treeShakeExports
+                    ? 'border border-blue-600 bg-blue-50 text-blue-700 dark:bg-blue-950/40 dark:text-blue-300'
+                    : 'border border-slate-300 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                }`}
+              >
+                Tree-Shake: {treeShakeExports ? 'ON' : 'OFF'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = defineNodeEnv === 'production' ? 'development' : 'production';
+                  setDefineNodeEnv(next);
+                  void runCompilerPipeline(compilerTarget, minifyOutput, splitSharedChunks, treeShakeExports, next);
+                }}
+                className="whitespace-nowrap shrink-0 rounded-md border border-slate-300 bg-white px-3 py-1 font-mono text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+              >
+                NODE_ENV={defineNodeEnv}
               </button>
             </div>
 
@@ -3500,26 +5203,32 @@ export function FormsCompilerWorkbench() {
             </button>
           </div>
 
-          <div className="grid grid-cols-2 divide-x divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white sm:grid-cols-4 sm:divide-y-0 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900">
-            <div className="p-4">
-              <p className="text-xs text-slate-500">Templates Compiled</p>
+          <div className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-slate-200 bg-slate-200 sm:grid-cols-3 lg:grid-cols-5 dark:border-slate-800 dark:bg-slate-800">
+            <div className="bg-white p-3.5 sm:p-4 dark:bg-slate-900">
+              <p className="text-xs text-slate-500">Templates / Hoists</p>
               <p className="mt-1 font-mono text-lg font-bold tabular-nums text-slate-950 dark:text-slate-50">
-                {sourceCompileResult.transforms.templatesCompiled}
+                {sourceCompileResult.transforms.templatesCompiled} / {sourceCompileResult.transforms.hoistedNodes}
               </p>
             </div>
-            <div className="p-4">
-              <p className="text-xs text-slate-500">Static h() Hoists</p>
+            <div className="bg-white p-3.5 sm:p-4 dark:bg-slate-900">
+              <p className="text-xs text-slate-500">Define Folds</p>
               <p className="mt-1 font-mono text-lg font-bold tabular-nums text-slate-950 dark:text-slate-50">
-                {sourceCompileResult.transforms.hoistedNodes}
+                {sourceCompileResult.transforms.definedReplacements + sourceCompileResult.transforms.foldedConstants}
               </p>
             </div>
-            <div className="p-4">
-              <p className="text-xs text-slate-500">Server Strips ({compilerTarget})</p>
+            <div className="bg-white p-3.5 sm:p-4 dark:bg-slate-900">
+              <p className="text-xs text-slate-500">Shared Chunks</p>
               <p className="mt-1 font-mono text-lg font-bold tabular-nums text-slate-950 dark:text-slate-50">
-                {sourceCompileResult.transforms.strippedServerBlocks}
+                {projectCompileResult.manifest.dceReport.sharedChunksCount}
               </p>
             </div>
-            <div className="p-4">
+            <div className="bg-white p-3.5 sm:p-4 dark:bg-slate-900">
+              <p className="text-xs text-slate-500">Tree-Shaken Exports</p>
+              <p className="mt-1 font-mono text-lg font-bold tabular-nums text-slate-950 dark:text-slate-50">
+                {projectCompileResult.manifest.dceReport.treeShakenExports}
+              </p>
+            </div>
+            <div className="col-span-2 bg-white p-3.5 sm:col-span-1 sm:p-4 dark:bg-slate-900">
               <p className="text-xs text-slate-500">Project DCE Savings</p>
               <p className="mt-1 font-mono text-lg font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
                 {projectCompileResult.manifest.dceReport.savingsPct}%
@@ -3528,7 +5237,7 @@ export function FormsCompilerWorkbench() {
           </div>
 
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-            <div className="space-y-3 rounded-lg border border-slate-200 p-4 dark:border-slate-800">
+            <div className="min-w-0 space-y-3 rounded-lg border border-slate-200 p-4 dark:border-slate-800">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
                   Project Modules ({modules.length})
@@ -3550,6 +5259,7 @@ export function FormsCompilerWorkbench() {
                           source: m.source,
                           target: compilerTarget,
                           minify: minifyOutput,
+                          define: { 'process.env.NODE_ENV': defineNodeEnv },
                         })
                       );
                     }}
@@ -3570,13 +5280,13 @@ export function FormsCompilerWorkbench() {
                 rows={9}
                 className="w-full rounded-md border border-slate-200 bg-slate-950 p-3 font-mono text-xs text-slate-100 focus:border-blue-600 focus:outline-none dark:border-slate-800"
               />
-              <p className="font-mono text-xs text-slate-500">
+              <p className="break-all font-mono text-xs text-slate-500">
                 VLQ SourceMap v3 mappings ({sourceCompileResult.sourceMap?.mappings.length ?? 0} chars):{' '}
                 {sourceCompileResult.sourceMap?.mappings || '(disabled)'}
               </p>
             </div>
 
-            <div className="space-y-3 rounded-lg border border-slate-200 p-4 dark:border-slate-800">
+            <div className="min-w-0 space-y-3 rounded-lg border border-slate-200 p-4 dark:border-slate-800">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
                   Compiled ESM Output ({activeModule.file})
@@ -3589,24 +5299,34 @@ export function FormsCompilerWorkbench() {
               <pre className="h-56 overflow-auto whitespace-pre-wrap break-words rounded-md border border-slate-200 bg-slate-950 p-3 font-mono text-xs text-emerald-300 dark:border-slate-800">
                 <code>{sourceCompileResult.code}</code>
               </pre>
-              <div className="text-xs text-slate-600 dark:text-slate-400">
-                Eliminated Dead Modules:{' '}
-                <code className="font-mono">
-                  {projectCompileResult.manifest.dceReport.eliminatedModules.join(', ') || 'none'}
-                </code>
+              <div className="min-w-0 space-y-1 break-words text-xs text-slate-600 dark:text-slate-400">
+                <div>
+                  Eliminated Dead Modules:{' '}
+                  <code className="break-all font-mono">
+                    {projectCompileResult.manifest.dceReport.eliminatedModules.join(', ') || 'none'}
+                  </code>
+                </div>
+                <div>
+                  Style Assets &amp; Dead Exports:{' '}
+                  <code className="break-all font-mono">
+                    styles={projectCompileResult.manifest.styleAssets.map((s) => s.file).join(', ') || 'none'} ·
+                    deadExports={projectCompileResult.manifest.dceReport.deadExports.map((d) => `${d.file}#${d.exportName}`).join(', ') || 'none'}
+                  </code>
+                </div>
               </div>
             </div>
           </div>
 
-          <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
-            <table className="w-full text-left text-xs">
+          <div className="min-w-0 overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
+            <table aria-label="Compiled chunk bundle manifest" className="w-full text-left text-xs">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
-                  <th className="px-3 py-2 whitespace-nowrap">Chunk File</th>
-                  <th className="px-3 py-2 whitespace-nowrap">Kind</th>
-                  <th className="px-3 py-2 whitespace-nowrap">Modules</th>
-                  <th className="px-3 py-2 text-right whitespace-nowrap">Compiled</th>
-                  <th className="px-3 py-2 text-right whitespace-nowrap">Gzip Est.</th>
+                  <th scope="col" className="px-3 py-2 whitespace-nowrap">Chunk File</th>
+                  <th scope="col" className="px-3 py-2 whitespace-nowrap">Kind</th>
+                  <th scope="col" className="px-3 py-2 whitespace-nowrap">Modules</th>
+                  <th scope="col" className="px-3 py-2 whitespace-nowrap">Imports / CSS</th>
+                  <th scope="col" className="px-3 py-2 text-right whitespace-nowrap">Compiled</th>
+                  <th scope="col" className="px-3 py-2 text-right whitespace-nowrap">Gzip Est.</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -3620,6 +5340,9 @@ export function FormsCompilerWorkbench() {
                     </td>
                     <td className="px-3 py-2 font-mono text-slate-600 dark:text-slate-400">
                       {chk.modules.join(', ')}
+                    </td>
+                    <td className="px-3 py-2 font-mono text-slate-600 dark:text-slate-400">
+                      {[...chk.imports, ...chk.styleImports].join(', ') || '—'}
                     </td>
                     <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
                       {chk.compiledBytes} B
@@ -3647,12 +5370,16 @@ const DEFAULT_SCOPED_CSS = `@keyframes pulseGlow {
   display: grid;
   gap: 0.75rem;
   padding: 1rem;
-  border: 1px solid #e2e8f0;
+  user-select: none;
+  border: 1px solid var(--vwf-border, #e2e8f0);
   animation: pulseGlow 1.5s ease-in-out infinite alternate;
+  & .title:hover {
+    color: var(--vwf-accent, #4f46e5);
+  }
 }
 
-.card .title:hover {
-  color: #4f46e5;
+.md\\:flex:hover {
+  display: flex;
 }
 
 :global(.vwf-theme-dark) .badge {
@@ -3676,18 +5403,22 @@ const ACCESSIBLE_SAMPLE_HTML = `<html lang="en">
       <img src="/hero.webp" alt="Valdevra architecture overview" />
       <label for="email">Work Email</label>
       <input id="email" type="email" />
-      <button type="submit">Deploy Storefront</button>
+      <button type="submit" title="Latency 1 > 0 check">Deploy Storefront</button>
     </main>
   </body>
 </html>`;
 
-const BROKEN_SAMPLE_HTML = `<html>
+const BROKEN_SAMPLE_HTML = `<html lang="ar">
+  <head>
+    <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no" />
+  </head>
   <body>
     <h1>Broken Audit Fixture</h1>
     <h4>Skipped Heading Level</h4>
     <img src="/missing-alt.png" />
-    <input id="dup" type="text" />
+    <input id="dup" type="text" aria-describedby="missing-help" />
     <div id="dup" onclick="handleClick()" tabindex="4">Non-semantic clickable</div>
+    <div aria-hidden="true"><a href="/hidden-focus">Hidden Focusable</a></div>
     <button type="button"></button>
   </body>
 </html>`;
@@ -3744,8 +5475,44 @@ const LOCAL_I18N_MESSAGES = {
   },
 };
 
-export function StylesI18nSeoWorkbench() {
-  const [activeTab, setActiveTab] = useState<'styles' | 'i18n' | 'seo-a11y'>('styles');
+const STYLES_I18N_SEO_TABS = [
+  { id: 'styles', label: 'Scoped CSS & Assets' },
+  { id: 'i18n', label: 'i18n & RTL Engine' },
+  { id: 'seo-a11y', label: 'SEO & A11y Diagnostics' },
+] as const;
+type StylesI18nSeoTab = (typeof STYLES_I18N_SEO_TABS)[number]['id'];
+
+export function StylesI18nSeoWorkbench({
+  initialTab = 'styles',
+}: {
+  initialTab?: StylesI18nSeoTab;
+} = {}) {
+  const [activeTab, setActiveTab] = useState<StylesI18nSeoTab>(initialTab);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
+    let nextIndex: number;
+    switch (event.key) {
+      case 'ArrowRight':
+        nextIndex = (currentIndex + 1) % STYLES_I18N_SEO_TABS.length;
+        break;
+      case 'ArrowLeft':
+        nextIndex = (currentIndex - 1 + STYLES_I18N_SEO_TABS.length) % STYLES_I18N_SEO_TABS.length;
+        break;
+      case 'Home':
+        nextIndex = 0;
+        break;
+      case 'End':
+        nextIndex = STYLES_I18N_SEO_TABS.length - 1;
+        break;
+      default:
+        return;
+    }
+
+    event.preventDefault();
+    tabRefs.current[nextIndex]?.focus();
+    setActiveTab(STYLES_I18N_SEO_TABS[nextIndex].id);
+  };
 
   // Tab 1: Scoped CSS & Assets state
   const [componentName, setComponentName] = useState('WorkspaceCard');
@@ -3755,8 +5522,25 @@ export function StylesI18nSeoWorkbench() {
   const [scopedResult, setScopedResult] = useState<ScopedCssResult>(() =>
     scopeCss(DEFAULT_SCOPED_CSS, 'WorkspaceCard', { mode: 'attribute', minify: false })
   );
+  const [processedResult, setProcessedResult] = useState<ProcessedCssResult>(() =>
+    processCss(DEFAULT_SCOPED_CSS, {
+      componentName: 'WorkspaceCard',
+      mode: 'attribute',
+      minify: false,
+      vendorPrefix: true,
+      plugins: [defineCssPlugin({ name: 'vwf-edge-audit', order: 'post', transform: (c) => c })],
+    })
+  );
+  const [designTokensCss, setDesignTokensCss] = useState<string>(() =>
+    defineDesignTokens({
+      prefix: 'vwf',
+      tokens: { surface: '#ffffff', accent: '#4f46e5', border: '#e2e8f0', radius: '0.75rem' },
+      themes: { dark: { surface: '#0f172a', accent: '#818cf8', border: '#1e293b' } },
+      prefersDarkTheme: 'dark',
+    }).css
+  );
   const [cssModuleResult, setCssModuleResult] = useState<CssModuleResult>(() =>
-    compileCssModule(DEFAULT_SCOPED_CSS, 'WorkspaceCard.module.css', { minify: false })
+    compileCssModule(DEFAULT_SCOPED_CSS, 'WorkspaceCard.module.css', { minify: false, camelCaseLocals: true })
   );
   const [criticalResult, setCriticalResult] = useState<CriticalCssResult>(() =>
     extractCriticalCss(
@@ -3771,18 +5555,22 @@ export function StylesI18nSeoWorkbench() {
         content: scopeCss(DEFAULT_SCOPED_CSS, 'WorkspaceCard').css,
         preload: true,
         preloadAs: 'style',
+        fetchPriority: 'high',
+        crossOrigin: 'anonymous',
       },
       {
         path: 'fonts/plus-jakarta-sans.woff2',
         content: 'woff2-font-binary-seed',
         preload: true,
         preloadAs: 'font',
+        crossOrigin: 'anonymous',
       },
       {
         path: 'images/hero-blocks.webp',
         content: 'webp-hero-image-seed',
         preload: true,
         preloadAs: 'image',
+        fetchPriority: 'high',
       },
     ])
   );
@@ -3794,12 +5582,15 @@ export function StylesI18nSeoWorkbench() {
           content: scopeCss(DEFAULT_SCOPED_CSS, 'WorkspaceCard').css,
           preload: true,
           preloadAs: 'style',
+          fetchPriority: 'high',
+          crossOrigin: 'anonymous',
         },
         {
           path: 'fonts/plus-jakarta-sans.woff2',
           content: 'woff2-font-binary-seed',
           preload: true,
           preloadAs: 'font',
+          crossOrigin: 'anonymous',
         },
       ])
     )
@@ -3836,6 +5627,7 @@ export function StylesI18nSeoWorkbench() {
     return {
       locale: engine.locale.get(),
       direction: engine.direction.get(),
+      documentAttrs: engine.getDocumentAttributes(),
       negotiated,
       translations: {
         title: engine.t('hero.title', { locale: loc }),
@@ -3844,7 +5636,14 @@ export function StylesI18nSeoWorkbench() {
         formattedCurrency: engine.formatCurrency(amt, cur),
         formattedDate: engine.formatDate(Date.UTC(2026, 11, 16), { dateStyle: 'long' }, undefined, 'UTC'),
         relativeTime: engine.formatRelativeTime(-2, 'day'),
+        formattedList: engine.formatList(['Edge', 'Node', 'Browser']),
       },
+      hreflangAlternates: buildHreflangAlternates({
+        baseUrl: 'https://valdevra.dev',
+        path: '/architecture',
+        locales: ['en', 'es', 'ar', 'ja'],
+        defaultLocale: 'en',
+      }),
       catalogDiagnostic: engine.validateCatalogCompleteness(),
     };
   };
@@ -3858,9 +5657,11 @@ export function StylesI18nSeoWorkbench() {
   const [seoDesc, setSeoDesc] = useState(
     'Full-stack TypeScript framework with native components, SSR, SSG/ISR, and zero dependencies.'
   );
-  const [seoCanonical, setSeoCanonical] = useState('https://valdevra.dev/architecture');
+  const [seoCanonical, setSeoCanonical] = useState('https://valdevra.dev/architecture?utm_source=docs#top');
+  const [seoOgImage, setSeoOgImage] = useState('https://valdevra.dev/og-card.png');
   const [auditHtml, setAuditHtml] = useState(ACCESSIBLE_SAMPLE_HTML);
   const [headTagsOut, setHeadTagsOut] = useState(() => {
+    const cleanCanon = normalizeCanonicalUrl('https://valdevra.dev/architecture?utm_source=docs#top');
     const meta = mergePageMetadata(
       {
         titleTemplate: '%s | Valdevra.js',
@@ -3871,19 +5672,21 @@ export function StylesI18nSeoWorkbench() {
       {
         title: 'Valdevra.js Pro Architecture',
         description: 'Full-stack TypeScript framework with native components, SSR, SSG/ISR, and zero dependencies.',
-        canonical: 'https://valdevra.dev/architecture',
-        alternates: [
-          { hreflang: 'en', href: 'https://valdevra.dev/en/architecture' },
-          { hreflang: 'es', href: 'https://valdevra.dev/es/architecture' },
-          { hreflang: 'ar', href: 'https://valdevra.dev/ar/architecture' },
-        ],
+        canonical: cleanCanon,
+        alternates: buildHreflangAlternates({
+          baseUrl: 'https://valdevra.dev',
+          path: '/architecture',
+          locales: ['en', 'es', 'ar'],
+          defaultLocale: 'en',
+          strategy: 'prefix-always',
+          includeXDefault: false,
+        }),
         jsonLd: [
-          {
-            '@context': 'https://schema.org',
-            '@type': 'SoftwareApplication',
-            name: 'Valdevra.js',
-            applicationCategory: 'DeveloperApplication',
-          },
+          createOrganizationJsonLd({ name: 'Valdevra Framework', url: 'https://valdevra.dev' }),
+          createBreadcrumbJsonLd([
+            { name: 'Home', url: 'https://valdevra.dev/' },
+            { name: 'Architecture', url: cleanCanon },
+          ]),
         ],
       }
     );
@@ -3902,6 +5705,12 @@ export function StylesI18nSeoWorkbench() {
         ],
       },
       { loc: 'https://valdevra.dev/architecture', lastmod: '2026-12-16', changefreq: 'weekly', priority: 0.8 },
+    ])
+  );
+  const [sitemapIndexOut, setSitemapIndexOut] = useState(() =>
+    generateSitemapIndexXml([
+      { loc: 'https://valdevra.dev/sitemap-pages.xml', lastmod: '2026-12-16' },
+      { loc: 'https://valdevra.dev/sitemap-docs.xml', lastmod: '2026-12-16' },
     ])
   );
   const [robotsOut, setRobotsOut] = useState(() =>
@@ -3926,6 +5735,9 @@ export function StylesI18nSeoWorkbench() {
   );
   const [seoStatus, setSeoStatus] = useState('Local Core Preview');
   const [seoBusy, setSeoBusy] = useState(false);
+  const [contrastFg, setContrastFg] = useState('#0f172a');
+  const [contrastBg, setContrastBg] = useState('#ffffff');
+  const contrastRatio = computeContrastRatio(contrastFg, contrastBg);
 
   const runStylesCompile = async (
     nextMode: 'attribute' | 'class' = scopeMode,
@@ -3933,14 +5745,55 @@ export function StylesI18nSeoWorkbench() {
     useServer = true
   ) => {
     const localScoped = scopeCss(cssInput, componentName, { mode: nextMode, minify: nextMinify });
-    const localMod = compileCssModule(cssInput, `${componentName}.module.css`, { minify: nextMinify });
+    const localProcessed = processCss(cssInput, {
+      componentName,
+      mode: nextMode,
+      minify: nextMinify,
+      vendorPrefix: true,
+      plugins: [defineCssPlugin({ name: 'vwf-edge-audit', order: 'post', transform: (c) => c })],
+    });
+    const localTokens = defineDesignTokens({
+      prefix: 'vwf',
+      tokens: { surface: '#ffffff', accent: '#4f46e5', border: '#e2e8f0', radius: '0.75rem' },
+      themes: { dark: { surface: '#0f172a', accent: '#818cf8', border: '#1e293b' } },
+      prefersDarkTheme: 'dark',
+      minify: nextMinify,
+    });
+    const localMod = compileCssModule(cssInput, `${componentName}.module.css`, {
+      minify: nextMinify,
+      camelCaseLocals: true,
+    });
     const localCrit = extractCriticalCss(localScoped.css, ['.card', '.title']);
-    const localManifest = buildAssetManifest([
-      { path: `${componentName}.css`, content: localScoped.css, preload: true, preloadAs: 'style' },
-      { path: 'fonts/plus-jakarta-sans.woff2', content: 'woff2-font-binary-seed', preload: true, preloadAs: 'font' },
-      { path: 'images/hero-blocks.webp', content: 'webp-hero-image-seed', preload: true, preloadAs: 'image' },
+    const localManifest = await buildAssetManifestAsync([
+      {
+        path: `${componentName}.css`,
+        content: localProcessed.css,
+        preload: true,
+        preloadAs: 'style',
+        fetchPriority: 'high',
+        crossOrigin: 'anonymous',
+      },
+      {
+        path: 'fonts/plus-jakarta-sans.woff2',
+        content: 'woff2-font-binary-seed',
+        preload: true,
+        preloadAs: 'font',
+        crossOrigin: 'anonymous',
+      },
+      {
+        path: 'images/hero-blocks.webp',
+        content: 'webp-hero-image-seed',
+        preload: true,
+        preloadAs: 'image',
+        fetchPriority: 'high',
+      },
     ]);
+    const reg = createStyleRegistry();
+    reg.register('tokens', localTokens.css, { layer: 'tokens' });
+    reg.register(componentName, localProcessed.css, { layer: 'component' });
     setScopedResult(localScoped);
+    setProcessedResult(localProcessed);
+    setDesignTokensCss(localTokens.css);
     setCssModuleResult(localMod);
     setCriticalResult(localCrit);
     setAssetManifest(localManifest);
@@ -3961,6 +5814,7 @@ export function StylesI18nSeoWorkbench() {
           css: cssInput,
           mode: nextMode,
           minify: nextMinify,
+          vendorPrefix: true,
           usedSelectors: ['.card', '.title'],
         }),
       });
@@ -3968,6 +5822,8 @@ export function StylesI18nSeoWorkbench() {
       const data = (await resp.json()) as {
         ok: boolean;
         scoped: ScopedCssResult;
+        processed?: ProcessedCssResult;
+        designTokens?: { css: string };
         cssModule: CssModuleResult;
         critical: CriticalCssResult;
         assetManifest: AssetManifest;
@@ -3975,6 +5831,8 @@ export function StylesI18nSeoWorkbench() {
       };
       if (data.ok) {
         setScopedResult(data.scoped);
+        if (data.processed) setProcessedResult(data.processed);
+        if (data.designTokens) setDesignTokensCss(data.designTokens.css);
         setCssModuleResult(data.cssModule);
         setCriticalResult(data.critical);
         setAssetManifest(data.assetManifest);
@@ -4018,7 +5876,8 @@ export function StylesI18nSeoWorkbench() {
         ok: boolean;
         locale: string;
         direction: 'ltr' | 'rtl';
-        negotiated: { locale: string; source: 'query' | 'cookie' | 'header' | 'default'; direction: 'ltr' | 'rtl' };
+        documentAttrs: { lang: string; dir: 'ltr' | 'rtl' };
+        negotiated: { locale: string; source: LocaleDetectionSource; direction: 'ltr' | 'rtl' };
         translations: {
           title: string;
           subtitle: string;
@@ -4026,15 +5885,19 @@ export function StylesI18nSeoWorkbench() {
           formattedCurrency: string;
           formattedDate: string;
           relativeTime: string;
+          formattedList: string;
         };
+        hreflangAlternates: Array<{ hreflang: string; href: string }>;
         catalogDiagnostic: I18nCatalogDiagnostic;
       };
       if (data.ok) {
         setI18nOutput({
           locale: data.locale,
           direction: data.direction,
+          documentAttrs: data.documentAttrs,
           negotiated: data.negotiated,
           translations: data.translations,
+          hreflangAlternates: data.hreflangAlternates,
           catalogDiagnostic: data.catalogDiagnostic,
         });
         setI18nSourceLabel('Verified on Node Server');
@@ -4046,22 +5909,47 @@ export function StylesI18nSeoWorkbench() {
     }
   };
 
-  const runSeoAndA11yDiagnostics = async (targetHtml: string = auditHtml, useServer = true) => {
+  const runSeoAndA11yDiagnostics = async (
+    targetHtml: string = auditHtml,
+    useServer = true,
+    targetOgImage: string = seoOgImage
+  ) => {
+    let cleanCanon = seoCanonical;
+    try {
+      cleanCanon = normalizeCanonicalUrl(seoCanonical, { stripTrackingParams: true, stripHash: true });
+    } catch {
+      cleanCanon = seoCanonical;
+    }
+    const trimmedOgImage = targetOgImage.trim();
     const mergedMeta = mergePageMetadata(
       {
         titleTemplate: '%s | Valdevra.js',
         keywords: ['Valdevra', 'TypeScript', 'Edge'],
-        openGraph: { siteName: 'Valdevra Framework', type: 'website', image: 'https://valdevra.dev/og-card.png' },
+        openGraph: {
+          siteName: 'Valdevra Framework',
+          type: 'website',
+          ...(trimmedOgImage ? { image: trimmedOgImage } : {}),
+        },
         twitter: { card: 'summary_large_image', site: '@valdevra' },
       },
       {
         title: seoTitle,
         description: seoDesc,
-        canonical: seoCanonical,
-        alternates: [
-          { hreflang: 'en', href: 'https://valdevra.dev/en/architecture' },
-          { hreflang: 'es', href: 'https://valdevra.dev/es/architecture' },
-          { hreflang: 'ar', href: 'https://valdevra.dev/ar/architecture' },
+        canonical: cleanCanon,
+        alternates: buildHreflangAlternates({
+          baseUrl: 'https://valdevra.dev',
+          path: '/architecture',
+          locales: ['en', 'es', 'ar'],
+          defaultLocale: 'en',
+          strategy: 'prefix-always',
+          includeXDefault: false,
+        }),
+        jsonLd: [
+          createOrganizationJsonLd({ name: 'Valdevra Framework', url: 'https://valdevra.dev' }),
+          createBreadcrumbJsonLd([
+            { name: 'Home', url: 'https://valdevra.dev/' },
+            { name: 'Architecture', url: cleanCanon },
+          ]),
         ],
       }
     );
@@ -4085,6 +5973,7 @@ export function StylesI18nSeoWorkbench() {
             title: seoTitle,
             description: seoDesc,
             canonical: seoCanonical,
+            ogImage: trimmedOgImage,
             html: targetHtml,
           }),
         }),
@@ -4099,12 +5988,14 @@ export function StylesI18nSeoWorkbench() {
           ok: boolean;
           headTags: string;
           sitemapXml: string;
+          sitemapIndexXml?: string;
           robotsTxt: string;
           seoAudit: SeoAuditReport;
         };
         if (seoJson.ok) {
           setHeadTagsOut(seoJson.headTags);
           setSitemapOut(seoJson.sitemapXml);
+          if (seoJson.sitemapIndexXml) setSitemapIndexOut(seoJson.sitemapIndexXml);
           setRobotsOut(seoJson.robotsTxt);
           setSeoAudit(seoJson.seoAudit);
         }
@@ -4140,20 +6031,26 @@ export function StylesI18nSeoWorkbench() {
           </span>
         </div>
 
-        <div className="mt-4 flex flex-wrap gap-2" role="tablist" aria-label="CSS, i18n, and SEO tabs">
-          {(
-            [
-              { id: 'styles', label: 'Scoped CSS & Assets' },
-              { id: 'i18n', label: 'i18n & RTL Engine' },
-              { id: 'seo-a11y', label: 'SEO & A11y Diagnostics' },
-            ] as const
-          ).map((t) => (
+        <div
+          className="mt-4 flex flex-wrap gap-2"
+          role="tablist"
+          aria-label="CSS, i18n, and SEO tabs"
+          aria-orientation="horizontal"
+        >
+          {STYLES_I18N_SEO_TABS.map((t, index) => (
             <button
+              ref={(element) => {
+                tabRefs.current[index] = element;
+              }}
               key={t.id}
               type="button"
+              id={`styles-i18n-seo-tab-${t.id}`}
               role="tab"
               aria-selected={activeTab === t.id}
+              aria-controls={`styles-i18n-seo-panel-${t.id}`}
+              tabIndex={activeTab === t.id ? 0 : -1}
               onClick={() => setActiveTab(t.id)}
+              onKeyDown={(event) => handleTabKeyDown(event, index)}
               className={`whitespace-nowrap shrink-0 px-3.5 py-1.5 text-sm font-medium rounded-md border transition-colors ${
                 activeTab === t.id
                   ? 'bg-blue-700 border-blue-700 text-white dark:bg-blue-600 dark:border-blue-600'
@@ -4166,6 +6063,13 @@ export function StylesI18nSeoWorkbench() {
         </div>
       </div>
 
+      <div
+        id="styles-i18n-seo-panel-styles"
+        role="tabpanel"
+        aria-labelledby="styles-i18n-seo-tab-styles"
+        tabIndex={0}
+        hidden={activeTab !== 'styles'}
+      >
       {activeTab === 'styles' && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-end justify-between gap-3 p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
@@ -4279,12 +6183,12 @@ export function StylesI18nSeoWorkbench() {
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 space-y-2">
+            <div className="min-w-0 p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 space-y-2">
               <label
                 htmlFor="vwf-css-input"
                 className="block text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400"
               >
-                Source Component CSS
+                Source Component CSS (Nesting + Escaped Utility)
               </label>
               <textarea
                 id="vwf-css-input"
@@ -4295,43 +6199,50 @@ export function StylesI18nSeoWorkbench() {
               />
             </div>
 
-            <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 space-y-2">
+            <div className="min-w-0 p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 space-y-2">
               <div className="text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
-                Scoped Output &amp; Keyframes Rewrite
+                Scoped Output, Vendor Prefixing &amp; Keyframes Rewrite
               </div>
               <pre className="p-3 font-mono text-xs rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-200 overflow-x-auto max-h-72">
-                {scopedResult.css}
+                {processedResult.css}
               </pre>
             </div>
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 space-y-2">
+            <div className="min-w-0 p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 space-y-2">
               <div className="text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
                 CSS Modules Class Map ({cssModuleResult.moduleName})
               </div>
-              <pre className="p-3 font-mono text-xs rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-200 overflow-x-auto">
+              <pre className="p-3 font-mono text-xs rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-200 overflow-x-auto max-h-40">
                 {JSON.stringify(cssModuleResult.classes, null, 2)}
               </pre>
               <div className="text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400 pt-2">
-                Preload Link Hints
+                Design Tokens &amp; Dark Theme Custom Properties
+              </div>
+              <pre className="p-3 font-mono text-xs rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-200 overflow-x-auto max-h-36">
+                {designTokensCss}
+              </pre>
+              <div className="text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400 pt-2">
+                Preload Link Hints (SRI + fetchpriority)
               </div>
               <pre className="p-3 font-mono text-xs rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-200 overflow-x-auto">
                 {preloadTagsText}
               </pre>
             </div>
 
-            <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 space-y-2">
+            <div className="min-w-0 p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 space-y-2">
               <div className="text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
                 Content-Hashed Asset Manifest
               </div>
               <div className="overflow-x-auto">
-                <table className="w-full text-xs">
+                <table aria-label="Content-hashed asset manifest" className="w-full text-xs">
                   <thead>
                     <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-slate-500 dark:text-slate-400">
-                      <th className="py-2 pr-2 font-medium">Logical Path</th>
-                      <th className="py-2 pr-2 font-medium">Hashed URL</th>
-                      <th className="py-2 text-right font-medium whitespace-nowrap">Bytes</th>
+                      <th scope="col" className="py-2 pr-2 font-medium">Logical Path</th>
+                      <th scope="col" className="py-2 pr-2 font-medium">Hashed URL</th>
+                      <th scope="col" className="py-2 pr-2 font-medium">Priority / SRI</th>
+                      <th scope="col" className="py-2 text-right font-medium whitespace-nowrap">Bytes</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -4342,6 +6253,10 @@ export function StylesI18nSeoWorkbench() {
                         </td>
                         <td className="py-2 pr-2 font-mono text-[11px] break-all text-blue-700 dark:text-blue-400">
                           {entry.hashedPath}
+                        </td>
+                        <td className="py-2 pr-2 font-mono text-[11px] break-all text-slate-600 dark:text-slate-400">
+                          {(entry.fetchPriority ?? 'auto')}
+                          {entry.integrity ? ` · ${entry.integrity.slice(0, 14)}…` : ''}
                         </td>
                         <td className="py-2 text-right font-mono tabular-nums whitespace-nowrap text-slate-700 dark:text-slate-300">
                           {entry.bytes} B
@@ -4356,6 +6271,15 @@ export function StylesI18nSeoWorkbench() {
         </div>
       )}
 
+      </div>
+
+      <div
+        id="styles-i18n-seo-panel-i18n"
+        role="tabpanel"
+        aria-labelledby="styles-i18n-seo-tab-i18n"
+        tabIndex={0}
+        hidden={activeTab !== 'i18n'}
+      >
       {activeTab === 'i18n' && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-end justify-between gap-3 p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
@@ -4431,7 +6355,7 @@ export function StylesI18nSeoWorkbench() {
                       computeLocalI18n(activeLocale, pluralCount, next, currencyCode, acceptHeader)
                     );
                   }}
-                  className="w-28 px-2.5 py-1.5 text-xs font-mono tabular-nums rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                  className="min-h-[40px] w-28 rounded border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-base tabular-nums text-slate-900 sm:min-h-0 sm:text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                 />
               </div>
 
@@ -4442,23 +6366,27 @@ export function StylesI18nSeoWorkbench() {
                 >
                   Currency
                 </label>
-                <select
-                  id="vwf-i18n-currency"
-                  value={currencyCode}
-                  onChange={(e) => {
-                    const next = e.target.value;
-                    setCurrencyCode(next);
-                    setI18nOutput(
-                      computeLocalI18n(activeLocale, pluralCount, currencyAmount, next, acceptHeader)
-                    );
-                  }}
-                  className="px-2.5 py-1.5 text-xs font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-                >
-                  <option value="USD">USD</option>
-                  <option value="EUR">EUR</option>
-                  <option value="SAR">SAR</option>
-                  <option value="JPY">JPY</option>
-                </select>
+                <div className="w-28">
+                  <SelectSheet
+                    id="vwf-i18n-currency"
+                    title="Currency"
+                    value={currencyCode}
+                    mono
+                    size="compact"
+                    options={[
+                      { value: 'USD', label: 'USD', description: 'US Dollar' },
+                      { value: 'EUR', label: 'EUR', description: 'Euro' },
+                      { value: 'SAR', label: 'SAR', description: 'Saudi Riyal' },
+                      { value: 'JPY', label: 'JPY', description: 'Japanese Yen' },
+                    ]}
+                    onChange={(next) => {
+                      setCurrencyCode(next);
+                      setI18nOutput(
+                        computeLocalI18n(activeLocale, pluralCount, currencyAmount, next, acceptHeader)
+                      );
+                    }}
+                  />
+                </div>
               </div>
             </div>
 
@@ -4470,7 +6398,7 @@ export function StylesI18nSeoWorkbench() {
                 type="button"
                 disabled={i18nBusy}
                 onClick={() => void applyLocaleAndEvaluate(activeLocale, true)}
-                className="whitespace-nowrap shrink-0 px-3.5 py-1.5 text-xs font-semibold rounded bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white disabled:opacity-60"
+                className="min-h-[40px] whitespace-nowrap shrink-0 rounded bg-blue-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60 sm:min-h-0 dark:bg-blue-600 dark:hover:bg-blue-500"
               >
                 {i18nBusy ? 'Negotiating...' : 'Evaluate on Node Server'}
               </button>
@@ -4484,7 +6412,7 @@ export function StylesI18nSeoWorkbench() {
           >
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-2">
               <span dir="ltr" className="font-mono text-xs text-slate-500 dark:text-slate-400">
-                locale={i18nOutput.locale} · dir=&quot;{i18nOutput.direction}&quot;
+                lang=&quot;{i18nOutput.documentAttrs.lang}&quot; dir=&quot;{i18nOutput.documentAttrs.dir}&quot;
               </span>
               <span dir="ltr" className="font-mono text-xs text-slate-500 dark:text-slate-400">
                 Accept-Language -&gt; {i18nOutput.negotiated.locale} ({i18nOutput.negotiated.source})
@@ -4494,33 +6422,36 @@ export function StylesI18nSeoWorkbench() {
               {i18nOutput.translations.title}
             </h3>
             <p className="text-sm text-slate-600 dark:text-slate-400">
-              {i18nOutput.translations.subtitle}
+              {i18nOutput.translations.subtitle} · {i18nOutput.translations.formattedList}
             </p>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-2">
-              <div className="p-3 rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900">
+              <div className="min-w-0 p-3 rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900">
                 <div className="text-xs text-slate-500 dark:text-slate-400">Plural Rule Output</div>
                 <div className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
                   {i18nOutput.translations.deployments}
                 </div>
               </div>
-              <div className="p-3 rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900">
+              <div className="min-w-0 p-3 rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900">
                 <div className="text-xs text-slate-500 dark:text-slate-400">Currency Format</div>
                 <div className="mt-1 text-sm font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
                   {i18nOutput.translations.formattedCurrency}
                 </div>
               </div>
-              <div className="p-3 rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900">
+              <div className="min-w-0 p-3 rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900">
                 <div className="text-xs text-slate-500 dark:text-slate-400">Localized Date</div>
                 <div className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
                   {i18nOutput.translations.formattedDate}
                 </div>
               </div>
-              <div className="p-3 rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900">
+              <div className="min-w-0 p-3 rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900">
                 <div className="text-xs text-slate-500 dark:text-slate-400">Relative Time</div>
                 <div className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
                   {i18nOutput.translations.relativeTime}
                 </div>
               </div>
+            </div>
+            <div dir="ltr" className="pt-1 font-mono text-[11px] text-slate-500 dark:text-slate-400 break-all">
+              hreflang: {i18nOutput.hreflangAlternates.map((a) => `${a.hreflang}=${a.href}`).join(' · ')}
             </div>
           </div>
 
@@ -4538,14 +6469,14 @@ export function StylesI18nSeoWorkbench() {
               />
             </div>
             <div className="overflow-x-auto">
-              <table className="min-w-full text-xs">
+              <table aria-label="i18n locale catalog coverage" className="min-w-full text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-slate-500 dark:text-slate-400">
-                    <th className="py-2 pr-3 font-medium">Locale</th>
-                    <th className="py-2 pr-3 font-medium">Direction</th>
-                    <th className="py-2 pr-3 font-medium text-right">Keys</th>
-                    <th className="py-2 pr-3 font-medium text-right">Coverage</th>
-                    <th className="py-2 font-medium">Missing Keys</th>
+                    <th scope="col" className="py-2 pr-3 font-medium">Locale</th>
+                    <th scope="col" className="py-2 pr-3 font-medium">Direction</th>
+                    <th scope="col" className="py-2 pr-3 font-medium text-right">Keys</th>
+                    <th scope="col" className="py-2 pr-3 font-medium text-right">Coverage</th>
+                    <th scope="col" className="py-2 font-medium">Missing Keys</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -4575,6 +6506,15 @@ export function StylesI18nSeoWorkbench() {
         </div>
       )}
 
+      </div>
+
+      <div
+        id="styles-i18n-seo-panel-seo-a11y"
+        role="tabpanel"
+        aria-labelledby="styles-i18n-seo-tab-seo-a11y"
+        tabIndex={0}
+        hidden={activeTab !== 'seo-a11y'}
+      >
       {activeTab === 'seo-a11y' && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-end justify-between gap-3 p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
@@ -4582,10 +6522,12 @@ export function StylesI18nSeoWorkbench() {
               <button
                 type="button"
                 onClick={() => {
+                  const defaultOg = 'https://valdevra.dev/og-card.png';
+                  setSeoOgImage(defaultOg);
                   setAuditHtml(ACCESSIBLE_SAMPLE_HTML);
-                  void runSeoAndA11yDiagnostics(ACCESSIBLE_SAMPLE_HTML, true);
+                  void runSeoAndA11yDiagnostics(ACCESSIBLE_SAMPLE_HTML, true, defaultOg);
                 }}
-                className="whitespace-nowrap shrink-0 px-3 py-1.5 text-xs font-medium rounded border border-emerald-600 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40"
+                className="whitespace-nowrap shrink-0 px-3 py-1.5 text-xs font-medium rounded border border-emerald-600 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
               >
                 Load Accessible Page
               </button>
@@ -4595,9 +6537,24 @@ export function StylesI18nSeoWorkbench() {
                   setAuditHtml(BROKEN_SAMPLE_HTML);
                   void runSeoAndA11yDiagnostics(BROKEN_SAMPLE_HTML, true);
                 }}
-                className="whitespace-nowrap shrink-0 px-3 py-1.5 text-xs font-medium rounded border border-rose-600 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                className="whitespace-nowrap shrink-0 px-3 py-1.5 text-xs font-medium rounded border border-rose-600 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
               >
                 Load Broken Markup
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const fg = '#94a3b8';
+                  const bg = '#ffffff';
+                  setContrastFg(fg);
+                  setContrastBg(bg);
+                  const contrastSample = `<html lang="en"><body><main><h1>Valdevra Release</h1><p style="color:${fg};background-color:${bg}">Muted release summary with insufficient contrast.</p><a href="/releases">click here</a></main></body></html>`;
+                  setAuditHtml(contrastSample);
+                  void runSeoAndA11yDiagnostics(contrastSample, true);
+                }}
+                className="whitespace-nowrap shrink-0 px-3 py-1.5 text-xs font-medium rounded border border-amber-600 text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+              >
+                Load Contrast Issue
               </button>
             </div>
 
@@ -4609,7 +6566,7 @@ export function StylesI18nSeoWorkbench() {
                 type="button"
                 disabled={seoBusy}
                 onClick={() => void runSeoAndA11yDiagnostics(auditHtml, true)}
-                className="whitespace-nowrap shrink-0 px-3.5 py-1.5 text-xs font-semibold rounded bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white disabled:opacity-60"
+                className="whitespace-nowrap shrink-0 px-3.5 py-1.5 text-xs font-semibold rounded bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
               >
                 {seoBusy ? 'Auditing...' : 'Run Server SEO & A11y Audit'}
               </button>
@@ -4637,7 +6594,13 @@ export function StylesI18nSeoWorkbench() {
             </div>
             <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
               <div className="text-xs text-slate-500 dark:text-slate-400">SEO Audit Score</div>
-              <div className="mt-1 font-mono text-sm font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+              <div
+                className={`mt-1 font-mono text-sm font-bold tabular-nums ${
+                  seoAudit.passed
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : 'text-rose-700 dark:text-rose-400'
+                }`}
+              >
                 {seoAudit.passed ? 'PASS' : 'FAIL'} · {seoAudit.score}/100
               </div>
             </div>
@@ -4649,10 +6612,70 @@ export function StylesI18nSeoWorkbench() {
             </div>
           </div>
 
+          <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 flex flex-wrap items-end justify-between gap-4">
+            <div className="flex flex-wrap items-end gap-3">
+              <div>
+                <label
+                  htmlFor="vwf-contrast-fg"
+                  className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                >
+                  Foreground Color
+                </label>
+                <input
+                  id="vwf-contrast-fg"
+                  type="text"
+                  value={contrastFg}
+                  onChange={(e) => setContrastFg(e.target.value)}
+                  className="w-32 px-2.5 py-1.5 font-mono text-xs rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="vwf-contrast-bg"
+                  className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                >
+                  Background Color
+                </label>
+                <input
+                  id="vwf-contrast-bg"
+                  type="text"
+                  value={contrastBg}
+                  onChange={(e) => setContrastBg(e.target.value)}
+                  className="w-32 px-2.5 py-1.5 font-mono text-xs rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-3 text-xs font-mono tabular-nums">
+              <span className="font-bold text-slate-900 dark:text-slate-100">
+                WCAG Ratio: {contrastRatio !== null ? `${contrastRatio}:1` : 'Invalid color'}
+              </span>
+              <span aria-hidden="true" className="text-slate-400">·</span>
+              <span
+                className={
+                  contrastRatio !== null && contrastRatio >= 4.5
+                    ? 'font-semibold text-emerald-700 dark:text-emerald-400'
+                    : 'font-semibold text-rose-700 dark:text-rose-400'
+                }
+              >
+                AA Normal (4.5:1): {contrastRatio !== null && contrastRatio >= 4.5 ? 'PASS' : 'FAIL'}
+              </span>
+              <span aria-hidden="true" className="text-slate-400">·</span>
+              <span
+                className={
+                  contrastRatio !== null && contrastRatio >= 3.0
+                    ? 'font-semibold text-emerald-700 dark:text-emerald-400'
+                    : 'font-semibold text-amber-700 dark:text-amber-400'
+                }
+              >
+                AA Large (3.0:1): {contrastRatio !== null && contrastRatio >= 3.0 ? 'PASS' : 'FAIL'}
+              </span>
+            </div>
+          </div>
+
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 space-y-3">
+            <div className="min-w-0 p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 space-y-3">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <div>
+                <div className="min-w-0">
                   <label
                     htmlFor="vwf-seo-title"
                     className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
@@ -4667,12 +6690,12 @@ export function StylesI18nSeoWorkbench() {
                     className="w-full px-2.5 py-1.5 text-xs rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
                   />
                 </div>
-                <div>
+                <div className="min-w-0">
                   <label
                     htmlFor="vwf-seo-canonical"
                     className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
                   >
-                    Canonical URL
+                    Canonical URL (auto-normalized)
                   </label>
                   <input
                     id="vwf-seo-canonical"
@@ -4683,20 +6706,37 @@ export function StylesI18nSeoWorkbench() {
                   />
                 </div>
               </div>
-              <div>
-                <label
-                  htmlFor="vwf-seo-desc"
-                  className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
-                >
-                  Meta Description
-                </label>
-                <input
-                  id="vwf-seo-desc"
-                  type="text"
-                  value={seoDesc}
-                  onChange={(e) => setSeoDesc(e.target.value)}
-                  className="w-full px-2.5 py-1.5 text-xs rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className="min-w-0">
+                  <label
+                    htmlFor="vwf-seo-desc"
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                  >
+                    Meta Description
+                  </label>
+                  <input
+                    id="vwf-seo-desc"
+                    type="text"
+                    value={seoDesc}
+                    onChange={(e) => setSeoDesc(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <div className="min-w-0">
+                  <label
+                    htmlFor="vwf-seo-og-image"
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                  >
+                    Open Graph Image URL
+                  </label>
+                  <input
+                    id="vwf-seo-og-image"
+                    type="text"
+                    value={seoOgImage}
+                    onChange={(e) => setSeoOgImage(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                  />
+                </div>
               </div>
               <div>
                 <label
@@ -4715,7 +6755,7 @@ export function StylesI18nSeoWorkbench() {
               </div>
             </div>
 
-            <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 space-y-2">
+            <div className="min-w-0 p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 space-y-2">
               <div className="text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
                 WCAG &amp; SEO Findings ({a11yReport.issues.length + seoAudit.issues.length})
               </div>
@@ -4735,7 +6775,7 @@ export function StylesI18nSeoWorkbench() {
                       }`}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2 font-mono font-semibold">
-                        <span>{issue.code}</span>
+                        <span className="break-all">{issue.code}</span>
                         <span>
                           {issue.level.toUpperCase()}
                           {issue.wcag ? ` · WCAG ${issue.wcag}` : ''}
@@ -4754,7 +6794,7 @@ export function StylesI18nSeoWorkbench() {
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 space-y-2">
+            <div className="min-w-0 p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 space-y-2">
               <div className="text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
                 Generated Head Tags, Open Graph &amp; JSON-LD
               </div>
@@ -4762,12 +6802,15 @@ export function StylesI18nSeoWorkbench() {
                 {headTagsOut}
               </pre>
             </div>
-            <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 space-y-2">
+            <div className="min-w-0 p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 space-y-2">
               <div className="text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
-                sitemap.xml &amp; robots.txt Output
+                sitemap.xml, Sitemap Index &amp; robots.txt Output
               </div>
               <pre className="p-3 font-mono text-xs rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-200 overflow-x-auto max-h-36">
                 {sitemapOut}
+              </pre>
+              <pre className="p-3 font-mono text-xs rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-200 overflow-x-auto max-h-28">
+                {sitemapIndexOut}
               </pre>
               <pre className="p-3 font-mono text-xs rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-200 overflow-x-auto">
                 {robotsOut}
@@ -4776,6 +6819,7 @@ export function StylesI18nSeoWorkbench() {
           </div>
         </div>
       )}
+      </div>
     </div>
   );
 }
@@ -4809,7 +6853,7 @@ export function SecurityCacheWorkbench() {
     )
   );
   const [corsOrigin, setCorsOrigin] = useState('https://valdevra.dev');
-  const [sessionSecret, setSessionSecret] = useState('valdevra_super_secret_key_32_bytes_min');
+  const [sessionSecret, setSessionSecret] = useState(() => generateCspNonce(24));
   const [cookieSecure, setCookieSecure] = useState(true);
   const [cookieHttpOnly, setCookieHttpOnly] = useState(true);
   const [csrfEnabled, setCsrfEnabled] = useState(true);
@@ -4817,7 +6861,7 @@ export function SecurityCacheWorkbench() {
   const [auditReport, setAuditReport] = useState<SecurityAuditReport>(() =>
     auditSecurityConfig({
       corsOrigin: ['https://valdevra.dev'],
-      sessionSecret: 'valdevra_super_secret_key_32_bytes_min',
+      sessionSecret: generateCspNonce(24),
       cookieSecure: true,
       cookieHttpOnly: true,
       csrfEnabled: true,
@@ -4848,8 +6892,20 @@ export function SecurityCacheWorkbench() {
     })
   );
   const [sanitizedHtml, setSanitizedHtml] = useState(() =>
-    sanitizeHtmlSubset('<p onclick="alert(1)">Hello <a href="javascript:steal()">link</a><script>evil()</script></p>')
+    sanitizeHtmlSubset(
+      '<scr<script>ipt>evil()</script><p title=">"><a href="javascript&#58;steal()" target="_blank">link</a></p>'
+    )
   );
+  const [hardenedHeaders] = useState(() =>
+    buildSecurityHeaders({
+      crossOriginOpenerPolicy: 'same-origin',
+      crossOriginResourcePolicy: 'same-origin',
+      strictTransportSecurity: { maxAgeSec: 31_536_000, includeSubDomains: true },
+      dnsPrefetchControl: 'off',
+      originAgentCluster: true,
+    })
+  );
+  const [webhookStatus, setWebhookStatus] = useState('Click Verify HMAC & CSRF to sign and verify a live payload');
   const [guardStatus, setGuardStatus] = useState('Core Local Runtime');
 
   // Tab 2: PBKDF2, Lockout, JWT jti Rotation/Revocation & Bounded Tag LRU Cache
@@ -4859,7 +6915,7 @@ export function SecurityCacheWorkbench() {
   );
   const [jwtMgr] = useState(() =>
     createJwtManager({
-      secret: 'valdevra_workbench_jwt_secret_32bytes',
+      secret: generateCspNonce(24),
       issuer: 'valdevra.dev',
       audience: 'studio',
       defaultTtlSec: 300,
@@ -4905,6 +6961,15 @@ export function SecurityCacheWorkbench() {
   const [watchHistory, setWatchHistory] = useState<string[]>([]);
   const [traceCount, setTraceCount] = useState(0);
   const [tickNote, setTickNote] = useState('Microtask batching idle');
+  const [dagReport, setDagReport] = useState<{
+    diamondValue: number;
+    diamondComputes: number;
+    effectRuns: number;
+    earlyCutoffSkipped: boolean;
+    mapKeyValue: number;
+    selectorNotifications: number;
+    scopeDisposed: boolean;
+  } | null>(null);
   const resourceRef = useRef<ReturnType<typeof createAsyncResource<{ query: string; fetchedAt: string; latencyMs: number }, string>> | null>(null);
   const querySigRef = useRef(signal('valdevra-edge', { name: 'workbench.resource.query' }));
   const [resourceView, setResourceView] = useState<{
@@ -5217,26 +7282,42 @@ export function SecurityCacheWorkbench() {
     setCacheCounter((n) => n + 1);
     const key = `product:${nextNum}`;
     tagCache.set(key, { id: nextNum, sku: `VWF-${nextNum}` }, { namespace: 'edge', tags: ['catalog', `item:${nextNum}`] });
+    let serverNote = '';
     if (serverSecurityReady) {
-      await fetch('/api/valdevra/cache/tag-demo', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ action: 'set', key, namespace: 'edge', tags: ['catalog', `item:${nextNum}`] }),
-      }).catch(() => {});
+      try {
+        const res = await fetch('/api/valdevra/cache/tag-demo', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ action: 'set', key, namespace: 'edge', tags: ['catalog', `item:${nextNum}`] }),
+        });
+        if (!res.ok) {
+          serverNote = ` · server sync HTTP ${res.status}`;
+        }
+      } catch (err) {
+        serverNote = ` · server sync error: ${err instanceof Error ? err.message : 'network failure'}`;
+      }
     }
-    syncTagCacheUi(`Inserted edge:${key} (tags: catalog, item:${nextNum}) · LRU capacity=4`);
+    syncTagCacheUi(`Inserted edge:${key} (tags: catalog, item:${nextNum}) · LRU capacity=4${serverNote}`);
   };
 
   const handleCacheInvalidateCatalog = async () => {
     const count = tagCache.invalidateTag('catalog');
+    let serverNote = '';
     if (serverSecurityReady) {
-      await fetch('/api/valdevra/cache/tag-demo', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ action: 'invalidateTag', tag: 'catalog' }),
-      }).catch(() => {});
+      try {
+        const res = await fetch('/api/valdevra/cache/tag-demo', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ action: 'invalidateTag', tag: 'catalog' }),
+        });
+        if (!res.ok) {
+          serverNote = ` · server sync HTTP ${res.status}`;
+        }
+      } catch (err) {
+        serverNote = ` · server sync error: ${err instanceof Error ? err.message : 'network failure'}`;
+      }
     }
-    syncTagCacheUi(`Invalidated tag "catalog" -> purged ${count} entries across namespaces`);
+    syncTagCacheUi(`Invalidated tag "catalog" -> purged ${count} entries across namespaces${serverNote}`);
   };
 
   const handleTriggerRapidSwitch = async () => {
@@ -5253,6 +7334,63 @@ export function SecurityCacheWorkbench() {
     setTickNote(`Mutated before tick -> replicas=${reactiveState.replicas}`);
     await nextTick();
     setTickNote(`nextTick() settled · watchHistory=${watchHistory.length + 1} transitions`);
+  };
+
+  const handleRunDagScopeCheck = () => {
+    const src = signal(2);
+    const left = computed(() => src.get() * 2);
+    const right = computed(() => src.get() + 10);
+    let diamondComputes = 0;
+    const sum = computed(() => {
+      diamondComputes += 1;
+      return left.get() + right.get();
+    });
+    const parity = computed(() => src.get() % 2);
+    let parityEffects = 0;
+    let effectRuns = 0;
+    let latestSum = 0;
+
+    const scope = effectScope();
+    const mapStore = reactive(new Map<string, number>([['selected', 1]]));
+    const isSelected = createSelector(() => mapStore.get('selected') ?? 0);
+    let selRuns = 0;
+    let cleanedUp = false;
+
+    scope.run(() => {
+      onScopeDispose(() => {
+        cleanedUp = true;
+      });
+      effect(() => {
+        effectRuns += 1;
+        latestSum = sum.get();
+      });
+      effect(() => {
+        parityEffects += 1;
+        void parity.get();
+      });
+      effect(() => {
+        if (isSelected(3)) {
+          selRuns += 1;
+        }
+      });
+    });
+
+    src.set(4); // parity stays 0 (2%2 === 4%2), so parityEffects stays 1! Diamond computes & effect run 2 times total.
+    mapStore.set('unrelated', 99);
+    mapStore.set('selected', 3);
+    const mapVal = mapStore.get('selected') ?? 0;
+    scope.stop();
+    src.set(6); // Must NOT increment effectRuns after scope.stop()
+
+    setDagReport({
+      diamondValue: latestSum,
+      diamondComputes,
+      effectRuns,
+      earlyCutoffSkipped: parityEffects === 1,
+      mapKeyValue: mapVal,
+      selectorNotifications: selRuns,
+      scopeDisposed: cleanedUp && !scope.active,
+    });
   };
 
   return (
@@ -5539,8 +7677,37 @@ export function SecurityCacheWorkbench() {
                     <div className="mt-1 text-rose-700 dark:text-rose-400">{uploadResult.errors.join(' | ')}</div>
                   )}
                   <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 break-all">
-                    Sanitized HTML: {sanitizedHtml}
+                    Sanitized HTML (mXSS/entity-safe): {sanitizedHtml}
                   </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const signer = createRequestSigner({
+                        secret: generateCspNonce(24),
+                        toleranceMs: 300_000,
+                      });
+                      const csrf = createCsrfTokenManager({
+                        secret: generateCspNonce(24),
+                      });
+                      const payload = '{"event":"deploy.ready","id":"rel_41"}';
+                      const sig = await signer.sign(payload);
+                      const okVerify = await signer.verify({ payload, headerValue: sig.headerValue });
+                      const issuedCsrf = await csrf.issueToken('studio');
+                      const okCsrf = await csrf.verifyToken(issuedCsrf.token, issuedCsrf.token);
+                      const blockedUrl = sanitizeUrl('jav&#x09;ascript:alert(1)');
+                      setWebhookStatus(
+                        `HMAC=${okVerify.valid ? 'VALID' : 'FAIL'} · CSRF=${okCsrf.valid ? 'VALID' : 'FAIL'} · URL=${blockedUrl} · COOP=${hardenedHeaders['cross-origin-opener-policy']}`
+                      );
+                    }}
+                    className="whitespace-nowrap shrink-0 rounded border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    Verify HMAC, CSRF &amp; COOP Headers
+                  </button>
+                  <span className="font-mono text-[11px] text-slate-600 dark:text-slate-400 break-all">
+                    {webhookStatus}
+                  </span>
                 </div>
               </div>
             </div>
@@ -5678,18 +7845,18 @@ export function SecurityCacheWorkbench() {
               {cacheLog}
             </div>
 
-            <div className="grid grid-cols-3 gap-2 font-mono text-xs tabular-nums">
-              <div className="rounded border border-slate-200 p-2 dark:border-slate-800">
+            <div className="grid grid-cols-1 gap-2 font-mono text-xs tabular-nums sm:grid-cols-3">
+              <div className="min-w-0 rounded border border-slate-200 p-2.5 dark:border-slate-800">
                 <div className="text-slate-500">Hits / Misses</div>
                 <div className="font-semibold text-slate-900 dark:text-slate-100">
                   {cacheStats.hits} / {cacheStats.misses}
                 </div>
               </div>
-              <div className="rounded border border-slate-200 p-2 dark:border-slate-800">
+              <div className="min-w-0 rounded border border-slate-200 p-2.5 dark:border-slate-800">
                 <div className="text-slate-500">LRU Evictions</div>
                 <div className="font-semibold text-slate-900 dark:text-slate-100">{cacheStats.evictions}</div>
               </div>
-              <div className="rounded border border-slate-200 p-2 dark:border-slate-800">
+              <div className="min-w-0 rounded border border-slate-200 p-2.5 dark:border-slate-800">
                 <div className="text-slate-500">Tag Invalidations</div>
                 <div className="font-semibold text-slate-900 dark:text-slate-100">{cacheStats.tagInvalidations}</div>
               </div>
@@ -5730,18 +7897,18 @@ export function SecurityCacheWorkbench() {
               </span>
             </div>
 
-            <div className="grid grid-cols-3 gap-2 font-mono text-xs">
-              <div className="rounded border border-slate-200 p-2 dark:border-slate-800">
+            <div className="grid grid-cols-1 gap-2 font-mono text-xs sm:grid-cols-3">
+              <div className="min-w-0 rounded border border-slate-200 p-2.5 dark:border-slate-800">
                 <div className="text-slate-500">Service</div>
                 <div className="font-semibold text-slate-900 dark:text-slate-100">{reactiveSnapshot.service}</div>
               </div>
-              <div className="rounded border border-slate-200 p-2 dark:border-slate-800">
+              <div className="min-w-0 rounded border border-slate-200 p-2.5 dark:border-slate-800">
                 <div className="text-slate-500">Replicas</div>
                 <div className="font-semibold tabular-nums text-slate-900 dark:text-slate-100">
                   {reactiveSnapshot.replicas}
                 </div>
               </div>
-              <div className="rounded border border-slate-200 p-2 dark:border-slate-800">
+              <div className="min-w-0 rounded border border-slate-200 p-2.5 dark:border-slate-800">
                 <div className="text-slate-500">Canary</div>
                 <div className="font-semibold text-slate-900 dark:text-slate-100">
                   {reactiveSnapshot.canary ? 'ON' : 'OFF'}
@@ -5767,7 +7934,25 @@ export function SecurityCacheWorkbench() {
               >
                 Toggle Service Name
               </button>
+              <button
+                type="button"
+                onClick={handleRunDagScopeCheck}
+                className="whitespace-nowrap shrink-0 rounded border border-emerald-600 px-3 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-50 dark:border-emerald-500 dark:text-emerald-300 dark:hover:bg-emerald-950/30"
+              >
+                Verify Zero-Glitch DAG &amp; Map Scope
+              </button>
             </div>
+
+            {dagReport && (
+              <div className="rounded border border-emerald-200 bg-emerald-50 p-2.5 font-mono text-xs text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-200">
+                <div>
+                  Diamond A-&gt;B/C-&gt;D={dagReport.diamondValue} (computes={dagReport.diamondComputes}, effects={dagReport.effectRuns}, earlyCutoff={dagReport.earlyCutoffSkipped ? 'SKIPPED' : 'ran'})
+                </div>
+                <div className="mt-0.5">
+                  Map[selected]={dagReport.mapKeyValue} · selectorRuns={dagReport.selectorNotifications} · effectScope.disposed={dagReport.scopeDisposed ? 'true' : 'false'}
+                </div>
+              </div>
+            )}
 
             <div className="rounded border border-slate-200 bg-slate-50 p-2 font-mono text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300">
               {tickNote}
@@ -5805,18 +7990,18 @@ export function SecurityCacheWorkbench() {
                 Refetch
               </button>
             </div>
-            <div className="grid grid-cols-3 gap-2 font-mono text-xs tabular-nums">
-              <div className="rounded border border-slate-200 p-2 dark:border-slate-800">
+            <div className="grid grid-cols-1 gap-2 font-mono text-xs tabular-nums sm:grid-cols-3">
+              <div className="min-w-0 rounded border border-slate-200 p-2.5 dark:border-slate-800">
                 <div className="text-slate-500">Status</div>
                 <div className="font-semibold text-slate-900 dark:text-slate-100">{resourceView.status}</div>
               </div>
-              <div className="rounded border border-slate-200 p-2 dark:border-slate-800">
+              <div className="min-w-0 rounded border border-slate-200 p-2.5 dark:border-slate-800">
                 <div className="text-slate-500">Loading</div>
                 <div className="font-semibold text-slate-900 dark:text-slate-100">
                   {resourceView.loading ? 'true' : 'false'}
                 </div>
               </div>
-              <div className="rounded border border-slate-200 p-2 dark:border-slate-800">
+              <div className="min-w-0 rounded border border-slate-200 p-2.5 dark:border-slate-800">
                 <div className="text-slate-500">Aborted Stale</div>
                 <div className="font-semibold text-slate-900 dark:text-slate-100">{resourceView.abortCount}</div>
               </div>

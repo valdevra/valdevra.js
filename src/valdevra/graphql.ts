@@ -1,3 +1,5 @@
+import { UNSAFE_KEYS as UNSAFE_GRAPHQL_KEYS } from './htmlInternals.ts';
+import { setOwn } from './runtimeInternals.ts';
 import type { Schema } from './validator.ts';
 import type { TableDefinition } from './repository.ts';
 
@@ -91,12 +93,17 @@ export interface DataLoader<K, V> {
   getStats(): DataLoaderStats;
 }
 
+function normalizePositiveLimit(value: number | undefined, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(1, Math.floor(value));
+}
+
 export function createDataLoader<K, V>(
   batchLoadFn: (keys: readonly K[]) => Promise<Array<V | Error>>,
   options: { cache?: boolean; maxBatchSize?: number } = {}
 ): DataLoader<K, V> {
   const enableCache = options.cache !== false;
-  const maxBatchSize = Math.max(1, options.maxBatchSize ?? 250);
+  const maxBatchSize = normalizePositiveLimit(options.maxBatchSize, 250);
   const cache = new Map<K, Promise<V>>();
   let queue: Array<{
     key: K;
@@ -149,34 +156,36 @@ export function createDataLoader<K, V>(
     }
   }
 
+  function load(key: K): Promise<V> {
+    stats.keysRequested += 1;
+    if (enableCache && cache.has(key)) {
+      stats.cacheHits += 1;
+      return cache.get(key)!;
+    }
+
+    const promise = new Promise<V>((resolve, reject) => {
+      queue.push({ key, resolve, reject });
+      if (!scheduled) {
+        scheduled = true;
+        queueMicrotask(() => {
+          void dispatchQueue();
+        });
+      }
+    });
+
+    if (enableCache) {
+      cache.set(key, promise);
+    }
+    return promise;
+  }
+
   return {
-    load(key: K): Promise<V> {
-      stats.keysRequested += 1;
-      if (enableCache && cache.has(key)) {
-        stats.cacheHits += 1;
-        return cache.get(key)!;
-      }
-
-      const promise = new Promise<V>((resolve, reject) => {
-        queue.push({ key, resolve, reject });
-        if (!scheduled) {
-          scheduled = true;
-          queueMicrotask(() => {
-            void dispatchQueue();
-          });
-        }
-      });
-
-      if (enableCache) {
-        cache.set(key, promise);
-      }
-      return promise;
-    },
+    load,
 
     loadMany(keys: K[]): Promise<Array<V | Error>> {
       return Promise.all(
         keys.map((k) =>
-          this.load(k).catch((err) => (err instanceof Error ? err : new Error(String(err))))
+          load(k).catch((err) => (err instanceof Error ? err : new Error(String(err))))
         )
       );
     },
@@ -458,8 +467,17 @@ function tokenizeGraphql(source: string): Token[] {
             if (esc === 'n') out += '\n';
             else if (esc === 't') out += '\t';
             else if (esc === 'r') out += '\r';
+            else if (esc === 'b') out += '\b';
+            else if (esc === 'f') out += '\f';
             else if (esc === '"' || esc === '\\' || esc === '/') out += esc;
-            else out += esc ?? '';
+            else if (esc === 'u') {
+              const hex = source.slice(i + 1, i + 5);
+              if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+                throw new GraphqlSyntaxError(`Invalid Unicode escape sequence in GraphQL string at position ${i}`, i);
+              }
+              out += String.fromCharCode(Number.parseInt(hex, 16));
+              i += 4;
+            } else out += esc ?? '';
             i++;
           } else {
             out += source[i++];
@@ -485,12 +503,18 @@ function tokenizeGraphql(source: string): Token[] {
       if (source[i] === '.') {
         isFloat = true;
         i++;
+        if (i >= len || source[i] < '0' || source[i] > '9') {
+          throw new GraphqlSyntaxError(`Invalid float literal at position ${start}`, start);
+        }
         while (i < len && source[i] >= '0' && source[i] <= '9') i++;
       }
       if (source[i] === 'e' || source[i] === 'E') {
         isFloat = true;
         i++;
         if (source[i] === '+' || source[i] === '-') i++;
+        if (i >= len || source[i] < '0' || source[i] > '9') {
+          throw new GraphqlSyntaxError(`Invalid exponent in number literal at position ${start}`, start);
+        }
         while (i < len && source[i] >= '0' && source[i] <= '9') i++;
       }
       tokens.push({
@@ -586,12 +610,46 @@ export interface ParsedGraphqlDocument {
   fragments: Map<string, FragmentNode>;
 }
 
+function setSafeGraphqlField(target: Record<string, unknown>, key: string, value: unknown): void {
+  if (!key || UNSAFE_GRAPHQL_KEYS.has(key)) return;
+  setOwn(target, key, value);
+}
+
+function sanitizeGraphqlInput<T = unknown>(value: T, depth = 0): T {
+  if (value === null || typeof value !== 'object') return value;
+  if (depth > 32) {
+    throw new GraphqlExecutionError(
+      'GraphQL input exceeds maximum nesting depth (32)',
+      'BAD_USER_INPUT'
+    );
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeGraphqlInput(item, depth + 1)) as unknown as T;
+  }
+  const clean: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (UNSAFE_GRAPHQL_KEYS.has(k)) continue;
+    setSafeGraphqlField(clean, k, sanitizeGraphqlInput(v, depth + 1));
+  }
+  return clean as T;
+}
+
 export function parseGraphqlDocument(source: string): ParsedGraphqlDocument {
   const tokens = tokenizeGraphql(source);
+  const MAX_PARSE_DEPTH = 64;
   let cursor = 0;
 
   const peek = () => tokens[cursor];
   const consume = () => tokens[cursor++];
+
+  function assertParseDepth(depth: number): void {
+    if (depth > MAX_PARSE_DEPTH) {
+      throw new GraphqlSyntaxError(
+        `GraphQL document exceeds maximum parse nesting depth (${MAX_PARSE_DEPTH})`,
+        peek().pos
+      );
+    }
+  }
 
   function expect(kind: TokenKind, value?: string): Token {
     const tok = peek();
@@ -614,10 +672,11 @@ export function parseGraphqlDocument(source: string): ParsedGraphqlDocument {
     return false;
   }
 
-  function parseTypeString(): { type: string; required: boolean } {
+  function parseTypeString(depth = 0): { type: string; required: boolean } {
+    assertParseDepth(depth);
     let type = '';
     if (skipPunct('[')) {
-      const inner = parseTypeString();
+      const inner = parseTypeString(depth + 1);
       expect('PUNCT', ']');
       type = `[${inner.type}]`;
     } else {
@@ -628,7 +687,8 @@ export function parseGraphqlDocument(source: string): ParsedGraphqlDocument {
     return { type, required };
   }
 
-  function parseValue(): ValueNode {
+  function parseValue(depth = 0): ValueNode {
+    assertParseDepth(depth);
     const tok = peek();
     if (skipPunct('$')) {
       return { kind: 'Variable', name: expect('NAME').value };
@@ -656,7 +716,7 @@ export function parseGraphqlDocument(source: string): ParsedGraphqlDocument {
       const values: ValueNode[] = [];
       while (!skipPunct(']')) {
         if (peek().kind === 'EOF') throw new GraphqlSyntaxError('Unterminated list literal', tok.pos);
-        values.push(parseValue());
+        values.push(parseValue(depth + 1));
       }
       return { kind: 'List', values };
     }
@@ -666,36 +726,47 @@ export function parseGraphqlDocument(source: string): ParsedGraphqlDocument {
         if (peek().kind === 'EOF') throw new GraphqlSyntaxError('Unterminated input object', tok.pos);
         const name = expect('NAME').value;
         expect('PUNCT', ':');
-        fields.push({ name, value: parseValue() });
+        fields.push({ name, value: parseValue(depth + 1) });
       }
       return { kind: 'Object', fields };
     }
     throw new GraphqlSyntaxError(`Unexpected token "${tok.value || tok.kind}" in value`, tok.pos);
   }
 
-  function parseArguments(): Record<string, ValueNode> {
+  function parseArguments(depth = 0): Record<string, ValueNode> {
+    assertParseDepth(depth);
     const args: Record<string, ValueNode> = {};
     if (!skipPunct('(')) return args;
     while (!skipPunct(')')) {
       if (peek().kind === 'EOF') throw new GraphqlSyntaxError('Unterminated argument list', peek().pos);
       const name = expect('NAME').value;
       expect('PUNCT', ':');
-      args[name] = parseValue();
+      const val = parseValue(depth + 1);
+      if (!UNSAFE_GRAPHQL_KEYS.has(name)) {
+        Object.defineProperty(args, name, {
+          value: val,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      }
     }
     return args;
   }
 
-  function parseDirectives(): DirectiveNode[] {
+  function parseDirectives(depth = 0): DirectiveNode[] {
+    assertParseDepth(depth);
     const dirs: DirectiveNode[] = [];
     while (skipPunct('@')) {
       const name = expect('NAME').value;
-      const args = parseArguments();
+      const args = parseArguments(depth + 1);
       dirs.push({ name, args });
     }
     return dirs;
   }
 
-  function parseSelectionSet(): SelectionNode[] {
+  function parseSelectionSet(depth = 0): SelectionNode[] {
+    assertParseDepth(depth);
     expect('PUNCT', '{');
     const selections: SelectionNode[] = [];
     while (!skipPunct('}')) {
@@ -708,17 +779,17 @@ export function parseGraphqlDocument(source: string): ParsedGraphqlDocument {
         if (peek().kind === 'NAME' && peek().value === 'on') {
           consume();
           const typeCondition = expect('NAME').value;
-          const directives = parseDirectives();
-          const selectionSet = parseSelectionSet();
+          const directives = parseDirectives(depth + 1);
+          const selectionSet = parseSelectionSet(depth + 1);
           selections.push({
             kind: 'InlineFragment',
             typeCondition,
             directives,
             selectionSet,
           });
-        } else if (peek().kind === 'PUNCT' && peek().value === '{') {
-          const directives = parseDirectives();
-          const selectionSet = parseSelectionSet();
+        } else if (peek().kind === 'PUNCT' && (peek().value === '{' || peek().value === '@')) {
+          const directives = parseDirectives(depth + 1);
+          const selectionSet = parseSelectionSet(depth + 1);
           selections.push({
             kind: 'InlineFragment',
             directives,
@@ -726,7 +797,7 @@ export function parseGraphqlDocument(source: string): ParsedGraphqlDocument {
           });
         } else {
           const name = expect('NAME').value;
-          const directives = parseDirectives();
+          const directives = parseDirectives(depth + 1);
           selections.push({ kind: 'FragmentSpread', name, directives });
         }
         continue;
@@ -739,10 +810,10 @@ export function parseGraphqlDocument(source: string): ParsedGraphqlDocument {
         alias = firstName;
         name = expect('NAME').value;
       }
-      const args = parseArguments();
-      const directives = parseDirectives();
+      const args = parseArguments(depth + 1);
+      const directives = parseDirectives(depth + 1);
       const selectionSet =
-        peek().kind === 'PUNCT' && peek().value === '{' ? parseSelectionSet() : undefined;
+        peek().kind === 'PUNCT' && peek().value === '{' ? parseSelectionSet(depth + 1) : undefined;
       selections.push({
         kind: 'Field',
         alias,
@@ -763,8 +834,8 @@ export function parseGraphqlDocument(source: string): ParsedGraphqlDocument {
       expect('PUNCT', '$');
       const name = expect('NAME').value;
       expect('PUNCT', ':');
-      const { type, required } = parseTypeString();
-      const defaultValue = skipPunct('=') ? parseValue() : undefined;
+      const { type, required } = parseTypeString(0);
+      const defaultValue = skipPunct('=') ? parseValue(0) : undefined;
       vars.push({ name, type, required, defaultValue });
     }
     return vars;
@@ -826,7 +897,10 @@ export function parseGraphqlDocument(source: string): ParsedGraphqlDocument {
 function resolveAstValue(node: ValueNode, variables: Record<string, unknown>): unknown {
   switch (node.kind) {
     case 'Variable':
-      return variables[node.name];
+      return !UNSAFE_GRAPHQL_KEYS.has(node.name) &&
+        Object.prototype.hasOwnProperty.call(variables, node.name)
+        ? variables[node.name]
+        : undefined;
     case 'Int':
     case 'Float':
     case 'String':
@@ -840,7 +914,7 @@ function resolveAstValue(node: ValueNode, variables: Record<string, unknown>): u
     case 'Object': {
       const out: Record<string, unknown> = {};
       for (const f of node.fields) {
-        out[f.name] = resolveAstValue(f.value, variables);
+        setSafeGraphqlField(out, f.name, resolveAstValue(f.value, variables));
       }
       return out;
     }
@@ -881,12 +955,22 @@ function measureSelectionDepthAndComplexity(
   selections: SelectionNode[],
   fragments: Map<string, FragmentNode>,
   depth = 1,
-  visitedFragments = new Set<string>()
+  visitedFragments = new Set<string>(),
+  maxComplexity = Infinity,
+  budget: { complexity: number; visits: number } = { complexity: 0, visits: 0 }
 ): { depth: number; complexity: number } {
   let maxDepth = depth;
-  let complexity = 0;
+  const maxVisits = Number.isFinite(maxComplexity) ? Math.max(maxComplexity * 8, 2000) : Infinity;
 
   for (const sel of selections) {
+    budget.visits += 1;
+    if (budget.visits > maxVisits) {
+      throw new GraphqlExecutionError(
+        `GraphQL query complexity exceeds max allowed ${maxComplexity}`,
+        'MAX_COMPLEXITY_EXCEEDED'
+      );
+    }
+
     if (sel.kind === 'FragmentSpread') {
       if (visitedFragments.has(sel.name)) {
         throw new GraphqlExecutionError(
@@ -902,10 +986,11 @@ function measureSelectionDepthAndComplexity(
           frag.selectionSet,
           fragments,
           depth,
-          nextVisited
+          nextVisited,
+          maxComplexity,
+          budget
         );
         maxDepth = Math.max(maxDepth, sub.depth);
-        complexity += sub.complexity;
       }
       continue;
     }
@@ -915,27 +1000,35 @@ function measureSelectionDepthAndComplexity(
         sel.selectionSet,
         fragments,
         depth,
-        visitedFragments
+        visitedFragments,
+        maxComplexity,
+        budget
       );
       maxDepth = Math.max(maxDepth, sub.depth);
-      complexity += sub.complexity;
       continue;
     }
 
-    complexity += 1;
+    budget.complexity += 1;
+    if (budget.complexity > maxComplexity) {
+      throw new GraphqlExecutionError(
+        `GraphQL query complexity ${budget.complexity} exceeds max allowed ${maxComplexity}`,
+        'MAX_COMPLEXITY_EXCEEDED'
+      );
+    }
     if (sel.selectionSet && sel.selectionSet.length > 0) {
       const sub = measureSelectionDepthAndComplexity(
         sel.selectionSet,
         fragments,
         depth + 1,
-        visitedFragments
+        visitedFragments,
+        maxComplexity,
+        budget
       );
       maxDepth = Math.max(maxDepth, sub.depth);
-      complexity += sub.complexity;
     }
   }
 
-  return { depth: maxDepth, complexity };
+  return { depth: maxDepth, complexity: budget.complexity };
 }
 
 function buildIntrospectionObject(
@@ -974,7 +1067,14 @@ function buildIntrospectionObject(
           type: {
             name: isList ? null : namedType,
             kind: nonNull ? 'NON_NULL' : isList ? 'LIST' : 'OBJECT',
-            ofType: { name: namedType, kind: schema.types.has(namedType) ? 'OBJECT' : 'SCALAR' },
+            ofType: {
+              name: namedType,
+              kind: schema.types.has(namedType)
+                ? 'OBJECT'
+                : schema.enums.has(namedType)
+                  ? 'ENUM'
+                  : 'SCALAR',
+            },
           },
         };
       }),
@@ -991,7 +1091,9 @@ export async function executeGraphql<TContext = Record<string, unknown>>(options
   contextValue?: TContext;
   maxDepth?: number;
   maxComplexity?: number;
+  exposeErrors?: boolean;
 }): Promise<GraphqlExecutionResult> {
+  const exposeErrors = options.exposeErrors !== false;
   const start = performance.now();
   const errors: GraphqlFormattedError[] = [];
 
@@ -1038,11 +1140,17 @@ export async function executeGraphql<TContext = Record<string, unknown>>(options
     operation = doc.operations[0];
   }
 
-  const maxDepth = options.maxDepth ?? 8;
-  const maxComplexity = options.maxComplexity ?? 250;
+  const maxDepth = normalizePositiveLimit(options.maxDepth, 8);
+  const maxComplexity = normalizePositiveLimit(options.maxComplexity, 250);
   let metrics: { depth: number; complexity: number };
   try {
-    metrics = measureSelectionDepthAndComplexity(operation.selectionSet, doc.fragments);
+    metrics = measureSelectionDepthAndComplexity(
+      operation.selectionSet,
+      doc.fragments,
+      1,
+      new Set<string>(),
+      maxComplexity
+    );
   } catch (err) {
     return {
       data: null,
@@ -1079,13 +1187,46 @@ export async function executeGraphql<TContext = Record<string, unknown>>(options
   }
 
   // Coerce variables + apply default values
-  const supplied = options.variableValues ?? {};
-  const coercedVars: Record<string, unknown> = { ...supplied };
+  let supplied: Record<string, unknown>;
+  try {
+    supplied = sanitizeGraphqlInput(options.variableValues ?? {});
+  } catch (err) {
+    return {
+      data: null,
+      errors: [
+        {
+          message: err instanceof Error ? err.message : 'Invalid GraphQL variables',
+          extensions: {
+            code: err instanceof GraphqlExecutionError ? err.code : 'BAD_USER_INPUT',
+          },
+        },
+      ],
+    };
+  }
+  const coercedVars: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(supplied)) {
+    setSafeGraphqlField(coercedVars, k, v);
+  }
   for (const varDef of operation.variables) {
-    if (coercedVars[varDef.name] === undefined && varDef.defaultValue !== undefined) {
-      coercedVars[varDef.name] = resolveAstValue(varDef.defaultValue, coercedVars);
+    if (UNSAFE_GRAPHQL_KEYS.has(varDef.name)) {
+      return {
+        data: null,
+        errors: [
+          {
+            message: `Invalid variable name "$${varDef.name}"`,
+            extensions: { code: 'BAD_USER_INPUT', variable: varDef.name },
+          },
+        ],
+      };
     }
-    if (varDef.required && (coercedVars[varDef.name] === undefined || coercedVars[varDef.name] === null)) {
+    const hasVar = Object.prototype.hasOwnProperty.call(coercedVars, varDef.name);
+    if ((!hasVar || coercedVars[varDef.name] === undefined) && varDef.defaultValue !== undefined) {
+      setSafeGraphqlField(coercedVars, varDef.name, resolveAstValue(varDef.defaultValue, coercedVars));
+    }
+    const resolvedVar = Object.prototype.hasOwnProperty.call(coercedVars, varDef.name)
+      ? coercedVars[varDef.name]
+      : undefined;
+    if (varDef.required && (resolvedVar === undefined || resolvedVar === null)) {
       return {
         data: null,
         errors: [
@@ -1117,7 +1258,8 @@ export async function executeGraphql<TContext = Record<string, unknown>>(options
 
   function collectFields(
     objectTypeName: string,
-    selections: SelectionNode[]
+    selections: SelectionNode[],
+    visitedFragments = new Set<string>()
   ): Array<Extract<SelectionNode, { kind: 'Field' }>> {
     const out: Array<Extract<SelectionNode, { kind: 'Field' }>> = [];
     for (const sel of selections) {
@@ -1125,13 +1267,21 @@ export async function executeGraphql<TContext = Record<string, unknown>>(options
       if (sel.kind === 'Field') {
         out.push(sel);
       } else if (sel.kind === 'FragmentSpread') {
+        if (visitedFragments.has(sel.name)) continue;
         const frag = doc.fragments.get(sel.name);
-        if (frag && (frag.typeCondition === objectTypeName || objectTypeName === 'Query')) {
-          out.push(...collectFields(objectTypeName, frag.selectionSet));
+        if (
+          frag &&
+          (objectTypeName === '' ||
+            frag.typeCondition === objectTypeName ||
+            objectTypeName === 'Query')
+        ) {
+          const nextVisited = new Set(visitedFragments);
+          nextVisited.add(sel.name);
+          out.push(...collectFields(objectTypeName, frag.selectionSet, nextVisited));
         }
       } else if (sel.kind === 'InlineFragment') {
-        if (!sel.typeCondition || sel.typeCondition === objectTypeName) {
-          out.push(...collectFields(objectTypeName, sel.selectionSet));
+        if (!sel.typeCondition || objectTypeName === '' || sel.typeCondition === objectTypeName) {
+          out.push(...collectFields(objectTypeName, sel.selectionSet, visitedFragments));
         }
       }
     }
@@ -1163,9 +1313,40 @@ export async function executeGraphql<TContext = Record<string, unknown>>(options
       namedType === 'Int' ||
       namedType === 'Float' ||
       namedType === 'Boolean' ||
-      namedType === 'JSON' ||
       options.schema.enums.has(namedType)
     ) {
+      return rawValue;
+    }
+
+    if (namedType === 'JSON') {
+      const checkJsonAcyclic = (val: unknown, depth = 0, ancestors = new WeakSet<object>()): void => {
+        if (val === null || typeof val !== 'object') return;
+        if (depth > 64) {
+          throw new GraphqlExecutionError(
+            'GraphQL JSON scalar exceeded maximum nesting depth (64)',
+            'MAX_PROJECTION_DEPTH'
+          );
+        }
+        if (ancestors.has(val)) {
+          throw new GraphqlExecutionError(
+            'Circular object reference detected in GraphQL JSON value',
+            'CIRCULAR_REFERENCE'
+          );
+        }
+        ancestors.add(val);
+        try {
+          if (Array.isArray(val)) {
+            for (const item of val) checkJsonAcyclic(item, depth + 1, ancestors);
+          } else {
+            for (const v of Object.values(val as Record<string, unknown>)) {
+              checkJsonAcyclic(v, depth + 1, ancestors);
+            }
+          }
+        } finally {
+          ancestors.delete(val);
+        }
+      };
+      checkJsonAcyclic(rawValue);
       return rawValue;
     }
 
@@ -1183,25 +1364,73 @@ export async function executeGraphql<TContext = Record<string, unknown>>(options
 
   function projectPlainObject(
     record: Record<string, unknown>,
-    selections: SelectionNode[]
+    selections: SelectionNode[],
+    depth = 0,
+    ancestors = new WeakSet<object>()
   ): Record<string, unknown> {
-    const out: Record<string, unknown> = {};
-    for (const sel of collectFields('', selections)) {
-      const responseKey = sel.alias ?? sel.name;
-      const val = record[sel.name];
-      if (val && typeof val === 'object' && !Array.isArray(val) && sel.selectionSet) {
-        out[responseKey] = projectPlainObject(val as Record<string, unknown>, sel.selectionSet);
-      } else if (Array.isArray(val) && sel.selectionSet) {
-        out[responseKey] = val.map((item) =>
-          item && typeof item === 'object'
-            ? projectPlainObject(item as Record<string, unknown>, sel.selectionSet!)
-            : item
-        );
-      } else {
-        out[responseKey] = val ?? null;
-      }
+    if (depth > 64) {
+      throw new GraphqlExecutionError(
+        'GraphQL object projection exceeded maximum nesting depth (64)',
+        'MAX_PROJECTION_DEPTH'
+      );
     }
-    return out;
+    if (ancestors.has(record)) {
+      throw new GraphqlExecutionError(
+        'Circular object reference detected during GraphQL object projection',
+        'CIRCULAR_REFERENCE'
+      );
+    }
+    ancestors.add(record);
+    const out: Record<string, unknown> = {};
+    try {
+      for (const sel of collectFields('', selections)) {
+        const responseKey = sel.alias ?? sel.name;
+        if (UNSAFE_GRAPHQL_KEYS.has(responseKey)) continue;
+        const val =
+          !UNSAFE_GRAPHQL_KEYS.has(sel.name) &&
+          Object.prototype.hasOwnProperty.call(record, sel.name)
+            ? record[sel.name]
+            : undefined;
+        if (val && typeof val === 'object' && !Array.isArray(val) && sel.selectionSet) {
+          setSafeGraphqlField(
+            out,
+            responseKey,
+            projectPlainObject(val as Record<string, unknown>, sel.selectionSet, depth + 1, ancestors)
+          );
+        } else if (Array.isArray(val) && sel.selectionSet) {
+          if (ancestors.has(val)) {
+            throw new GraphqlExecutionError(
+              'Circular array reference detected during GraphQL object projection',
+              'CIRCULAR_REFERENCE'
+            );
+          }
+          ancestors.add(val);
+          try {
+            setSafeGraphqlField(
+              out,
+              responseKey,
+              val.map((item) =>
+                item && typeof item === 'object' && !Array.isArray(item)
+                  ? projectPlainObject(
+                      item as Record<string, unknown>,
+                      sel.selectionSet!,
+                      depth + 1,
+                      ancestors
+                    )
+                  : item
+              )
+            );
+          } finally {
+            ancestors.delete(val);
+          }
+        } else {
+          setSafeGraphqlField(out, responseKey, val ?? null);
+        }
+      }
+      return out;
+    } finally {
+      ancestors.delete(record);
+    }
   }
 
   async function executeField(
@@ -1215,10 +1444,16 @@ export async function executeGraphql<TContext = Record<string, unknown>>(options
     }
 
     if (objectType.name === 'Query' && fieldNode.name === '__schema') {
+      const schemaTypeNames = Array.from(
+        new Set([
+          ...options.schema.types.keys(),
+          ...options.schema.enums.keys(),
+        ])
+      );
       const schemaObj = {
         queryType: { name: 'Query' },
         mutationType: options.schema.mutation ? { name: 'Mutation' } : null,
-        types: Array.from(options.schema.types.keys())
+        types: schemaTypeNames
           .map((t) => buildIntrospectionObject(options.schema, t))
           .filter(Boolean),
         directives: [
@@ -1232,13 +1467,18 @@ export async function executeGraphql<TContext = Record<string, unknown>>(options
     }
 
     if (objectType.name === 'Query' && fieldNode.name === '__type') {
-      const nameArg = fieldNode.args.name ? String(resolveAstValue(fieldNode.args.name, coercedVars)) : '';
+      const rawName = fieldNode.args.name ? resolveAstValue(fieldNode.args.name, coercedVars) : '';
+      const nameArg = typeof rawName === 'string' ? rawName : '';
       const info = buildIntrospectionObject(options.schema, nameArg);
       if (!info) return null;
       return fieldNode.selectionSet ? projectPlainObject(info, fieldNode.selectionSet) : info;
     }
 
-    const fieldDef = objectType.fields[fieldNode.name];
+    const fieldDef =
+      !UNSAFE_GRAPHQL_KEYS.has(fieldNode.name) &&
+      Object.prototype.hasOwnProperty.call(objectType.fields, fieldNode.name)
+        ? objectType.fields[fieldNode.name]
+        : undefined;
     if (!fieldDef) {
       throw new GraphqlExecutionError(
         `Cannot query field "${fieldNode.name}" on type "${objectType.name}"`,
@@ -1250,14 +1490,14 @@ export async function executeGraphql<TContext = Record<string, unknown>>(options
     if (fieldDef.args) {
       for (const [argName, spec] of Object.entries(fieldDef.args)) {
         if (spec.defaultValue !== undefined) {
-          resolvedArgs[argName] = spec.defaultValue;
+          setSafeGraphqlField(resolvedArgs, argName, spec.defaultValue);
         }
       }
     }
     for (const [argName, valNode] of Object.entries(fieldNode.args)) {
       const resolved = resolveAstValue(valNode, coercedVars);
       if (resolved !== undefined) {
-        resolvedArgs[argName] = resolved;
+        setSafeGraphqlField(resolvedArgs, argName, sanitizeGraphqlInput(resolved));
       }
     }
 
@@ -1268,7 +1508,9 @@ export async function executeGraphql<TContext = Record<string, unknown>>(options
           path,
           variableValues: coercedVars,
         })
-      : source?.[fieldNode.name];
+      : source && typeof source === 'object' && Object.prototype.hasOwnProperty.call(source, fieldNode.name)
+        ? source[fieldNode.name]
+        : undefined;
 
     return completeValue(fieldDef.type, raw, fieldNode.selectionSet, path);
   }
@@ -1285,18 +1527,24 @@ export async function executeGraphql<TContext = Record<string, unknown>>(options
 
     const runField = async (f: Extract<SelectionNode, { kind: 'Field' }>) => {
       const responseKey = f.alias ?? f.name;
+      if (UNSAFE_GRAPHQL_KEYS.has(responseKey)) return;
       const fieldPath = [...path, responseKey];
       try {
-        result[responseKey] = await executeField(objectType, source, f, fieldPath);
+        setSafeGraphqlField(result, responseKey, await executeField(objectType, source, f, fieldPath));
       } catch (err) {
+        const isKnownGraphqlErr = err instanceof GraphqlExecutionError;
         errors.push({
-          message: err instanceof Error ? err.message : 'GraphQL field execution error',
+          message: isKnownGraphqlErr
+            ? err.message
+            : exposeErrors && err instanceof Error
+              ? err.message
+              : 'GraphQL field execution error',
           path: fieldPath,
           extensions: {
-            code: err instanceof GraphqlExecutionError ? err.code : 'RESOLVER_ERROR',
+            code: isKnownGraphqlErr ? err.code : 'RESOLVER_ERROR',
           },
         });
-        result[responseKey] = null;
+        setSafeGraphqlField(result, responseKey, null);
       }
     };
 
@@ -1340,11 +1588,64 @@ export interface CreateGraphqlHandlerOptions<TContext = Record<string, unknown>>
   createContext?: (request: Request) => TContext | Promise<TContext>;
   maxDepth?: number;
   maxComplexity?: number;
+  maxBodyBytes?: number;
+  exposeErrors?: boolean;
+}
+
+async function readBoundedGraphqlText(
+  request: Request,
+  maxBytes: number
+): Promise<{ tooLarge: true; text: '' } | { tooLarge: false; text: string }> {
+  const contentLength = Number(request.headers.get('content-length'));
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    return { tooLarge: true, text: '' };
+  }
+  if (!request.body) {
+    return { tooLarge: false, text: '' };
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return { tooLarge: true, text: '' };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Reader already released/cancelled
+    }
+  }
+  const out = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { tooLarge: false, text: new TextDecoder().decode(out) };
+}
+
+function isPlainGraphqlRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 export function createGraphqlHandler<TContext = Record<string, unknown>>(
   options: CreateGraphqlHandlerOptions<TContext>
 ): (request: Request) => Promise<Response> {
+  const maxBodyBytes = options.maxBodyBytes ?? 1_048_576;
+  if (!Number.isSafeInteger(maxBodyBytes) || maxBodyBytes < 1) {
+    throw new RangeError('maxBodyBytes must be a positive safe integer');
+  }
+
   return async (request: Request): Promise<Response> => {
     const method = request.method.toUpperCase();
     let query = '';
@@ -1353,29 +1654,61 @@ export function createGraphqlHandler<TContext = Record<string, unknown>>(
 
     try {
       if (method === 'GET') {
-        const url = new URL(request.url);
+        const url = new URL(request.url, 'http://localhost');
         query = url.searchParams.get('query') ?? '';
         operationName = url.searchParams.get('operationName') ?? undefined;
         const rawVars = url.searchParams.get('variables');
-        if (rawVars) {
-          variableValues = JSON.parse(rawVars) as Record<string, unknown>;
+        if (rawVars !== null && rawVars.trim() !== '') {
+          if (new TextEncoder().encode(rawVars).byteLength > maxBodyBytes) {
+            return new Response(
+              JSON.stringify({ errors: [{ message: 'GraphQL variables payload too large' }] }),
+              {
+                status: 413,
+                headers: { 'content-type': 'application/json; charset=utf-8' },
+              }
+            );
+          }
+          const parsedVars = JSON.parse(rawVars) as unknown;
+          if (parsedVars !== null) {
+            if (!isPlainGraphqlRecord(parsedVars)) {
+              throw new Error('GraphQL variables must be a JSON object');
+            }
+            variableValues = sanitizeGraphqlInput(parsedVars);
+          }
         }
       } else if (method === 'POST') {
         const ct = request.headers.get('content-type') ?? '';
-        const text = await request.text();
-        if (ct.includes('application/graphql')) {
+        const body = await readBoundedGraphqlText(request, maxBodyBytes);
+        if (body.tooLarge) {
+          return new Response(
+            JSON.stringify({ errors: [{ message: 'GraphQL request body too large' }] }),
+            {
+              status: 413,
+              headers: { 'content-type': 'application/json; charset=utf-8' },
+            }
+          );
+        }
+        const text = body.text;
+        const mediaType = ct.split(';')[0].trim().toLowerCase();
+        if (mediaType === 'application/graphql') {
           query = text;
         } else {
-          const parsed = JSON.parse(text || '{}') as {
+          const rawParsed = JSON.parse(text || '{}') as unknown;
+          if (!isPlainGraphqlRecord(rawParsed)) {
+            throw new Error('GraphQL JSON body must be an object');
+          }
+          const parsed = sanitizeGraphqlInput(rawParsed) as {
             query?: unknown;
             variables?: unknown;
             operationName?: unknown;
           };
           query = typeof parsed.query === 'string' ? parsed.query : '';
-          variableValues =
-            parsed.variables && typeof parsed.variables === 'object'
-              ? (parsed.variables as Record<string, unknown>)
-              : undefined;
+          if (parsed.variables !== undefined && parsed.variables !== null) {
+            if (!isPlainGraphqlRecord(parsed.variables)) {
+              throw new Error('GraphQL variables must be a JSON object');
+            }
+            variableValues = parsed.variables;
+          }
           operationName =
             typeof parsed.operationName === 'string' ? parsed.operationName : undefined;
         }
@@ -1405,9 +1738,62 @@ export function createGraphqlHandler<TContext = Record<string, unknown>>(
       );
     }
 
-    const contextValue = options.createContext
-      ? await options.createContext(request)
-      : ({} as TContext);
+    let contextValue: TContext;
+    try {
+      contextValue = options.createContext
+        ? await options.createContext(request)
+        : ({} as TContext);
+    } catch (err) {
+      return new Response(
+        JSON.stringify({
+          errors: [
+            {
+              message:
+                options.exposeErrors && err instanceof Error
+                  ? err.message
+                  : 'GraphQL context initialization failed',
+            },
+          ],
+        }),
+        {
+          status: 500,
+          headers: { 'content-type': 'application/json; charset=utf-8' },
+        }
+      );
+    }
+
+    if (method === 'GET') {
+      try {
+        const parsedDoc = parseGraphqlDocument(query);
+        const targetOp = operationName
+          ? parsedDoc.operations.find((op) => op.name === operationName)
+          : parsedDoc.operations.length === 1
+            ? parsedDoc.operations[0]
+            : undefined;
+        if (targetOp?.operation === 'mutation') {
+          return new Response(
+            JSON.stringify({
+              errors: [
+                {
+                  message: 'GraphQL mutations are not allowed over HTTP GET',
+                  extensions: { code: 'METHOD_NOT_ALLOWED' },
+                },
+              ],
+            }),
+            {
+              status: 405,
+              headers: {
+                'content-type': 'application/json; charset=utf-8',
+                allow: 'POST',
+                'cache-control': 'no-store',
+              },
+            }
+          );
+        }
+      } catch {
+        // Syntax errors handled consistently by executeGraphql below
+      }
+    }
 
     const result = await executeGraphql({
       schema: options.schema,
@@ -1417,13 +1803,32 @@ export function createGraphqlHandler<TContext = Record<string, unknown>>(
       contextValue,
       maxDepth: options.maxDepth,
       maxComplexity: options.maxComplexity,
+      exposeErrors: options.exposeErrors ?? false,
     });
 
     const isSyntaxError = result.errors?.some(
       (e) => e.extensions?.code === 'GRAPHQL_SYNTAX_ERROR'
     );
 
-    return new Response(JSON.stringify(result), {
+    let serialized: string;
+    try {
+      serialized = JSON.stringify(result);
+    } catch {
+      return new Response(
+        JSON.stringify({
+          errors: [{ message: 'Failed to serialize GraphQL response' }],
+        }),
+        {
+          status: 500,
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          },
+        }
+      );
+    }
+
+    return new Response(serialized, {
       status: isSyntaxError ? 400 : 200,
       headers: {
         'content-type': 'application/json; charset=utf-8',

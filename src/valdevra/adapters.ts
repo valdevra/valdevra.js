@@ -1,5 +1,8 @@
 import type { LogLevel } from './env.ts';
+import { CONTROL_CHAR_RE, UNSAFE_KEYS } from './htmlInternals.ts';
+import { utf8 } from './runtimeInternals.ts';
 import type { NamedMiddleware } from './middleware.ts';
+import { safeJsonParse } from './security.ts';
 import type { SafeParseResult, Schema, ValidationIssue } from './validator.ts';
 
 // ---------------------------------------------------------------------------
@@ -48,66 +51,55 @@ export function adaptLogger(
     options.style ??
     (isWinstonLogger(target) ? 'winston' : isPinoLogger(target) ? 'pino' : 'valdevra');
 
+  const make = (
+    emit: (level: LogLevel, msg: string, ctx?: Record<string, unknown>) => void,
+    child?: (bindings: Record<string, unknown>) => ValdevraLoggerAdapter
+  ): ValdevraLoggerAdapter => ({
+    debug: (m, c) => emit('debug', m, c),
+    info: (m, c) => emit('info', m, c),
+    warn: (m, c) => emit('warn', m, c),
+    error: (m, c) => emit('error', m, c),
+    child,
+  });
+
   if (style === 'winston') {
     const w = target as WinstonLikeLogger;
-    const wrap = (inst: WinstonLikeLogger): ValdevraLoggerAdapter => ({
-      debug: (msg, ctx) => inst.log('debug', msg, ctx),
-      info: (msg, ctx) => inst.log('info', msg, ctx),
-      warn: (msg, ctx) => inst.log('warn', msg, ctx),
-      error: (msg, ctx) => inst.log('error', msg, ctx),
-      child: inst.child ? (bindings) => wrap(inst.child!(bindings)) : undefined,
-    });
-    return wrap(w);
+    return make(
+      (level, msg, ctx) => w.log(level, msg, ctx),
+      w.child ? (bindings) => adaptLogger(w.child!(bindings), { style: 'winston' }) : undefined
+    );
   }
 
   if (style === 'pino') {
     const p = target as PinoLikeLogger;
-    const call = (fn: PinoLikeLogger['info'], msg: string, ctx?: Record<string, unknown>) => {
-      if (ctx && Object.keys(ctx).length > 0) {
-        fn.call(p, ctx, msg);
-      } else {
-        fn.call(p, msg);
-      }
-    };
-    return {
-      debug: (msg, ctx) => call(p.debug, msg, ctx),
-      info: (msg, ctx) => call(p.info, msg, ctx),
-      warn: (msg, ctx) => call(p.warn, msg, ctx),
-      error: (msg, ctx) => call(p.error, msg, ctx),
-      child: p.child ? (bindings) => adaptLogger(p.child!(bindings), { style: 'pino' }) : undefined,
-    };
+    return make(
+      (level, msg, ctx) => (ctx && Object.keys(ctx).length > 0 ? p[level](ctx, msg) : p[level](msg)),
+      p.child ? (bindings) => adaptLogger(p.child!(bindings), { style: 'pino' }) : undefined
+    );
   }
 
   const vLogger = target as ValdevraLoggerAdapter;
-  return {
-    debug: (msg, ctx) => vLogger.debug(msg, ctx),
-    info: (msg, ctx) => vLogger.info(msg, ctx),
-    warn: (msg, ctx) => vLogger.warn(msg, ctx),
-    error: (msg, ctx) => vLogger.error(msg, ctx),
-    child: vLogger.child ? (bindings) => adaptLogger(vLogger.child!(bindings), { style: 'valdevra' }) : undefined,
-  };
+  return make(
+    (level, msg, ctx) => vLogger[level](msg, ctx),
+    vLogger.child ? (bindings) => adaptLogger(vLogger.child!(bindings), { style: 'valdevra' }) : undefined
+  );
 }
 
 export function createConsoleLoggerAdapter(minLevel: LogLevel = 'info'): ValdevraLoggerAdapter {
   const rank: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30, error: 40 };
-  const allow = (level: LogLevel) => rank[level] >= rank[minLevel];
-
-  const make = (baseCtx: Record<string, unknown> = {}): ValdevraLoggerAdapter => ({
-    debug: (msg, ctx) => {
-      if (allow('debug')) console.debug(msg, { ...baseCtx, ...ctx });
-    },
-    info: (msg, ctx) => {
-      if (allow('info')) console.info(msg, { ...baseCtx, ...ctx });
-    },
-    warn: (msg, ctx) => {
-      if (allow('warn')) console.warn(msg, { ...baseCtx, ...ctx });
-    },
-    error: (msg, ctx) => {
-      if (allow('error')) console.error(msg, { ...baseCtx, ...ctx });
-    },
-    child: (bindings) => make({ ...baseCtx, ...bindings }),
-  });
-
+  const minRank = rank[minLevel] ?? rank.info;
+  const make = (base: Record<string, unknown> = {}): ValdevraLoggerAdapter => {
+    const emit = (level: LogLevel, msg: string, ctx?: Record<string, unknown>) => {
+      if (rank[level] >= minRank) console[level](msg, { ...base, ...ctx });
+    };
+    return {
+      debug: (msg, ctx) => emit('debug', msg, ctx),
+      info: (msg, ctx) => emit('info', msg, ctx),
+      warn: (msg, ctx) => emit('warn', msg, ctx),
+      error: (msg, ctx) => emit('error', msg, ctx),
+      child: (bindings) => make({ ...base, ...bindings }),
+    };
+  };
   return make();
 }
 
@@ -187,70 +179,79 @@ export function adaptSchema<T>(
     return {
       vendor: 'valdevra',
       async safeParseAsync(input: unknown) {
-        return schema.safeParse(input);
+        return typeof schema.safeParseAsync === 'function'
+          ? schema.safeParseAsync(input)
+          : schema.safeParse(input);
       },
       async parseAsync(input: unknown) {
-        return schema.parse(input);
+        return typeof schema.parseAsync === 'function'
+          ? schema.parseAsync(input)
+          : schema.parse(input);
       },
     };
   }
 
-  if (isStandardSchema<T>(schema)) {
-    const std = schema['~standard'];
-    return {
-      vendor: std.vendor,
-      async safeParseAsync(input: unknown): Promise<SafeParseResult<T>> {
-        const result = await std.validate(input);
-        if (!result.issues) {
-          return { success: true, data: result.value };
-        }
-        const errors: ValidationIssue[] = result.issues.map((issue) => ({
-          path: formatStandardPath(issue.path),
-          message: issue.message,
-          code: 'external_validation_error',
-        }));
-        return { success: false, errors };
-      },
-      async parseAsync(input: unknown): Promise<T> {
-        const res = await this.safeParseAsync(input);
-        if (!res.success) {
-          throw new Error(res.errors.map((e) => `${e.path}: ${e.message}`).join('; '));
-        }
-        return res.data;
-      },
-    };
-  }
+  const toErrors = (
+    issues: ReadonlyArray<{ readonly path?: ReadonlyArray<PropertyKey | { readonly key: PropertyKey }>; readonly message: string }>
+  ): ValidationIssue[] =>
+    issues.map((issue) => ({
+      path: formatStandardPath(issue.path),
+      message: issue.message,
+      code: 'external_validation_error',
+    }));
 
-  // Fallback: Zod-style .safeParse(input)
-  const zodLike = schema as ZodLikeSchema<T>;
-  return {
-    vendor: 'zod-compatible',
-    async safeParseAsync(input: unknown): Promise<SafeParseResult<T>> {
-      const res = zodLike.safeParse(input);
-      if (res.success) {
-        return { success: true, data: res.data };
-      }
-      const rawIssues = res.error?.issues ?? [{ path: [], message: 'Validation failed' }];
-      const errors: ValidationIssue[] = rawIssues.map((issue) => ({
-        path: issue.path && issue.path.length > 0 ? issue.path.map(String).join('.') : 'root',
-        message: issue.message,
-        code: 'external_validation_error',
-      }));
-      return { success: false, errors };
-    },
+  const makeAdapter = (
+    vendor: string,
+    safeParseAsync: (input: unknown) => Promise<SafeParseResult<T>>
+  ): ValidationAdapter<T> => ({
+    vendor,
+    safeParseAsync,
     async parseAsync(input: unknown): Promise<T> {
-      const res = await this.safeParseAsync(input);
+      const res = await safeParseAsync(input);
       if (!res.success) {
         throw new Error(res.errors.map((e) => `${e.path}: ${e.message}`).join('; '));
       }
       return res.data;
     },
-  };
+  });
+
+  if (isStandardSchema<T>(schema)) {
+    const std = schema['~standard'];
+    return makeAdapter(std.vendor, async (input) => {
+      const result = await std.validate(input);
+      return !result.issues
+        ? { success: true, data: result.value }
+        : { success: false, errors: toErrors(result.issues) };
+    });
+  }
+
+  // Fallback: Zod-style .safeParse(input)
+  const zodLike = schema as ZodLikeSchema<T>;
+  return makeAdapter('zod-compatible', async (input) => {
+    const res = zodLike.safeParse(input);
+    if (res.success) return { success: true, data: res.data };
+    const rawIssues =
+      res.error?.issues && res.error.issues.length > 0
+        ? res.error.issues
+        : [{ path: [], message: 'Validation failed' }];
+    return { success: false, errors: toErrors(rawIssues) };
+  });
 }
 
 // ---------------------------------------------------------------------------
-// 3. Cache Adapter (In-Memory + Redis / External Key-Value Client Bridge)
+// 3. Cache Adapter (In-Memory LRU + Redis / External Key-Value Client Bridge)
 // ---------------------------------------------------------------------------
+
+export interface CacheAdapterStats {
+  provider: string;
+  entries: number;
+  hits: number;
+  misses: number;
+  evictions: number;
+  memoryBytes?: number;
+  maxEntries?: number;
+  maxMemoryBytes?: number;
+}
 
 export interface CacheAdapter {
   readonly provider: string;
@@ -259,57 +260,269 @@ export interface CacheAdapter {
   del(key: string): Promise<boolean>;
   has(key: string): Promise<boolean>;
   clear?(): Promise<void>;
+  mget?<T = unknown>(keys: readonly string[]): Promise<Array<T | null>>;
+  mset?<T = unknown>(
+    entries: ReadonlyArray<{ key: string; value: T; ttlSeconds?: number }>
+  ): Promise<void>;
+  delByPrefix?(prefix: string): Promise<number>;
+  keys?(pattern?: string): Promise<string[]>;
+  ttl?(key: string): Promise<number | null>;
+  ping?(): Promise<boolean>;
+  getStats?(): CacheAdapterStats;
+  close?(): Promise<void> | void;
 }
 
 export interface RedisLikeClient {
   get(key: string): Promise<string | null>;
   set(key: string, value: string, ...args: unknown[]): Promise<unknown>;
-  del(key: string): Promise<number>;
+  del(...keys: string[]): Promise<number>;
   exists?(key: string): Promise<number>;
+  mget?(...keys: string[]): Promise<Array<string | null>>;
+  keys?(pattern: string): Promise<string[]>;
+  scan?(
+    cursor: string | number,
+    ...args: unknown[]
+  ): Promise<[string | number, string[]] | { cursor: string | number; keys: string[] }>;
+  ttl?(key: string): Promise<number>;
+  ping?(): Promise<string>;
+  quit?(): Promise<unknown>;
 }
 
-export function createMemoryCacheAdapter(options: { maxEntries?: number } = {}): CacheAdapter {
-  const maxEntries = Math.max(10, options.maxEntries ?? 1000);
-  const store = new Map<string, { value: unknown; expiresAt: number | null }>();
+export interface MemoryCacheAdapterOptions {
+  maxEntries?: number;
+  maxMemoryBytes?: number;
+  cloneValues?: boolean;
+  now?: () => number;
+}
 
-  function isExpired(entry: { expiresAt: number | null }): boolean {
-    return entry.expiresAt !== null && Date.now() >= entry.expiresAt;
+function approxAdapterValueBytes(value: unknown): number {
+  if (value === null || value === undefined) return 8;
+  if (typeof value === 'boolean') return 4;
+  if (typeof value === 'number') return 8;
+  if (typeof value === 'string') return value.length * 2 + 16;
+  if (value instanceof Uint8Array) return value.byteLength + 16;
+  if (value instanceof ArrayBuffer) return value.byteLength + 16;
+  try {
+    return JSON.stringify(value).length * 2 + 32;
+  } catch {
+    return 128;
+  }
+}
+
+function matchWildcardPattern(value: string, pattern: string): boolean {
+  if (pattern === '*' || pattern === '') return true;
+  if (!pattern.includes('*')) return value === pattern;
+  const parts = pattern.split('*');
+  let cursor = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (part === '') continue;
+    if (i === 0) {
+      if (!value.startsWith(part)) return false;
+      cursor = part.length;
+    } else if (i === parts.length - 1) {
+      return value.indexOf(part, cursor) !== -1 && value.endsWith(part);
+    } else {
+      const idx = value.indexOf(part, cursor);
+      if (idx === -1) return false;
+      cursor = idx + part.length;
+    }
+  }
+  return true;
+}
+
+function normalizePositiveAdapterInt(value: number | undefined, fallback: number, min = 1): number {
+  if (value === undefined || !Number.isFinite(value)) {
+    return Math.max(min, Math.floor(fallback));
+  }
+  const n = Math.floor(value);
+  return n >= min ? n : Math.max(min, Math.floor(fallback));
+}
+
+export function createMemoryCacheAdapter(options: MemoryCacheAdapterOptions = {}): CacheAdapter {
+  const maxEntries = normalizePositiveAdapterInt(options.maxEntries, 1000, 1);
+  const maxMemoryBytes =
+    options.maxMemoryBytes !== undefined &&
+    Number.isFinite(options.maxMemoryBytes) &&
+    options.maxMemoryBytes > 0
+      ? Math.floor(options.maxMemoryBytes)
+      : undefined;
+  const cloneValues = options.cloneValues ?? false;
+  const getNow = options.now ?? (() => Date.now());
+
+  const store = new Map<string, { value: unknown; expiresAt: number | null; bytes: number }>();
+  let totalBytes = 0;
+  let hits = 0;
+  let misses = 0;
+  let evictions = 0;
+
+  const isExpired = (entry: { expiresAt: number | null }, nowMs: number): boolean =>
+    entry.expiresAt !== null && nowMs >= entry.expiresAt;
+
+  const maybeClone = <T>(val: T): T => {
+    if (!cloneValues || val === null || typeof val !== 'object') return val;
+    try {
+      return structuredClone(val);
+    } catch {
+      return val;
+    }
+  };
+
+  function removeEntry(key: string): boolean {
+    const existing = store.get(key);
+    if (!existing) return false;
+    totalBytes = Math.max(0, totalBytes - existing.bytes);
+    return store.delete(key);
+  }
+
+  function pruneExpiredInternal(nowMs = getNow()): number {
+    let removed = 0;
+    for (const [k, entry] of Array.from(store.entries())) {
+      if (isExpired(entry, nowMs)) {
+        removeEntry(k);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  async function get<T = unknown>(key: string): Promise<T | null> {
+    const nowMs = getNow();
+    const entry = store.get(key);
+    if (!entry) {
+      misses += 1;
+      return null;
+    }
+    if (isExpired(entry, nowMs)) {
+      removeEntry(key);
+      misses += 1;
+      return null;
+    }
+    // LRU promotion on read
+    store.delete(key);
+    store.set(key, entry);
+    hits += 1;
+    return maybeClone(entry.value as T);
+  }
+
+  async function set<T = unknown>(key: string, value: T, ttlSeconds?: number): Promise<void> {
+    const storedVal = maybeClone(value);
+    const bytes = key.length * 2 + approxAdapterValueBytes(storedVal);
+    if (maxMemoryBytes !== undefined && bytes > maxMemoryBytes) {
+      removeEntry(key);
+      evictions += 1;
+      return;
+    }
+
+    if (store.has(key)) {
+      removeEntry(key);
+    }
+
+    const nowMs = getNow();
+    if (store.size >= maxEntries || (maxMemoryBytes !== undefined && totalBytes + bytes > maxMemoryBytes)) {
+      pruneExpiredInternal(nowMs);
+    }
+
+    while (
+      store.size >= maxEntries ||
+      (maxMemoryBytes !== undefined && store.size > 0 && totalBytes + bytes > maxMemoryBytes)
+    ) {
+      const oldestKey = store.keys().next().value;
+      if (oldestKey === undefined) break;
+      removeEntry(oldestKey);
+      evictions += 1;
+    }
+
+    const expiresAt =
+      ttlSeconds !== undefined && Number.isFinite(ttlSeconds) && ttlSeconds > 0
+        ? nowMs + Math.min(2_147_483_647, ttlSeconds) * 1000
+        : null;
+    store.set(key, { value: storedVal, expiresAt, bytes });
+    totalBytes += bytes;
+  }
+
+  async function del(key: string): Promise<boolean> {
+    return removeEntry(key);
+  }
+
+  async function has(key: string): Promise<boolean> {
+    const nowMs = getNow();
+    const entry = store.get(key);
+    if (!entry) return false;
+    if (isExpired(entry, nowMs)) {
+      removeEntry(key);
+      return false;
+    }
+    return true;
   }
 
   return {
     provider: 'memory',
-    async get<T = unknown>(key: string): Promise<T | null> {
+    get,
+    set,
+    del,
+    has,
+    async mget<T = unknown>(keys: readonly string[]): Promise<Array<T | null>> {
+      const out: Array<T | null> = [];
+      for (const k of keys) {
+        out.push(await get<T>(k));
+      }
+      return out;
+    },
+    async mset<T = unknown>(
+      entries: ReadonlyArray<{ key: string; value: T; ttlSeconds?: number }>
+    ): Promise<void> {
+      for (const entry of entries) {
+        await set(entry.key, entry.value, entry.ttlSeconds);
+      }
+    },
+    async delByPrefix(prefix: string): Promise<number> {
+      let removed = 0;
+      for (const k of Array.from(store.keys())) {
+        if (k.startsWith(prefix)) {
+          if (removeEntry(k)) removed += 1;
+        }
+      }
+      return removed;
+    },
+    async keys(pattern = '*'): Promise<string[]> {
+      pruneExpiredInternal();
+      return Array.from(store.keys()).filter((k) => matchWildcardPattern(k, pattern));
+    },
+    async ttl(key: string): Promise<number | null> {
+      const nowMs = getNow();
       const entry = store.get(key);
       if (!entry) return null;
-      if (isExpired(entry)) {
-        store.delete(key);
+      if (isExpired(entry, nowMs)) {
+        removeEntry(key);
         return null;
       }
-      return entry.value as T;
+      if (entry.expiresAt === null) return -1;
+      return Math.max(0, Math.ceil((entry.expiresAt - nowMs) / 1000));
     },
-    async set<T = unknown>(key: string, value: T, ttlSeconds?: number): Promise<void> {
-      if (!store.has(key) && store.size >= maxEntries) {
-        const oldestKey = store.keys().next().value;
-        if (oldestKey !== undefined) store.delete(oldestKey);
-      }
-      const expiresAt =
-        ttlSeconds !== undefined && ttlSeconds > 0 ? Date.now() + ttlSeconds * 1000 : null;
-      store.set(key, { value, expiresAt });
-    },
-    async del(key: string): Promise<boolean> {
-      return store.delete(key);
-    },
-    async has(key: string): Promise<boolean> {
-      const entry = store.get(key);
-      if (!entry) return false;
-      if (isExpired(entry)) {
-        store.delete(key);
-        return false;
-      }
+    async ping(): Promise<boolean> {
       return true;
+    },
+    getStats(): CacheAdapterStats {
+      pruneExpiredInternal();
+      return {
+        provider: 'memory',
+        entries: store.size,
+        hits,
+        misses,
+        evictions,
+        memoryBytes: totalBytes,
+        maxEntries,
+        ...(maxMemoryBytes !== undefined ? { maxMemoryBytes } : {}),
+      };
     },
     async clear(): Promise<void> {
       store.clear();
+      totalBytes = 0;
+    },
+    close(): void {
+      store.clear();
+      totalBytes = 0;
     },
   };
 }
@@ -321,31 +534,89 @@ export function adaptRedisLikeCache(
   const prefix = options.prefix ?? 'valdevra:';
   const mode = options.mode ?? 'ioredis';
   const qualify = (key: string) => `${prefix}${key}`;
+  const stripPrefix = (fullKey: string) =>
+    fullKey.startsWith(prefix) ? fullKey.slice(prefix.length) : fullKey;
+
+  let hits = 0;
+  let misses = 0;
+
+  const parseRaw = <T>(raw: string | null): T | null => {
+    if (raw === null || raw === undefined) return null;
+    try {
+      return safeJsonParse<T>(raw);
+    } catch {
+      return raw as unknown as T;
+    }
+  };
+
+  async function scanKeysByPattern(qualifiedPattern: string): Promise<string[]> {
+    if (typeof client.scan === 'function') {
+      const found: string[] = [];
+      let cursor: string | number = '0';
+      let guard = 0;
+      do {
+        const res: [string | number, string[]] | { cursor: string | number; keys: string[] } =
+          mode === 'node-redis'
+            ? await client.scan(cursor, { MATCH: qualifiedPattern, COUNT: 100 })
+            : await client.scan(cursor, 'MATCH', qualifiedPattern, 'COUNT', 100);
+        if (!res || typeof res !== 'object') break;
+        const nextCursor: string | number = Array.isArray(res) ? res[0] : res.cursor;
+        const batch: string[] = Array.isArray(res) ? res[1] : res.keys;
+        if (Array.isArray(batch)) found.push(...batch);
+        if (nextCursor === undefined || nextCursor === null) break;
+        cursor = nextCursor;
+        guard += 1;
+      } while (String(cursor) !== '0' && guard < 1000);
+      return Array.from(new Set(found));
+    }
+    if (typeof client.keys === 'function') {
+      return await client.keys(qualifiedPattern);
+    }
+    return [];
+  }
+
+  async function set<T = unknown>(key: string, value: T, ttlSeconds?: number): Promise<void> {
+    const payload = JSON.stringify(value) ?? 'null';
+    const qk = qualify(key);
+    if (ttlSeconds !== undefined && Number.isFinite(ttlSeconds) && ttlSeconds > 0) {
+      const ttl = Math.max(1, Math.min(2_147_483_647, Math.ceil(ttlSeconds)));
+      if (mode === 'node-redis') {
+        await client.set(qk, payload, { EX: ttl });
+      } else {
+        await client.set(qk, payload, 'EX', ttl);
+      }
+      return;
+    }
+    await client.set(qk, payload);
+  }
+
+  async function delByPrefix(keyPrefix: string): Promise<number> {
+    const qualifiedPrefix = qualify(keyPrefix);
+    const hasGlob = /[\\*?[\]]/.test(qualifiedPrefix);
+    const escapedPrefix = hasGlob ? qualifiedPrefix.replace(/[\\*?[\]]/g, '\\$&') : qualifiedPrefix;
+    const rawMatched = await scanKeysByPattern(`${escapedPrefix}*`);
+    const matched = hasGlob ? rawMatched.filter((k) => k.startsWith(qualifiedPrefix)) : rawMatched;
+    if (matched.length === 0) return 0;
+    const chunkSize = 500;
+    let deleted = 0;
+    for (let i = 0; i < matched.length; i += chunkSize) {
+      deleted += await client.del(...matched.slice(i, i + chunkSize));
+    }
+    return deleted;
+  }
 
   return {
     provider: `redis:${mode}`,
     async get<T = unknown>(key: string): Promise<T | null> {
       const raw = await client.get(qualify(key));
-      if (raw === null) return null;
-      try {
-        return JSON.parse(raw) as T;
-      } catch {
-        return raw as unknown as T;
+      if (raw === null || raw === undefined) {
+        misses += 1;
+        return null;
       }
+      hits += 1;
+      return parseRaw<T>(raw);
     },
-    async set<T = unknown>(key: string, value: T, ttlSeconds?: number): Promise<void> {
-      const payload = JSON.stringify(value);
-      const qk = qualify(key);
-      if (ttlSeconds !== undefined && ttlSeconds > 0) {
-        if (mode === 'node-redis') {
-          await client.set(qk, payload, { EX: Math.ceil(ttlSeconds) });
-        } else {
-          await client.set(qk, payload, 'EX', Math.ceil(ttlSeconds));
-        }
-        return;
-      }
-      await client.set(qk, payload);
-    },
+    set,
     async del(key: string): Promise<boolean> {
       const removed = await client.del(qualify(key));
       return removed > 0;
@@ -355,6 +626,63 @@ export function adaptRedisLikeCache(
         return (await client.exists(qualify(key))) > 0;
       }
       return (await client.get(qualify(key))) !== null;
+    },
+    async mget<T = unknown>(keys: readonly string[]): Promise<Array<T | null>> {
+      if (keys.length === 0) return [];
+      const qualified = keys.map(qualify);
+      const rawList =
+        typeof client.mget === 'function'
+          ? await client.mget(...qualified)
+          : await Promise.all(qualified.map((qk) => client.get(qk)));
+      return rawList.map((raw) => {
+        if (raw === null || raw === undefined) {
+          misses += 1;
+          return null;
+        }
+        hits += 1;
+        return parseRaw<T>(raw);
+      });
+    },
+    async mset<T = unknown>(
+      entries: ReadonlyArray<{ key: string; value: T; ttlSeconds?: number }>
+    ): Promise<void> {
+      await Promise.all(entries.map((entry) => set(entry.key, entry.value, entry.ttlSeconds)));
+    },
+    delByPrefix,
+    async keys(pattern = '*'): Promise<string[]> {
+      const matched = await scanKeysByPattern(`${prefix}${pattern}`);
+      return matched.map(stripPrefix);
+    },
+    async ttl(key: string): Promise<number | null> {
+      if (typeof client.ttl !== 'function') return null;
+      const val = await client.ttl(qualify(key));
+      if (val === -2) return null;
+      return val;
+    },
+    async ping(): Promise<boolean> {
+      if (typeof client.ping === 'function') {
+        const pong = await client.ping();
+        return (pong as unknown) === true || (typeof pong === 'string' && /^(PONG|OK)$/i.test(pong.trim()));
+      }
+      await client.get(qualify('__health__'));
+      return true;
+    },
+    async clear(): Promise<void> {
+      await delByPrefix('');
+    },
+    getStats(): CacheAdapterStats {
+      return {
+        provider: `redis:${mode}`,
+        entries: -1,
+        hits,
+        misses,
+        evictions: 0,
+      };
+    },
+    async close(): Promise<void> {
+      if (typeof client.quit === 'function') {
+        await client.quit();
+      }
     },
   };
 }
@@ -378,16 +706,30 @@ export interface DatabaseDriverAdapter {
   transaction<T>(fn: (tx: DatabaseDriverAdapter) => Promise<T>): Promise<T>;
 }
 
+export interface SqlPoolClientLike {
+  query(
+    sql: string,
+    params?: readonly unknown[]
+  ): Promise<{ rows?: Array<Record<string, unknown>>; rowCount?: number }>;
+  release?: () => Promise<void> | void;
+}
+
 export interface SqlPoolLike {
   query(
     sql: string,
     params?: readonly unknown[]
   ): Promise<{ rows?: Array<Record<string, unknown>>; rowCount?: number }>;
+  connect?: () => Promise<SqlPoolClientLike>;
 }
 
-export function adaptSqlPool(
-  pool: SqlPoolLike,
-  dialect: DatabaseDriverAdapter['dialect'] = 'postgres'
+function wrapQueryExecutor(
+  executor: {
+    query(
+      sql: string,
+      params?: readonly unknown[]
+    ): Promise<{ rows?: Array<Record<string, unknown>>; rowCount?: number }>;
+  },
+  dialect: DatabaseDriverAdapter['dialect']
 ): DatabaseDriverAdapter {
   const adapter: DatabaseDriverAdapter = {
     dialect,
@@ -395,27 +737,76 @@ export function adaptSqlPool(
       sql: string,
       params: readonly unknown[] = []
     ): Promise<DatabaseQueryResult<Row>> {
-      const result = await pool.query(sql, params);
+      const result = await executor.query(sql, params);
       const rows = (result.rows ?? []) as Row[];
       return { rows, rowCount: result.rowCount ?? rows.length };
     },
     async execute(sql: string, params: readonly unknown[] = []): Promise<{ affectedRows: number }> {
-      const result = await pool.query(sql, params);
+      const result = await executor.query(sql, params);
       return { affectedRows: result.rowCount ?? result.rows?.length ?? 0 };
     },
     async transaction<T>(fn: (tx: DatabaseDriverAdapter) => Promise<T>): Promise<T> {
-      await pool.query('BEGIN');
+      await executor.query('BEGIN');
       try {
         const result = await fn(adapter);
-        await pool.query('COMMIT');
+        await executor.query('COMMIT');
         return result;
       } catch (err) {
-        await pool.query('ROLLBACK');
+        try {
+          await executor.query('ROLLBACK');
+        } catch {
+          // Preserve original transaction failure error
+        }
         throw err;
       }
     },
   };
   return adapter;
+}
+
+export function adaptSqlPool(
+  pool: SqlPoolLike,
+  dialect: DatabaseDriverAdapter['dialect'] = 'postgres'
+): DatabaseDriverAdapter {
+  const base = wrapQueryExecutor(pool, dialect);
+  if (typeof pool.connect !== 'function') {
+    return base;
+  }
+  const connectFn = pool.connect.bind(pool);
+  return {
+    dialect,
+    query: base.query,
+    execute: base.execute,
+    async transaction<T>(fn: (tx: DatabaseDriverAdapter) => Promise<T>): Promise<T> {
+      const client = await connectFn();
+      const txAdapter = wrapQueryExecutor(client, dialect);
+      let begun = false;
+      let failed = false;
+      try {
+        await client.query('BEGIN');
+        begun = true;
+        const result = await fn(txAdapter);
+        await client.query('COMMIT');
+        return result;
+      } catch (err) {
+        failed = true;
+        if (begun) {
+          try {
+            await client.query('ROLLBACK');
+          } catch {
+            // Preserve original transaction failure error
+          }
+        }
+        throw err;
+      } finally {
+        try {
+          await client.release?.();
+        } catch (releaseErr) {
+          if (!failed) throw releaseErr;
+        }
+      }
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -427,21 +818,37 @@ export interface AuthProviderAdapter<TPrincipal = Record<string, unknown>> {
   verifyToken(token: string): Promise<TPrincipal | null>;
 }
 
+function getHeaderCI(
+  headers: Record<string, string | string[] | undefined> | undefined,
+  target: string
+): string | string[] | undefined {
+  if (!headers) return undefined;
+  for (const [k, val] of Object.entries(headers)) {
+    if (k.toLowerCase() === target) return val;
+  }
+  return undefined;
+}
+
 export function authenticateWithProvider<TPrincipal = Record<string, unknown>>(
   provider: AuthProviderAdapter<TPrincipal>,
   options: { stateKey?: string } = {}
 ): NamedMiddleware {
   const stateKey = options.stateKey ?? 'user';
+  if (UNSAFE_KEYS.has(stateKey)) {
+    throw new RangeError(`Unsafe auth stateKey "${stateKey}"`);
+  }
   return {
     name: `auth:${provider.name}`,
     handler: async (ctx, next) => {
-      const authHeader = ctx.req.headers?.['authorization'] ?? '';
-      if (!authHeader.startsWith('Bearer ')) {
+      const raw = getHeaderCI(ctx.req.headers, 'authorization');
+      const rawAuth = typeof raw === 'string' ? raw : '';
+      const m = !CONTROL_CHAR_RE.test(rawAuth) ? /^Bearer\s+(.*)$/i.exec(rawAuth) : null;
+      const token = m?.[1]?.trim() ?? '';
+      if (!token) {
         ctx.res.status = 401;
         ctx.res.body = { error: `Missing Bearer token (${provider.name})` };
         return;
       }
-      const token = authHeader.slice(7).trim();
       const principal = await provider.verifyToken(token);
       if (!principal) {
         ctx.res.status = 403;
@@ -481,22 +888,46 @@ export function createNodeHttpRequestListener(
 ): (req: NodeIncomingMessageLike, res: NodeServerResponseLike) => Promise<void> {
   return async (req, res) => {
     const method = (req.method ?? 'GET').toUpperCase();
-    const hostHeader = req.headers['host'];
-    const host = Array.isArray(hostHeader) ? hostHeader[0] : hostHeader ?? 'localhost';
-    const url = new URL(req.url ?? '/', `http://${host}`);
+    const hostHeader = getHeaderCI(req.headers, 'host');
+    const untrimmedHost = (Array.isArray(hostHeader) ? hostHeader[0] : hostHeader) ?? '';
+    const rawHost = untrimmedHost.trim() || 'localhost';
+    let url: URL;
+    const target = req.url ?? '/';
+    try {
+      if (
+        CONTROL_CHAR_RE.test(untrimmedHost) ||
+        CONTROL_CHAR_RE.test(rawHost) ||
+        rawHost.includes('@') ||
+        CONTROL_CHAR_RE.test(target) ||
+        target.startsWith('//') ||
+        target.startsWith('/\\') ||
+        target.startsWith('\\')
+      ) {
+        throw new TypeError('Invalid request target');
+      }
+      url = new URL(target, `http://${rawHost}`);
+    } catch {
+      res.statusCode = 400;
+      res.setHeader('content-type', 'application/json; charset=utf-8');
+      res.end('{"error":"Invalid request URL or Host header"}');
+      return;
+    }
 
     const headers = new Headers();
     for (const [k, val] of Object.entries(req.headers)) {
-      if (typeof val === 'string') headers.set(k, val);
-      else if (Array.isArray(val)) headers.set(k, val.join(', '));
+      try {
+        if (typeof val === 'string') headers.set(k, val);
+        else if (Array.isArray(val)) headers.set(k, val.join(', '));
+      } catch {
+        // Skip malformed header name/value
+      }
     }
 
     let body: BodyInit | undefined = undefined;
     if (method !== 'GET' && method !== 'HEAD') {
       const chunks: Uint8Array[] = [];
-      const encoder = new TextEncoder();
       for await (const chunk of req) {
-        chunks.push(typeof chunk === 'string' ? encoder.encode(chunk) : chunk);
+        chunks.push(typeof chunk === 'string' ? utf8.encode(chunk) : chunk);
       }
       if (chunks.length > 0) {
         const total = chunks.reduce((sum, c) => sum + c.byteLength, 0);
@@ -517,8 +948,18 @@ export function createNodeHttpRequestListener(
     webResponse.headers.forEach((value, key) => {
       res.setHeader(key, value);
     });
+    if (
+      method === 'HEAD' ||
+      webResponse.status === 204 ||
+      webResponse.status === 205 ||
+      webResponse.status === 304
+    ) {
+      res.end();
+      return;
+    }
     const outBytes = new Uint8Array(await webResponse.arrayBuffer());
-    res.end(outBytes);
+    if (outBytes.byteLength === 0) res.end();
+    else res.end(outBytes);
   };
 }
 

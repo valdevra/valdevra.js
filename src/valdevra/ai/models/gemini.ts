@@ -15,13 +15,17 @@ import {
   type AiUsage,
 } from '../types.ts';
 import {
+  assertNotModelRedirect,
   isRetryableHttpStatus,
+  normalizeModelBaseUrl,
   readHttpErrorDetail,
+  readSafeModelJson,
   resolveApiKey,
+  sanitizeModelHeaders,
   type ApiKeySource,
   type FetchLike,
 } from './resilience.ts';
-import { parseSseStream } from './sse.ts';
+import { parseSseStream, sanitizeModelJson } from './sse.ts';
 
 export interface GeminiModelOptions {
   model: string;
@@ -165,12 +169,20 @@ function buildPayload(request: AiModelRequest): Record<string, unknown> {
   return payload;
 }
 
+function toFiniteTokenCount(val: unknown): number {
+  const n = Number(val ?? 0);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
 function mapUsage(raw: Record<string, unknown> | undefined, pricing?: AiModelPricing): AiUsage {
-  const inputTokens = Number(raw?.promptTokenCount ?? 0);
-  const outputTokens = Number(raw?.candidatesTokenCount ?? 0);
-  const cachedInputTokens = Number(raw?.cachedContentTokenCount ?? 0);
-  const reasoningTokens = Number(raw?.thoughtsTokenCount ?? 0);
-  const totalTokens = Number(raw?.totalTokenCount ?? inputTokens + outputTokens + reasoningTokens);
+  const inputTokens = toFiniteTokenCount(raw?.promptTokenCount);
+  const outputTokens = toFiniteTokenCount(raw?.candidatesTokenCount);
+  const cachedInputTokens = toFiniteTokenCount(raw?.cachedContentTokenCount);
+  const reasoningTokens = toFiniteTokenCount(raw?.thoughtsTokenCount);
+  const totalTokens =
+    raw?.totalTokenCount !== undefined
+      ? toFiniteTokenCount(raw.totalTokenCount)
+      : inputTokens + outputTokens + reasoningTokens;
   const usage: AiUsage = {
     inputTokens,
     outputTokens,
@@ -207,9 +219,11 @@ function extractParts(rawParts: Array<Record<string, unknown>> | undefined): AiP
 export function createGeminiModel(options: GeminiModelOptions): AiModelAdapter {
   const provider = 'gemini';
   const id = options.id ?? `gemini:${options.model}`;
-  const baseUrl = (
-    options.baseUrl ?? 'https://generativelanguage.googleapis.com/v1beta'
-  ).replace(/\/+$/, '');
+  const baseUrl = normalizeModelBaseUrl(
+    options.baseUrl,
+    'https://generativelanguage.googleapis.com/v1beta',
+    provider
+  );
   const fetchFn: FetchLike = options.fetch ?? globalThis.fetch;
 
   async function postGemini(request: AiModelRequest, stream: boolean): Promise<Response> {
@@ -220,14 +234,19 @@ export function createGeminiModel(options: GeminiModelOptions): AiModelAdapter {
 
     const res = await fetchFn(endpoint, {
       method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-goog-api-key': apiKey,
-        ...(options.headers ?? {}),
-      },
+      headers: sanitizeModelHeaders(
+        {
+          'content-type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        options.headers,
+        provider
+      ),
       body: JSON.stringify(buildPayload(request)),
       signal: request.signal,
+      redirect: 'manual',
     });
+    await assertNotModelRedirect(res, provider);
     if (!res.ok) {
       const detail = await readHttpErrorDetail(res);
       throw new ValdevraAiError(
@@ -255,14 +274,14 @@ export function createGeminiModel(options: GeminiModelOptions): AiModelAdapter {
 
     async generate(request: AiModelRequest): Promise<AiModelResponse> {
       const res = await postGemini(request, false);
-      const json = (await res.json()) as {
+      const json = await readSafeModelJson<{
         modelVersion?: string;
         candidates?: Array<{
           finishReason?: string;
           content?: { parts?: Array<Record<string, unknown>> };
         }>;
         usageMetadata?: Record<string, unknown>;
-      };
+      }>(res, provider);
 
       const candidate = json.candidates?.[0];
       const parts = extractParts(candidate?.content?.parts);
@@ -293,7 +312,7 @@ export function createGeminiModel(options: GeminiModelOptions): AiModelAdapter {
 
       for await (const frame of parseSseStream(res.body, { signal: request.signal, stopOnDone: false })) {
         if (!frame.data.trim()) continue;
-        const json = JSON.parse(frame.data) as {
+        let json: {
           modelVersion?: string;
           candidates?: Array<{
             finishReason?: string;
@@ -301,6 +320,14 @@ export function createGeminiModel(options: GeminiModelOptions): AiModelAdapter {
           }>;
           usageMetadata?: Record<string, unknown>;
         };
+        try {
+          json = sanitizeModelJson(JSON.parse(frame.data));
+        } catch (err) {
+          throw new ValdevraAiError(
+            'MODEL_ERROR',
+            `Malformed ${provider} SSE JSON frame: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
         if (json.modelVersion) modelName = json.modelVersion;
         if (json.usageMetadata) usage = mapUsage(json.usageMetadata, options.pricing);
 
@@ -316,13 +343,15 @@ export function createGeminiModel(options: GeminiModelOptions): AiModelAdapter {
             yield { model: modelName, provider, deltaReasoning: p.text };
           } else if (p.type === 'toolCall') {
             const idx = toolParts.length;
-            toolParts.push(p);
+            const callId = `call_${idx + 1}`;
+            const normalizedCall: AiPart = { ...p, callId };
+            toolParts.push(normalizedCall);
             yield {
               model: modelName,
               provider,
               toolCallDelta: {
                 index: idx,
-                callId: p.callId,
+                callId,
                 name: p.name,
                 argsChunk: JSON.stringify(p.args),
               },

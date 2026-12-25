@@ -1,3 +1,4 @@
+import { isIsoExpired, toSafeIso } from '../../runtimeInternals.ts';
 import type { AiMemoryAccessor, AiMemoryHit } from '../context.ts';
 import { extractEventText, type AiEvent } from '../events.ts';
 import { ValdevraAiError } from '../types.ts';
@@ -170,13 +171,19 @@ export function createMemoryService(
   options: CreateMemoryServiceOptions = {}
 ): AiMemoryService {
   const entries = new Map<string, InternalMemoryRecord>();
-  const maxEntries = Math.max(10, options.maxEntries ?? 10_000);
-  const vectorWeight = Math.max(0, Math.min(1, options.vectorWeight ?? 0.65));
+  const maxEntries =
+    typeof options.maxEntries === 'number' && Number.isFinite(options.maxEntries)
+      ? Math.max(10, Math.floor(options.maxEntries))
+      : 10_000;
+  const vectorWeight =
+    typeof options.vectorWeight === 'number' && Number.isFinite(options.vectorWeight)
+      ? Math.max(0, Math.min(1, options.vectorWeight))
+      : 0.65;
 
   function pruneExpired(): void {
     const now = Date.now();
     for (const [id, rec] of entries.entries()) {
-      if (rec.expiresAt !== null && now >= Date.parse(rec.expiresAt)) {
+      if (isIsoExpired(rec.expiresAt, now)) {
         entries.delete(id);
       }
     }
@@ -200,10 +207,25 @@ export function createMemoryService(
     const id = input.id?.trim() || nextMemoryId();
     const existing = entries.get(id);
     const now = new Date().toISOString();
+    if (
+      input.ttlSeconds !== undefined &&
+      (!Number.isFinite(input.ttlSeconds) || input.ttlSeconds < 0)
+    ) {
+      throw new ValdevraAiError(
+        'INVALID_CONFIG',
+        'Memory entry ttlSeconds must be a non-negative finite number'
+      );
+    }
     const expiresAt =
       input.ttlSeconds !== undefined && input.ttlSeconds > 0
-        ? new Date(Date.now() + input.ttlSeconds * 1000).toISOString()
+        ? toSafeIso(Date.now() + input.ttlSeconds * 1000)
         : null;
+    if (input.ttlSeconds !== undefined && input.ttlSeconds > 0 && expiresAt === null) {
+      throw new ValdevraAiError(
+        'INVALID_CONFIG',
+        'Memory entry ttlSeconds exceeds maximum representable timestamp'
+      );
+    }
     const tokens = tokenizeText(content);
     let embedding: number[] | undefined;
     if (options.embeddingProvider) {

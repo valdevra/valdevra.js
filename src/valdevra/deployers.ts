@@ -27,28 +27,108 @@ export interface GenerateDeployBundleOptions {
   config: ResolvedValdevraConfig;
   region?: string;
   compatibilityDate?: string;
+  healthPath?: string;
 }
+
+function sanitizeDeploySlug(raw: string | undefined, fallback: string): string {
+  const cleaned = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/\.{2,}/g, '.')
+    .replace(/^[.-]+|[.-]+$/g, '');
+  if (!cleaned || cleaned === '.' || cleaned === '..' || cleaned === '__proto__' || cleaned === 'constructor' || cleaned === 'prototype') {
+    return fallback;
+  }
+  const capped = cleaned.slice(0, 63).replace(/[.-]+$/g, '');
+  return capped || fallback;
+}
+
+function sanitizeDeployValue(raw: string | undefined, fallback: string): string {
+  const cleaned = String(raw ?? '')
+    .replace(/[\x00-\x1f\x7f"'`\\$]/g, '')
+    .trim();
+  return cleaned || fallback;
+}
+
+function sanitizeDeployPort(raw: number | undefined): number {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1 || n > 65535) return 3000;
+  return n;
+}
+
+function sanitizeHealthPath(raw: string | undefined, fallback = '/api/health'): string {
+  if (raw === undefined) return fallback;
+  const trimmed = String(raw).trim();
+  // eslint-disable-next-line no-control-regex
+  if (!trimmed || /[\u0000-\u001f\u007f"'`\\$\s?#]/.test(trimmed)) return fallback;
+  const normalized = trimmed.replace(/\/+/g, '/');
+  if (!normalized.startsWith('/')) return fallback;
+  if (normalized === '/') return '/';
+  const segments = normalized.slice(1).split('/');
+  if (
+    segments.some(
+      (seg) => !seg || seg === '.' || seg === '..' || !/^[A-Za-z0-9._-]+$/.test(seg)
+    )
+  ) {
+    return fallback;
+  }
+  return `/${segments.join('/')}`;
+}
+
+const VALID_DEPLOY_PLATFORMS = new Set<DeployPlatform>([
+  'cloudflare-workers',
+  'vercel-edge',
+  'deno-deploy',
+  'fly-io',
+  'docker-node',
+]);
 
 export function generateDeployBundle(options: GenerateDeployBundleOptions): DeployManifestFile[] {
   const { platform, config } = options;
-  const region = options.region?.trim() || 'iad';
-  const compatDate = options.compatibilityDate?.trim() || '2026-01-15';
+  if (!VALID_DEPLOY_PLATFORMS.has(platform)) {
+    throw new RangeError(`Unsupported deploy platform "${String(platform)}"`);
+  }
+  const appSlug = sanitizeDeploySlug(config.appName, 'valdevra-app');
+  const routingSafe = sanitizeDeploySlug(config.routing, 'file-based');
+  const port = sanitizeDeployPort(config.port);
+  const region = sanitizeDeploySlug(options.region, 'iad');
+  const healthPath = sanitizeHealthPath(options.healthPath, '/api/health');
+  const rawCompatDate =
+    typeof options.compatibilityDate === 'string' ? options.compatibilityDate.trim() : '';
+  const isValidCompatDate = (() => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(rawCompatDate);
+    if (!m) return false;
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+    const dt = new Date(Date.UTC(year, month - 1, day));
+    return (
+      dt.getUTCFullYear() === year &&
+      dt.getUTCMonth() === month - 1 &&
+      dt.getUTCDate() === day
+    );
+  })();
+  const compatDate = isValidCompatDate ? rawCompatDate : '2026-01-15';
 
   if (platform === 'cloudflare-workers') {
-    const wranglerToml = `name = "${config.appName}"
+    const wranglerToml = `name = "${appSlug}"
 main = "deploy/cloudflare/_worker.ts"
 compatibility_date = "${compatDate}"
 compatibility_flags = ["nodejs_compat"]
 
 [vars]
 VALDEVRA_ENV = "production"
-VALDEVRA_APP = "${config.appName}"
-VALDEVRA_ROUTING = "${config.routing}"
+VALDEVRA_APP = "${appSlug}"
+VALDEVRA_ROUTING = "${routingSafe}"
+VALDEVRA_HEALTH_PATH = "${healthPath}"
 
 # Optional R2 / KV bindings for tenant sessions and @valdevra/server artifacts:
 # [[r2_buckets]]
 # binding = "ARTIFACTS_BUCKET"
-# bucket_name = "${config.appName}-artifacts"
+# bucket_name = "${appSlug}-artifacts"
 `;
     const workerEntry = `import { createFetchHandler } from '@valdevra/server';
 import { endpoints } from '../../src/routes/api/health.ts';
@@ -77,6 +157,16 @@ export default {
         buildCommand: 'npm run build',
         outputDirectory: 'dist',
         rewrites: [{ source: '/api/(.*)', destination: '/api/valdevra-edge' }],
+        headers: [
+          {
+            source: '/(.*)',
+            headers: [
+              { key: 'X-Content-Type-Options', value: 'nosniff' },
+              { key: 'X-Frame-Options', value: 'SAMEORIGIN' },
+              { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
+            ],
+          },
+        ],
       },
       null,
       2
@@ -105,7 +195,7 @@ export default function vercelEdgeEntry(request: Request): Promise<Response> {
   if (platform === 'deno-deploy') {
     const denoJson = JSON.stringify(
       {
-        name: config.appName,
+        name: appSlug,
         tasks: {
           start: `deno run --allow-net --allow-env deploy/deno/main.deno.ts`,
         },
@@ -123,7 +213,7 @@ const handle = createFetchHandler({
   endpoints,
 });
 
-Deno.serve({ port: ${config.port} }, (req: Request) => handle(req));
+Deno.serve({ port: ${port} }, (req: Request) => handle(req));
 `;
     return [
       { path: 'deno.json', content: denoJson + '\n', language: 'json' },
@@ -131,38 +221,59 @@ Deno.serve({ port: ${config.port} }, (req: Request) => handle(req));
     ];
   }
 
-  const dockerfile = `FROM node:22-alpine AS builder
+  const dockerfile = `FROM node:22.18-alpine AS builder
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci
 COPY . .
-RUN npm run build
+RUN npm run build && npm prune --omit=dev
 
-FROM node:22-alpine AS runner
+FROM node:22.18-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production
-ENV PORT=${config.port}
+ENV NODE_OPTIONS="--enable-source-maps"
+ENV PORT=${port}
 RUN addgroup -S valdevra && adduser -S valdevra -G valdevra
 COPY --from=builder --chown=valdevra:valdevra /app/package*.json ./
 COPY --from=builder --chown=valdevra:valdevra /app/node_modules ./node_modules
 COPY --from=builder --chown=valdevra:valdevra /app/dist ./dist
+COPY --from=builder --chown=valdevra:valdevra /app/src ./src
 COPY --from=builder --chown=valdevra:valdevra /app/server.ts ./server.ts
 USER valdevra
-EXPOSE ${config.port}
-HEALTHCHECK --interval=30s --timeout=5s CMD wget -qO- http://127.0.0.1:${config.port}/api/health || exit 1
+EXPOSE ${port}
+STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=30s --timeout=5s CMD wget -qO- http://127.0.0.1:${port}${healthPath} || exit 1
 CMD ["node", "server.ts"]
 `;
 
+  const dockerignore = `node_modules
+.git
+.env
+.env.*
+!.env.example
+.valdevra
+.tmp-dts
+.tmp-pack
+.tmp-*
+.playwright-cli
+coverage
+dist
+*.log
+.DS_Store
+`;
+
   if (platform === 'fly-io') {
-    const flyToml = `app = "${config.appName}"
+    const flyToml = `app = "${appSlug}"
 primary_region = "${region}"
+kill_signal = "SIGTERM"
+kill_timeout = "5s"
 
 [env]
-  PORT = "${config.port}"
+  PORT = "${port}"
   NODE_ENV = "production"
 
 [http_service]
-  internal_port = ${config.port}
+  internal_port = ${port}
   force_https = true
   auto_stop_machines = "stop"
   auto_start_machines = true
@@ -174,23 +285,16 @@ primary_region = "${region}"
   timeout = "3s"
   grace_period = "5s"
   method = "GET"
-  path = "/api/health"
+  path = "${healthPath}"
 `;
     return [
       { path: 'fly.toml', content: flyToml, language: 'toml' },
       { path: 'Dockerfile', content: dockerfile, language: 'dockerfile' },
+      { path: '.dockerignore', content: dockerignore, language: 'text' },
     ];
   }
 
   // docker-node
-  const dockerignore = `node_modules
-.git
-.tmp-dts
-.tmp-pack
-.playwright-cli
-dist
-*.log
-`;
   return [
     { path: 'Dockerfile', content: dockerfile, language: 'dockerfile' },
     { path: '.dockerignore', content: dockerignore, language: 'text' },
@@ -200,6 +304,9 @@ dist
 export function createDeploymentPlan(options: GenerateDeployBundleOptions): DeploymentPlan {
   const files = generateDeployBundle(options);
   const { platform, config } = options;
+  const appSlug = sanitizeDeployValue(sanitizeDeploySlug(config.appName, 'valdevra-app'), 'valdevra-app');
+  const port = sanitizeDeployPort(config.port);
+  const healthPath = sanitizeHealthPath(options.healthPath, '/api/health');
   const isEdgePlatform =
     platform === 'cloudflare-workers' || platform === 'vercel-edge' || platform === 'deno-deploy';
 
@@ -225,21 +332,30 @@ export function createDeploymentPlan(options: GenerateDeployBundleOptions): Depl
     {
       check: 'Health Endpoint Readiness',
       status: 'pass',
-      detail: 'Exposes GET /api/health probe compatible with platform HTTP checks',
+      detail: `Exposes GET ${healthPath} probe compatible with drain-aware readiness and platform HTTP checks`,
+    },
+    {
+      check: 'Container Secret & Layer Hygiene',
+      status: 'pass',
+      detail: isEdgePlatform
+        ? `Edge worker manifest isolates runtime bundle from local environment dotfiles${
+            platform === 'vercel-edge' ? ' and attaches HTTP security headers' : ''
+          }`
+        : 'Dockerfile runs npm prune --omit=dev with source maps enabled and .dockerignore excludes .env*, node_modules, dist, and .valdevra scratch directories',
     },
   ];
 
   const deployCommands: Record<DeployPlatform, string> = {
     'cloudflare-workers': 'npx wrangler deploy',
     'vercel-edge': 'npx vercel deploy --prod',
-    'deno-deploy': `deployctl deploy --project=${config.appName} deploy/deno/main.deno.ts`,
+    'deno-deploy': `deployctl deploy --project=${appSlug} deploy/deno/main.deno.ts`,
     'fly-io': 'flyctl deploy --ha=false',
-    'docker-node': `docker build -t ${config.appName}:latest . && docker run -p ${config.port}:${config.port} ${config.appName}:latest`,
+    'docker-node': `docker build -t ${appSlug}:latest . && docker run -p ${port}:${port} ${appSlug}:latest`,
   };
 
   return {
     platform,
-    appName: config.appName,
+    appName: appSlug,
     targetRuntime: isEdgePlatform ? 'edge-worker' : 'node-container',
     deployCommand: deployCommands[platform],
     compatibilityChecks: checks,
