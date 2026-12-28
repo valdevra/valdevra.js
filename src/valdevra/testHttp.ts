@@ -1,4 +1,10 @@
 import { createFetchHandler, type FetchHandlerOptions } from './edgeHttp.ts';
+import {
+  CONTROL_CHAR_RE as CONTROL_CHAR_TEST_HTTP_RE,
+  HTTP_HEADER_TOKEN_RE,
+  UNSAFE_KEYS as UNSAFE_TEST_HTTP_KEYS,
+} from './htmlInternals.ts';
+import { isPlainObject, own, setOwn, setSafeOwn as setSafeTestHttpProp, utf8Dec } from './runtimeInternals.ts';
 import type { MiddlewareContext, PipelineResult, ValdevraRequest } from './middleware.ts';
 
 export type TestHttpMethod = 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'OPTIONS';
@@ -81,12 +87,50 @@ function structuralEqual(a: unknown, b: unknown, seen = new WeakMap<object, Weak
   if (a instanceof Date || b instanceof Date) {
     return a instanceof Date && b instanceof Date && Object.is(a.getTime(), b.getTime());
   }
+  if (a instanceof RegExp || b instanceof RegExp) {
+    return a instanceof RegExp && b instanceof RegExp && a.source === b.source && a.flags === b.flags;
+  }
+  if (a instanceof Error || b instanceof Error) {
+    return a instanceof Error && b instanceof Error && a.name === b.name && a.message === b.message;
+  }
+  if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
+    if (!ArrayBuffer.isView(a) || !ArrayBuffer.isView(b)) return false;
+    if (a.byteLength !== b.byteLength) return false;
+    const va = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+    const vb = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+    for (let i = 0; i < va.length; i += 1) {
+      if (va[i] !== vb[i]) return false;
+    }
+    return true;
+  }
   const objA = a as object;
   const objB = b as object;
   const prev = seen.get(objA);
   if (prev?.has(objB)) return true;
   if (prev) prev.add(objB);
   else seen.set(objA, new WeakSet([objB]));
+  if (a instanceof Set || b instanceof Set) {
+    if (!(a instanceof Set) || !(b instanceof Set) || a.size !== b.size) return false;
+    const unmatched = Array.from(b);
+    for (const itemA of a) {
+      const idx = unmatched.findIndex((itemB) => structuralEqual(itemA, itemB, seen));
+      if (idx < 0) return false;
+      unmatched.splice(idx, 1);
+    }
+    return true;
+  }
+  if (a instanceof Map || b instanceof Map) {
+    if (!(a instanceof Map) || !(b instanceof Map) || a.size !== b.size) return false;
+    const unmatched = Array.from(b.entries());
+    for (const [keyA, valA] of a.entries()) {
+      const idx = unmatched.findIndex(
+        ([keyB, valB]) => structuralEqual(keyA, keyB, seen) && structuralEqual(valA, valB, seen)
+      );
+      if (idx < 0) return false;
+      unmatched.splice(idx, 1);
+    }
+    return true;
+  }
   if (Array.isArray(a) || Array.isArray(b)) {
     if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
     return a.every((item, i) => structuralEqual(item, b[i], seen));
@@ -97,7 +141,7 @@ function structuralEqual(a: unknown, b: unknown, seen = new WeakMap<object, Weak
   const kb = Object.keys(rb).filter((k) => rb[k] !== undefined);
   if (ka.length !== kb.length) return false;
   return ka.every(
-    (k) => Object.prototype.hasOwnProperty.call(rb, k) && structuralEqual(ra[k], rb[k], seen)
+    (k) => own.call(rb, k) && structuralEqual(ra[k], rb[k], seen)
   );
 }
 
@@ -110,40 +154,44 @@ function extractSetCookieHeaders(headers: Headers): string[] {
   return raw ? [raw] : [];
 }
 
-const UNSAFE_TEST_HTTP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-// eslint-disable-next-line no-control-regex
-const CONTROL_CHAR_TEST_HTTP_RE = /[\u0000-\u001f\u007f]/;
 
-function setSafeTestHttpProp(target: Record<string, string>, key: string, value: string): void {
-  if (!key || UNSAFE_TEST_HTTP_KEYS.has(key)) return;
-  Object.defineProperty(target, key, {
-    value,
-    writable: true,
-    enumerable: true,
-    configurable: true,
-  });
-}
 
-function sanitizeTestHttpJson(value: unknown, depth = 0): unknown {
+
+function sanitizeTestHttpJson(
+  value: unknown,
+  depth = 0,
+  ancestors = new WeakSet<object>()
+): unknown {
   if (depth > 32) {
     throw new RangeError('JSON payload exceeds maximum nesting depth');
   }
   if (value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map((item) => sanitizeTestHttpJson(item, depth + 1));
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (UNSAFE_TEST_HTTP_KEYS.has(k)) continue;
-    Object.defineProperty(out, k, {
-      value: sanitizeTestHttpJson(v, depth + 1),
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    });
+  if (ancestors.has(value)) {
+    throw new RangeError('JSON payload contains circular reference');
   }
-  return out;
+  if (Array.isArray(value)) {
+    ancestors.add(value);
+    try {
+      return value.map((item) => sanitizeTestHttpJson(item, depth + 1, ancestors));
+    } finally {
+      ancestors.delete(value);
+    }
+  }
+  ancestors.add(value);
+  try {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (UNSAFE_TEST_HTTP_KEYS.has(k)) continue;
+      setOwn(out, k, sanitizeTestHttpJson(v, depth + 1, ancestors));
+    }
+    return out;
+  } finally {
+    ancestors.delete(value);
+  }
 }
 
 function parseSetCookiePair(headerLine: string): { name: string; value: string; maxAgeZero: boolean } | null {
+  if (CONTROL_CHAR_TEST_HTTP_RE.test(headerLine)) return null;
   const parts = headerLine.split(';').map((p) => p.trim());
   const first = parts[0];
   if (!first) return null;
@@ -158,6 +206,7 @@ function parseSetCookiePair(headerLine: string): { name: string; value: string; 
   } catch {
     value = rawVal;
   }
+  if (CONTROL_CHAR_TEST_HTTP_RE.test(value)) return null;
   const expired = parts.slice(1).some((attr) => {
     const maxAgeMatch = /^max-age\s*=\s*(-?\d+)$/i.exec(attr);
     if (maxAgeMatch !== null) return Number(maxAgeMatch[1]) <= 0;
@@ -225,28 +274,32 @@ function buildFetchFromPipeline(
       finalHandler
     );
 
+    const rawRes = result?.response;
     const outHeaders = new Headers();
-    for (const [k, v] of Object.entries(result.response.headers)) {
-      if (v !== undefined && !UNSAFE_TEST_HTTP_KEYS.has(k.toLowerCase())) {
-        try {
-          outHeaders.set(k, v);
-        } catch {
-          // Skip malformed header name/value
+    if (isPlainObject(rawRes?.headers)) {
+      for (const [k, v] of Object.entries(rawRes.headers)) {
+        if (typeof v === 'string' && !UNSAFE_TEST_HTTP_KEYS.has(k.toLowerCase())) {
+          try {
+            outHeaders.set(k, v);
+          } catch {
+            // Skip malformed header name/value
+          }
         }
       }
     }
 
-    const status = result.response.status;
+    const status = typeof rawRes?.status === 'number' ? rawRes.status : 500;
+    const resBody = rawRes?.body;
     const isNullBodyStatus = status === 101 || status === 204 || status === 205 || status === 304;
     let serialized: BodyInit | null = null;
-    if (method !== 'HEAD' && !isNullBodyStatus && result.response.body !== undefined) {
-      if (typeof result.response.body === 'string' || result.response.body instanceof Uint8Array) {
-        serialized = result.response.body as BodyInit;
+    if (method !== 'HEAD' && !isNullBodyStatus && resBody !== undefined) {
+      if (typeof resBody === 'string' || resBody instanceof Uint8Array) {
+        serialized = resBody as BodyInit;
       } else {
         if (!outHeaders.has('content-type')) {
           outHeaders.set('content-type', 'application/json; charset=utf-8');
         }
-        serialized = JSON.stringify(result.response.body);
+        serialized = JSON.stringify(resBody);
       }
     }
 
@@ -261,8 +314,14 @@ export function createTestHttpClient(
   target: TestHttpTarget,
   clientOptions: TestHttpClientOptions = {}
 ): TestHttpClient {
-  const baseUrl = clientOptions.baseUrl ?? 'https://test.valdevra.local';
-  const useCookieJar = clientOptions.cookieJar ?? true;
+  const safeClientOptions = isPlainObject(clientOptions)
+    ? (clientOptions as TestHttpClientOptions)
+    : {};
+  const baseUrl =
+    typeof safeClientOptions.baseUrl === 'string' && safeClientOptions.baseUrl.trim()
+      ? safeClientOptions.baseUrl
+      : 'https://test.valdevra.local';
+  const useCookieJar = safeClientOptions.cookieJar ?? true;
   const jar = new Map<string, string>();
 
   const fetchHandler = isFetchTargetFn(target)
@@ -276,9 +335,10 @@ export function createTestHttpClient(
     rawPath: string,
     options: TestHttpRequestOptions = {}
   ): Promise<TestHttpResponse> {
+    const safeOptions = isPlainObject(options) ? (options as TestHttpRequestOptions) : {};
     const url = new URL(rawPath, baseUrl);
-    if (options.query) {
-      for (const [k, v] of Object.entries(options.query)) {
+    if (isPlainObject(safeOptions.query)) {
+      for (const [k, v] of Object.entries(safeOptions.query)) {
         if (v !== undefined && !UNSAFE_TEST_HTTP_KEYS.has(k)) {
           url.searchParams.set(k, String(v));
         }
@@ -286,44 +346,63 @@ export function createTestHttpClient(
     }
 
     const headers = new Headers();
-    for (const [k, v] of Object.entries(clientOptions.defaultHeaders ?? {})) {
-      headers.set(k, v);
+    for (const src of [safeClientOptions.defaultHeaders, safeOptions.headers]) {
+      if (!isPlainObject(src)) continue;
+      for (const [rawKey, rawVal] of Object.entries(src)) {
+        const k = rawKey.trim();
+        if (!k || UNSAFE_TEST_HTTP_KEYS.has(k.toLowerCase())) continue;
+        if (!HTTP_HEADER_TOKEN_RE.test(k)) throw new Error(`Invalid header name "${k}"`);
+        if (typeof rawVal !== 'string' || CONTROL_CHAR_TEST_HTTP_RE.test(rawVal)) {
+          throw new Error(`Invalid header value for "${k}" (control characters)`);
+        }
+        headers.set(k, rawVal);
+      }
     }
-    for (const [k, v] of Object.entries(options.headers ?? {})) {
-      headers.set(k, v);
-    }
-    if (options.bearerToken) {
-      if (CONTROL_CHAR_TEST_HTTP_RE.test(options.bearerToken)) {
+    if (safeOptions.bearerToken) {
+      if (
+        typeof safeOptions.bearerToken !== 'string' ||
+        CONTROL_CHAR_TEST_HTTP_RE.test(safeOptions.bearerToken)
+      ) {
         throw new Error('Invalid bearerToken: control characters are not allowed');
       }
-      headers.set('authorization', `Bearer ${options.bearerToken}`);
+      headers.set('authorization', `Bearer ${safeOptions.bearerToken}`);
     }
 
     const mergedCookies: Record<string, string> = {};
     if (useCookieJar) {
       for (const [k, v] of jar.entries()) setSafeTestHttpProp(mergedCookies, k, v);
     }
-    for (const [k, v] of Object.entries(options.cookies ?? {})) {
-      if (!/[;=\r\n\0]/.test(k)) setSafeTestHttpProp(mergedCookies, k, v);
+    if (isPlainObject(safeOptions.cookies)) {
+      for (const [k, v] of Object.entries(safeOptions.cookies)) {
+        if (
+          typeof v === 'string' &&
+          !/[;=]/.test(k) &&
+          !CONTROL_CHAR_TEST_HTTP_RE.test(k) &&
+          !CONTROL_CHAR_TEST_HTTP_RE.test(v)
+        ) {
+          setSafeTestHttpProp(mergedCookies, k, v);
+        }
+      }
     }
-    if (Object.keys(mergedCookies).length > 0 && !headers.has('cookie')) {
+    const cookieEntries = Object.entries(mergedCookies);
+    if (cookieEntries.length > 0 && !headers.has('cookie')) {
       headers.set(
         'cookie',
-        Object.entries(mergedCookies)
-          .filter(([k]) => !/[;=\r\n\0]/.test(k))
-          .map(([k, v]) => `${k}=${encodeURIComponent(v)}`)
-          .join('; ')
+        cookieEntries.map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('; ')
       );
     }
 
-    let body: BodyInit | undefined = options.body;
-    if (options.json !== undefined) {
-      body = JSON.stringify(options.json);
+    let body: BodyInit | undefined = safeOptions.body;
+    if (safeOptions.json !== undefined) {
+      body = JSON.stringify(safeOptions.json);
       if (!headers.has('content-type')) {
         headers.set('content-type', 'application/json');
       }
-    } else if (options.form !== undefined) {
-      body = new URLSearchParams(options.form).toString();
+    } else if (safeOptions.form !== undefined) {
+      if (!isPlainObject(safeOptions.form)) {
+        throw new TypeError('Request form payload must be a plain object');
+      }
+      body = new URLSearchParams(safeOptions.form).toString();
       if (!headers.has('content-type')) {
         headers.set('content-type', 'application/x-www-form-urlencoded');
       }
@@ -361,7 +440,7 @@ export function createTestHttpClient(
     }
 
     async function readText(): Promise<string> {
-      return new TextDecoder().decode(await readBytes());
+      return utf8Dec.decode(await readBytes());
     }
 
     async function readJson<T = unknown>(): Promise<T> {
@@ -386,6 +465,9 @@ export function createTestHttpClient(
         return wrapper;
       },
       expectHeader(name: string, expected?: string | RegExp) {
+        if (typeof name !== 'string' || !name) {
+          throw new TypeError('Header name must be a non-empty string');
+        }
         const key = name.toLowerCase();
         const actual = responseHeaders[key];
         if (actual === undefined) {
@@ -400,8 +482,8 @@ export function createTestHttpClient(
         return wrapper;
       },
       expectCookie(name: string, expected?: string | RegExp) {
-        if (!Object.prototype.hasOwnProperty.call(parsedCookies, name)) {
-          throw new Error(`Expected response Set-Cookie "${name}" to be present`);
+        if (typeof name !== 'string' || !name || !own.call(parsedCookies, name)) {
+          throw new Error(`Expected response Set-Cookie "${String(name)}" to be present`);
         }
         const actual = parsedCookies[name]!;
         if (typeof expected === 'string' && actual !== expected) {
@@ -434,8 +516,12 @@ export function createTestHttpClient(
           if (!txt.includes(expectedOrPattern)) {
             throw new Error(`Expected response text to contain ${JSON.stringify(expectedOrPattern)}, received ${JSON.stringify(txt)}`);
           }
-        } else if (!expectedOrPattern.test(txt)) {
-          throw new Error(`Expected response text to match ${String(expectedOrPattern)}, received ${JSON.stringify(txt)}`);
+        } else if (expectedOrPattern instanceof RegExp) {
+          if (!expectedOrPattern.test(txt)) {
+            throw new Error(`Expected response text to match ${String(expectedOrPattern)}, received ${JSON.stringify(txt)}`);
+          }
+        } else {
+          throw new TypeError('expectText requires a string or RegExp matcher');
         }
         return txt;
       },
@@ -455,7 +541,17 @@ export function createTestHttpClient(
     options: (path, opts) => request('OPTIONS', path, opts),
     getCookies: () => Object.fromEntries(jar.entries()),
     setCookie: (name, value) => {
-      if (!name || UNSAFE_TEST_HTTP_KEYS.has(name) || /[;=\r\n\0]/.test(name)) return;
+      if (
+        typeof name !== 'string' ||
+        typeof value !== 'string' ||
+        !name ||
+        UNSAFE_TEST_HTTP_KEYS.has(name) ||
+        /[;=]/.test(name) ||
+        CONTROL_CHAR_TEST_HTTP_RE.test(name) ||
+        CONTROL_CHAR_TEST_HTTP_RE.test(value)
+      ) {
+        return;
+      }
       jar.set(name, value);
     },
     clearCookies: () => {

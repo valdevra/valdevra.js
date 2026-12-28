@@ -241,8 +241,8 @@ test('StudioView, RuntimeInspectorPanel & AiAgentInspectorPanel render execution
   const overviewHtml = renderToStaticMarkup(
     <OverviewView onNavigate={() => {}} onOpenModule={() => {}} onOpenCommandPalette={() => {}} />
   );
-  assert.ok(overviewHtml.includes('11 Packages'));
-  assert.ok(overviewHtml.includes('npx @valdevra/cli create my-pro-app --target node'));
+  assert.ok(overviewHtml.includes('1 Unified Package'));
+  assert.ok(overviewHtml.includes('npx @valdevra/valdevra create my-pro-app --target node'));
   assert.ok(overviewHtml.includes('Full Subsystem Index'));
   assert.ok(overviewHtml.includes('Filter subsystems by layer'));
   assert.ok(overviewHtml.includes('Unified Request-to-Edge Execution Pipeline'));
@@ -328,7 +328,8 @@ test('StudioView, RuntimeInspectorPanel & AiAgentInspectorPanel render execution
   assert.ok(cliHtml.includes('telemetry-sync.module.ts'));
   assert.ok(cliHtml.includes('ops-coordinator.agent.ts'));
   assert.ok(cliHtml.includes('wrangler.toml'));
-  assert.ok(cliHtml.includes('npx valdevra lint --json'));
+  assert.ok(cliHtml.includes('npx @valdevra/valdevra lint --json'));
+  assert.ok(!cliHtml.includes('npx valdevra '));
   assert.ok(cliHtml.includes('>Init<'));
   assert.ok(cliHtml.includes('>Format<'));
   assert.ok(cliHtml.includes('>Upgrade<'));
@@ -353,6 +354,8 @@ test('StudioView, RuntimeInspectorPanel & AiAgentInspectorPanel render execution
 
   const tenancyHtml = renderToStaticMarkup(<MultiTenancyCloudWorkbench />);
   assert.ok(tenancyHtml.includes('Multi-Tenancy, Cloud Storage (S3 / GCS) &amp; Edge Deployers'));
+  assert.ok(tenancyHtml.includes('npx @valdevra/valdevra deploy'));
+  assert.ok(!tenancyHtml.includes('npx valdevra '));
   assert.ok(tenancyHtml.includes('Run Isolation Probe'));
   assert.ok(tenancyHtml.includes('wrangler.toml'));
 
@@ -1457,5 +1460,62 @@ test('@valdevra/react ADR-235: callRscAction validates endpoint/actionId/headers
   assert.match(redirectRes.error ?? '', /redirect/i);
 });
 
+test('ADR-272: src/components references public @valdevra/valdevra instead of private @valdevra/(core|server|cli)', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const dir = fileURLToPath(new URL('../../../src/components', import.meta.url));
+  const stale: string[] = [];
+  for (const entry of fs.readdirSync(dir)) {
+    if (!/\.(ts|tsx)$/.test(entry) || /\.test\.(ts|tsx)$/.test(entry)) continue;
+    const content = fs.readFileSync(path.join(dir, entry), 'utf8');
+    if (/@valdevra\/(?:core|server|cli)\b/.test(content)) {
+      stale.push(entry);
+    }
+  }
+  assert.deepEqual(stale, []);
+});
+
+test('ADR-293: rscClient.tsx reuses shared own and utf8 helpers from runtimeInternals.ts', async () => {
+  const fs = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const src = fs.readFileSync(
+    fileURLToPath(new URL('../../../src/valdevra/rscClient.tsx', import.meta.url)),
+    'utf8'
+  );
+  assert.equal(/new TextEncoder\(/.test(src), false);
+  assert.equal(/Object\.prototype\.hasOwnProperty\.call\(/.test(src), false);
+  assert.ok(src.includes("from './runtimeInternals.ts'"));
+});
+
+test('ADR-300: react.tsx and rscClient.tsx reuse shared setOwn with zero raw Object.defineProperty', async () => {
+  const fs = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  for (const file of ['react.tsx', 'rscClient.tsx']) {
+    const src = fs.readFileSync(
+      fileURLToPath(new URL(`../../../src/valdevra/${file}`, import.meta.url)),
+      'utf8'
+    );
+    assert.equal(src.includes('Object.defineProperty('), false, `Expected zero raw Object.defineProperty( in ${file}`);
+    assert.ok(src.includes('setOwn('), `Expected setOwn( usage in ${file}`);
+  }
+});
+
+test('ADR-303: callRscAction rejects invalid HTTP header token names without throwing', async () => {
+  const { callRscAction } = await import('../../../src/valdevra/rscClient.tsx');
+  let fetched = false;
+  const result = await callRscAction({
+    endpoint: 'https://example.com/_valdevra/action',
+    actionId: 'saveItem',
+    headers: { 'Bad Header Name': 'ok' },
+    fetchImpl: async () => {
+      fetched = true;
+      return new Response('{}', { status: 200 });
+    },
+  });
+  assert.equal(fetched, false);
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? '', /Invalid RSC action header name/i);
+});
 
 

@@ -1191,3 +1191,1002 @@ test('@valdevra/ai-models ADR-242: model adapters enforce safe bounded JSON pars
       /maxBufferBytes/i.test(err.message)
   );
 });
+
+test('@valdevra/ai-models ADR-280: readSafeModelJson rejects unsafe huge (Infinity) content-length headers upfront', async () => {
+  const { readSafeModelJson } = await import('../../../src/valdevra/ai/models/resilience.ts');
+  let cancelled = false;
+  const fakeRes = new Response(
+    new ReadableStream({
+      cancel() {
+        cancelled = true;
+      },
+    }),
+    {
+      status: 200,
+      headers: {
+        'content-type': 'application/json',
+        'content-length': '9'.repeat(400),
+      },
+    }
+  );
+  await assert.rejects(
+    () => readSafeModelJson(fakeRes, 'test-provider', 1024),
+    (err: unknown) =>
+      err instanceof ValdevraAiError &&
+      err.code === 'MODEL_ERROR' &&
+      /exceeded maximum size/i.test(err.message)
+  );
+  assert.equal(cancelled, true);
+});
+
+test('@valdevra/ai-models ADR-286: createMockModel.generateStream guards non-finite and fractional streamChunkSize', async () => {
+  for (const badSize of [Number.NaN, Number.POSITIVE_INFINITY, 2.9]) {
+    const model = createMockModel({
+      id: `adr286-stream-${String(badSize)}`,
+      responses: ['abcdefghijklmno'],
+      streamChunkSize: badSize,
+    });
+    let text = '';
+    for await (const chunk of model.generateStream!({
+      model: model.id,
+      messages: [createTextMessage('user', 'hi')],
+    })) {
+      if (chunk.deltaText) text += chunk.deltaText;
+    }
+    assert.equal(text, 'abcdefghijklmno', `Expected intact text for streamChunkSize=${badSize}`);
+  }
+});
+
+test('@valdevra/ai-models ADR-287: shared toFiniteTokenCount floors fractional values and rejects unsafe/non-numeric counts', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { resolve } = await import('node:path');
+  const { toFiniteTokenCount } = await import('../../../src/valdevra/ai/models/resilience.ts');
+
+  assert.equal(toFiniteTokenCount(12.9), 12);
+  assert.equal(toFiniteTokenCount('42.7'), 42);
+  assert.equal(toFiniteTokenCount('  '), 0);
+  assert.equal(toFiniteTokenCount(true), 0);
+  assert.equal(toFiniteTokenCount(false), 0);
+  assert.equal(toFiniteTokenCount(-5), 0);
+  assert.equal(toFiniteTokenCount(Number.NaN), 0);
+  assert.equal(toFiniteTokenCount(Number.POSITIVE_INFINITY), 0);
+  assert.equal(toFiniteTokenCount(1e30), 0);
+  assert.equal(toFiniteTokenCount(Number.MAX_SAFE_INTEGER + 1), 0);
+  assert.equal(toFiniteTokenCount(Number.MAX_SAFE_INTEGER), Number.MAX_SAFE_INTEGER);
+
+  for (const file of ['anthropic.ts', 'gemini.ts', 'openai.ts', 'ollama.ts']) {
+    const src = readFileSync(resolve(process.cwd(), 'src/valdevra/ai/models', file), 'utf8');
+    assert.equal(
+      /function\s+toFiniteTokenCount\b/.test(src),
+      false,
+      `Expected no local toFiniteTokenCount duplicate in ${file}`
+    );
+  }
+
+  const openai = createOpenAiCompatibleModel({
+    model: 'gpt-4o-mini',
+    apiKey: 'sk-test',
+    async fetch() {
+      return new Response(
+        JSON.stringify({
+          choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+          usage: {
+            prompt_tokens: 10.9,
+            completion_tokens: true,
+            total_tokens: 1e30,
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    },
+  });
+  const oRes = await openai.generate({ model: openai.id, messages: [createTextMessage('user', 'hi')] });
+  assert.equal(oRes.usage.inputTokens, 10);
+  assert.equal(oRes.usage.outputTokens, 0);
+  assert.equal(oRes.usage.totalTokens, 0);
+
+  const anthropic = createAnthropicModel({
+    model: 'claude-sonnet-4-5',
+    apiKey: 'ant-test',
+    async fetch() {
+      return new Response(
+        JSON.stringify({
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: 'ok' }],
+          usage: { input_tokens: 7.8, output_tokens: Number.MAX_SAFE_INTEGER + 2, cache_read_input_tokens: -3 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    },
+  });
+  const aRes = await anthropic.generate({ model: anthropic.id, messages: [createTextMessage('user', 'hi')] });
+  assert.equal(aRes.usage.inputTokens, 7);
+  assert.equal(aRes.usage.outputTokens, 0);
+  assert.equal(aRes.usage.cachedInputTokens, 0);
+
+  const gemini = createGeminiModel({
+    model: 'gemini-2.5-flash',
+    apiKey: 'gem-test',
+    async fetch() {
+      return new Response(
+        JSON.stringify({
+          candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'ok' }] } }],
+          usageMetadata: { promptTokenCount: '9.9', candidatesTokenCount: '3.2', thoughtsTokenCount: true },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    },
+  });
+  const gRes = await gemini.generate({ model: gemini.id, messages: [createTextMessage('user', 'hi')] });
+  assert.equal(gRes.usage.inputTokens, 9);
+  assert.equal(gRes.usage.outputTokens, 3);
+  assert.equal(gRes.usage.reasoningTokens, 0);
+  assert.equal(gRes.usage.totalTokens, 12);
+
+  const ollama = createOllamaModel({
+    model: 'llama3.2',
+    async fetch() {
+      return new Response(
+        JSON.stringify({
+          done: true,
+          message: { role: 'assistant', content: 'ok' },
+          prompt_eval_count: 11.7,
+          eval_count: 1e30,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    },
+  });
+  const lRes = await ollama.generate({ model: ollama.id, messages: [createTextMessage('user', 'hi')] });
+  assert.equal(lRes.usage.inputTokens, 11);
+  assert.equal(lRes.usage.outputTokens, 0);
+  assert.equal(lRes.usage.totalTokens, 11);
+});
+
+test('@valdevra/ai-models ADR-312: parseNdjsonStream bounds oversized single lines pre-decode and streams valid multi-line chunks', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+
+  // 1. Multi-line chunk whose combined size > maxBufferBytes succeeds when every line fits
+  const line = `${JSON.stringify({ ok: 1 })}\n`;
+  const multi = line.repeat(6); // 6 * 9 = 54 bytes > 32
+  const multiRes = sseResponse([multi]);
+  const items: Array<{ ok: number }> = [];
+  for await (const item of parseNdjsonStream<{ ok: number }>(multiRes.body, { maxBufferBytes: 32 })) {
+    items.push(item);
+  }
+  assert.equal(items.length, 6);
+
+  // 2. Single chunk without newline exceeding maxBufferBytes fails fast before decoding
+  const singleOversized = sseResponse(['a'.repeat(40)]);
+  await assert.rejects(
+    async () => {
+      for await (const _item of parseNdjsonStream(singleOversized.body, { maxBufferBytes: 32 })) {
+        // consume
+      }
+    },
+    (err: unknown) =>
+      err instanceof ValdevraAiError &&
+      err.code === 'MODEL_ERROR' &&
+      /maxBufferBytes/i.test(err.message)
+  );
+
+  // 3. Single chunk whose first line exceeds maxBufferBytes even with trailing newline fails fast
+  const longFirstLine = sseResponse([`${'b'.repeat(40)}\n{"ok":1}\n`]);
+  await assert.rejects(
+    async () => {
+      for await (const _item of parseNdjsonStream(longFirstLine.body, { maxBufferBytes: 32 })) {
+        // consume
+      }
+    },
+    (err: unknown) =>
+      err instanceof ValdevraAiError &&
+      err.code === 'MODEL_ERROR' &&
+      /maxBufferBytes/i.test(err.message)
+  );
+
+  // 4. Static invariant: model adapters avoid unbounded .push(...) spreads
+  for (const rel of [
+    'src/valdevra/ai/models/anthropic.ts',
+    'src/valdevra/ai/models/gemini.ts',
+    'src/valdevra/ai/models/ollama.ts',
+  ]) {
+    const src = fs.readFileSync(path.resolve(process.cwd(), rel), 'utf8');
+    assert.equal(src.includes('.push(...'), false, `Unexpected spread push in ${rel}`);
+  }
+});
+
+test('@valdevra/ai-models ADR-313: model router and OpenAI adapter guard malformed message parts and mimeType', async () => {
+  const { createModelRouter } = await import('../../../src/valdevra/ai/models/router.ts');
+  const { createOpenAiCompatibleModel } = await import('../../../src/valdevra/ai/models/openai.ts');
+
+  let seenBody: { messages?: Array<{ role: string; content: unknown }> } | undefined;
+  const openAi = createOpenAiCompatibleModel({
+    apiKey: 'test-key',
+    model: 'gpt-4o-mini',
+    capabilities: { vision: false },
+    async fetch(_url, init) {
+      seenBody = JSON.parse(String(init?.body ?? '{}'));
+      return new Response(
+        JSON.stringify({
+          choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    },
+  });
+
+  const router = createModelRouter({ models: [openAi] });
+  const res = await router.generate({
+    model: router.id,
+    messages: [
+      { role: 'user', parts: 'not-an-array' as never },
+      {
+        role: 'user',
+        parts: [
+          null,
+          { type: 'inlineData', mimeType: 123, dataBase64: 'AAA' },
+          { type: 'fileData', mimeType: null, fileUri: 'https://example.com/f.png' },
+          { type: 'text', text: 'safe' },
+        ] as never,
+      },
+    ],
+  });
+  assert.equal(res.finishReason, 'stop');
+  assert.equal(seenBody?.messages?.[0]?.content, '');
+  assert.equal(seenBody?.messages?.[1]?.content, 'safe');
+});
+
+test('@valdevra/ai-models ADR-314: Anthropic, Gemini, and Ollama adapters guard malformed message parts and non-string fields', async () => {
+  const { createAnthropicModel } = await import('../../../src/valdevra/ai/models/anthropic.ts');
+  const { createGeminiModel } = await import('../../../src/valdevra/ai/models/gemini.ts');
+  const { createOllamaModel } = await import('../../../src/valdevra/ai/models/ollama.ts');
+
+  const malformedMessages = [
+    { role: 'system' as const, parts: 'bad-sys' as never },
+    { role: 'system' as const, parts: [null, { type: 'text', text: 99 }, { type: 'text', text: 'sys-ok' }] as never },
+    { role: 'user' as const, parts: null as never },
+    {
+      role: 'user' as const,
+      parts: [
+        null,
+        { type: 'text', text: 123 },
+        { type: 'inlineData', mimeType: 123, dataBase64: 'AAA' },
+        { type: 'inlineData', mimeType: 'image/png', dataBase64: 456 },
+        { type: 'fileData', mimeType: null, fileUri: 'https://example.com/a.png' },
+        { type: 'fileData', mimeType: 'image/png', fileUri: 789 },
+        { type: 'text', text: 'ok' },
+      ] as never,
+    },
+  ];
+
+  let anthropicBody: { system?: string; messages?: Array<{ content: unknown[] }> } | undefined;
+  const anthropic = createAnthropicModel({
+    apiKey: 'test-key',
+    model: 'claude-3-5-haiku-latest',
+    async fetch(_url, init) {
+      anthropicBody = JSON.parse(String(init?.body ?? '{}'));
+      return new Response(
+        JSON.stringify({ content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    },
+  });
+  await anthropic.generate({ model: anthropic.id, messages: malformedMessages });
+  assert.equal(anthropicBody?.system, 'sys-ok');
+  assert.deepEqual(anthropicBody?.messages?.[0]?.content, [{ type: 'text', text: 'ok' }]);
+
+  let geminiBody: { systemInstruction?: { parts: unknown[] }; contents?: Array<{ parts: unknown[] }> } | undefined;
+  const gemini = createGeminiModel({
+    apiKey: 'test-key',
+    model: 'gemini-2.0-flash',
+    async fetch(_url, init) {
+      geminiBody = JSON.parse(String(init?.body ?? '{}'));
+      return new Response(
+        JSON.stringify({ candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'ok' }] } }], usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1 } }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    },
+  });
+  await gemini.generate({ model: gemini.id, messages: malformedMessages });
+  assert.deepEqual(geminiBody?.systemInstruction?.parts, [{ text: 'sys-ok' }]);
+  assert.deepEqual(geminiBody?.contents?.[0]?.parts, [{ text: 'ok' }]);
+
+  let ollamaBody: { messages?: Array<{ role: string; content: string; images?: string[] }> } | undefined;
+  const ollama = createOllamaModel({
+    model: 'llama3.2',
+    async fetch(_url, init) {
+      ollamaBody = JSON.parse(String(init?.body ?? '{}'));
+      return new Response(
+        JSON.stringify({ message: { role: 'assistant', content: 'ok' }, done_reason: 'stop', prompt_eval_count: 1, eval_count: 1 }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    },
+  });
+  await ollama.generate({ model: ollama.id, messages: malformedMessages });
+  assert.equal(ollamaBody?.messages?.at(-1)?.content, 'ok');
+  assert.equal(ollamaBody?.messages?.at(-1)?.images, undefined);
+});
+
+test('@valdevra/ai-models ADR-316: all 4 model adapters guard malformed upstream response arrays and tool_calls', async () => {
+  const { createAnthropicModel } = await import('../../../src/valdevra/ai/models/anthropic.ts');
+  const { createOpenAiCompatibleModel } = await import('../../../src/valdevra/ai/models/openai.ts');
+  const { createGeminiModel } = await import('../../../src/valdevra/ai/models/gemini.ts');
+  const { createOllamaModel } = await import('../../../src/valdevra/ai/models/ollama.ts');
+
+  const anthropic = createAnthropicModel({
+    apiKey: 'test-key',
+    model: 'claude-3-5-haiku-latest',
+    fetch: async () =>
+      new Response(JSON.stringify({ content: 'bad', stop_reason: 'end_turn', usage: {} }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+  });
+  const aRes = await anthropic.generate({ model: anthropic.id, messages: [] });
+  assert.deepEqual(aRes.message.parts, []);
+
+  const openai = createOpenAiCompatibleModel({
+    apiKey: 'test-key',
+    model: 'gpt-4o-mini',
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          choices: [{ finish_reason: 'stop', message: { content: 'hi', tool_calls: [null, 'bad'] } }],
+          usage: {},
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      ),
+  });
+  const oRes = await openai.generate({ model: openai.id, messages: [] });
+  assert.deepEqual(oRes.message.parts, [{ type: 'text', text: 'hi' }]);
+
+  const gemini = createGeminiModel({
+    apiKey: 'test-key',
+    model: 'gemini-2.0-flash',
+    fetch: async () =>
+      new Response(JSON.stringify({ candidates: 'not-an-array', usageMetadata: {} }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+  });
+  const gRes = await gemini.generate({ model: gemini.id, messages: [] });
+  assert.deepEqual(gRes.message.parts, []);
+
+  const ollama = createOllamaModel({
+    model: 'llama3.2',
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          message: { content: 123, tool_calls: [null, 'bad'] },
+          done_reason: 'stop',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      ),
+  });
+  const olRes = await ollama.generate({ model: ollama.id, messages: [] });
+  assert.deepEqual(olRes.message.parts, []);
+  assert.equal(olRes.finishReason, 'stop');
+});
+
+test('@valdevra/ai-models ADR-317: streaming adapters guard malformed SSE/NDJSON frames, unsafe indices, and invalid usage tokens', async () => {
+  const { createOpenAiCompatibleModel } = await import('../../../src/valdevra/ai/models/openai.ts');
+  const { createOllamaModel } = await import('../../../src/valdevra/ai/models/ollama.ts');
+  const { createAnthropicModel } = await import('../../../src/valdevra/ai/models/anthropic.ts');
+
+  const openai = createOpenAiCompatibleModel({
+    apiKey: 'test-key',
+    model: 'gpt-4o-mini',
+    fetch: async () =>
+      sseResponse([
+        'data: null\n\n',
+        'data: []\n\n',
+        `data: ${JSON.stringify({ choices: 'bad' })}\n\n`,
+        `data: ${JSON.stringify({
+          choices: [
+            {
+              delta: {
+                content: 'ok',
+                tool_calls: [null, 'bad', { index: -5, id: 123, function: { name: 'ping', arguments: '{}' } }],
+              },
+              finish_reason: 'stop',
+            },
+          ],
+        })}\n\n`,
+        'data: [DONE]\n\n',
+      ]),
+  });
+  let oFinal: unknown;
+  for await (const chunk of openai.generateStream!({ model: openai.id, messages: [] })) {
+    if (chunk.finalResponse) oFinal = chunk.finalResponse;
+  }
+  const oParts = (oFinal as { message: { parts: Array<{ type: string; text?: string; name?: string }> } }).message.parts;
+  assert.equal(oParts.some((p) => p.type === 'text' && p.text === 'ok'), true);
+  assert.equal(oParts.some((p) => p.type === 'toolCall' && p.name === 'ping'), true);
+
+  const ollama = createOllamaModel({
+    model: 'llama3.2',
+    fetch: async () =>
+      new Response(
+        [
+          JSON.stringify(null),
+          JSON.stringify([]),
+          JSON.stringify({ message: { content: 123, tool_calls: 'not-array' } }),
+          JSON.stringify({ message: { content: 'hi', tool_calls: [null, { function: { name: 99, arguments: 'bad' } }] }, done: true, done_reason: 'stop' }),
+        ].join('\n') + '\n',
+        { status: 200, headers: { 'content-type': 'application/x-ndjson' } }
+      ),
+  });
+  let olFinal: unknown;
+  for await (const chunk of ollama.generateStream!({ model: ollama.id, messages: [] })) {
+    if (chunk.finalResponse) olFinal = chunk.finalResponse;
+  }
+  const olParts = (olFinal as { message: { parts: Array<{ type: string; text?: string; name?: string; args?: unknown }> } }).message.parts;
+  assert.equal(olParts.some((p) => p.type === 'text' && p.text === 'hi'), true);
+  const olTool = olParts.find((p) => p.type === 'toolCall');
+  assert.equal(olTool?.name, 'unknown_tool');
+  assert.deepEqual(olTool?.args, {});
+
+  const anthropic = createAnthropicModel({
+    apiKey: 'test-key',
+    model: 'claude-3-5-haiku-latest',
+    fetch: async () =>
+      sseResponse([
+        'data: null\n\n',
+        'data: []\n\n',
+        `data: ${JSON.stringify({ type: 'message_start', message: { model: 123, usage: { input_tokens: 'nan', cache_read_input_tokens: -1 } } })}\n\n`,
+        `data: ${JSON.stringify({ type: 'content_block_start', index: -1, content_block: { type: 'text', text: 'drop' } })}\n\n`,
+        `data: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: 42 } })}\n\n`,
+        `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'safe' } })}\n\n`,
+        `data: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 'bad' } })}\n\n`,
+      ]),
+  });
+  let aFinal: { message: { parts: Array<{ type: string; text?: string }> }; usage: { inputTokens: number; outputTokens: number } } | undefined;
+  for await (const chunk of anthropic.generateStream!({ model: anthropic.id, messages: [] })) {
+    if (chunk.finalResponse) aFinal = chunk.finalResponse as typeof aFinal;
+  }
+  assert.deepEqual(aFinal?.message.parts, [{ type: 'text', text: 'safe' }]);
+  assert.equal(aFinal?.usage.inputTokens, 0);
+  assert.equal(aFinal?.usage.outputTokens, 0);
+});
+
+test('@valdevra/ai-models ADR-318: Gemini extractParts, generate, and generateStream guard malformed SSE frames and functionCall fields', async () => {
+  const { createGeminiModel } = await import('../../../src/valdevra/ai/models/gemini.ts');
+
+  const geminiGen = createGeminiModel({
+    apiKey: 'test-key',
+    model: 'gemini-2.0-flash',
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          modelVersion: 123,
+          usageMetadata: 'bad',
+          candidates: [
+            {
+              finishReason: 99,
+              content: {
+                parts: [null, 'bad', [], { text: 'ok' }, { functionCall: { name: 42, args: 'bad' } }],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      ),
+  });
+  const gRes = await geminiGen.generate({ model: geminiGen.id, messages: [] });
+  assert.equal(gRes.model, 'gemini-2.0-flash');
+  assert.equal(gRes.finishReason, 'tool_calls');
+  assert.deepEqual(gRes.message.parts, [
+    { type: 'text', text: 'ok' },
+    { type: 'toolCall', callId: 'call_2', name: 'unknown_tool', args: {} },
+  ]);
+
+  const geminiStream = createGeminiModel({
+    apiKey: 'test-key',
+    model: 'gemini-2.0-flash',
+    fetch: async () =>
+      sseResponse([
+        'data: null\n\n',
+        'data: []\n\n',
+        `data: ${JSON.stringify({ modelVersion: 7, usageMetadata: [], candidates: [null, 'bad'] })}\n\n`,
+        `data: ${JSON.stringify({ candidates: [{ finishReason: 'STOP', content: { parts: [null, { text: 'stream-ok' }] } }] })}\n\n`,
+      ]),
+  });
+  let gFinal: { model: string; message: { parts: Array<{ type: string; text?: string }> } } | undefined;
+  for await (const chunk of geminiStream.generateStream!({ model: geminiStream.id, messages: [] })) {
+    if (chunk.finalResponse) gFinal = chunk.finalResponse as typeof gFinal;
+  }
+  assert.equal(gFinal?.model, 'gemini-2.0-flash');
+  assert.deepEqual(gFinal?.message.parts, [{ type: 'text', text: 'stream-ok' }]);
+});
+
+test('@valdevra/ai-models ADR-323: SSE/NDJSON parsers release reader lock, ignore undefined chunks, and Gemini/Anthropic reject array entries', async () => {
+  // 1. parseSseStream releases reader lock on early [DONE] return and ignores undefined chunks
+  const sseBody = new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      ctrl.enqueue(undefined as unknown as Uint8Array);
+      ctrl.enqueue(new TextEncoder().encode('data: {"n":1}\n\ndata: [DONE]\n\ndata: {"n":2}\n\n'));
+      ctrl.close();
+    },
+  });
+  const sseFrames: string[] = [];
+  for await (const frame of parseSseStream(sseBody)) {
+    sseFrames.push(frame.data);
+  }
+  assert.deepEqual(sseFrames, ['{"n":1}']);
+  assert.equal(sseBody.locked, false);
+
+  // 2. parseNdjsonStream releases reader lock on early break and ignores undefined chunks
+  const ndjsonBody = new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      ctrl.enqueue(undefined as unknown as Uint8Array);
+      ctrl.enqueue(new TextEncoder().encode('{"a":1}\n{"a":2}\n'));
+      ctrl.close();
+    },
+  });
+  const ndjsonItems: Array<Record<string, unknown>> = [];
+  for await (const item of parseNdjsonStream<Record<string, unknown>>(ndjsonBody)) {
+    ndjsonItems.push(item);
+    break;
+  }
+  assert.deepEqual(ndjsonItems, [{ a: 1 }]);
+  assert.equal(ndjsonBody.locked, false);
+
+  // 3. Gemini SSE ignores array entries in candidates[0]
+  const gemini = createGeminiModel({
+    apiKey: 'test-key',
+    model: 'gemini-2.0-flash',
+    fetch: async () =>
+      sseResponse([
+        'data: {"candidates":[[]]}\n\n',
+        'data: {"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}]}\n\n',
+      ]),
+  });
+  let gText = '';
+  for await (const chunk of gemini.generateStream!({ model: gemini.id, messages: [] })) {
+    if (chunk.deltaText) gText += chunk.deltaText;
+  }
+  assert.equal(gText, 'ok');
+
+  // 4. Anthropic SSE ignores array content_block entries
+  const anthropic = createAnthropicModel({
+    apiKey: 'test-key',
+    model: 'claude-3-5-sonnet-latest',
+    fetch: async () =>
+      sseResponse([
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":[]}\n\n',
+        'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hi"}}\n\n',
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      ]),
+  });
+  let aText = '';
+  for await (const chunk of anthropic.generateStream!({ model: anthropic.id, messages: [] })) {
+    if (chunk.deltaText) aText += chunk.deltaText;
+  }
+  assert.equal(aText, 'hi');
+});
+
+test('@valdevra/ai-models ADR-324: OpenAI skips array choice/delta and Anthropic skips array content_block_delta.delta', async () => {
+  const openAi = createOpenAiCompatibleModel({
+    apiKey: 'sk-test',
+    model: 'gpt-4o-mini',
+    fetch: async () =>
+      sseResponse([
+        'data: {"choices":[[]]}\n\n',
+        'data: {"choices":[{"delta":[]}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
+        'data: [DONE]\n\n',
+      ]),
+  });
+  let oText = '';
+  for await (const chunk of openAi.generateStream!({ model: openAi.id, messages: [] })) {
+    if (chunk.deltaText) oText += chunk.deltaText;
+  }
+  assert.equal(oText, 'ok');
+
+  const anthropic = createAnthropicModel({
+    apiKey: 'sk-ant-test',
+    model: 'claude-3-5-sonnet-latest',
+    fetch: async () =>
+      sseResponse([
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":[]}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"safe"}}\n\n',
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      ]),
+  });
+  let aText = '';
+  for await (const chunk of anthropic.generateStream!({ model: anthropic.id, messages: [] })) {
+    if (chunk.deltaText) aText += chunk.deltaText;
+  }
+  assert.equal(aText, 'safe');
+});
+
+test('@valdevra/ai-models ADR-327: parseSseStream handles bare CR, split CRLF, trailing CR, and pre-decode maxBufferBytes', async () => {
+  // 1. Bare \r, chunk-split \r\n, and trailing \r at EOF
+  const frames: Array<{ event?: string; data: string }> = [];
+  for await (const frame of parseSseStream(
+    sseResponse([
+      'event: tick\r',
+      'data: one\r',
+      '\rdata: two\r',
+      '\ndata: three\r',
+      '\rdata: four\r',
+    ]).body
+  )) {
+    frames.push(frame);
+  }
+  assert.deepEqual(frames, [
+    { event: 'tick', data: 'one' },
+    { data: 'two\nthree' },
+    { data: 'four' },
+  ]);
+
+  // 2. Oversized unterminated chunk fails before UTF-8 TextDecoder allocation
+  const originalDecode = TextDecoder.prototype.decode;
+  let decodeCalls = 0;
+  TextDecoder.prototype.decode = function patchedDecode(...args: Parameters<TextDecoder['decode']>) {
+    decodeCalls += 1;
+    return originalDecode.apply(this, args);
+  };
+  try {
+    const oversized = new Uint8Array(64).fill(97); // 64 'a' bytes, no \r or \n
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(oversized);
+        controller.close();
+      },
+    });
+    await assert.rejects(
+      async () => {
+        for await (const _frame of parseSseStream(body, { maxBufferBytes: 16 })) {
+          // consume
+        }
+      },
+      (err: unknown) =>
+        err instanceof ValdevraAiError &&
+        err.code === 'MODEL_ERROR' &&
+        /maxBufferBytes/i.test(err.message)
+    );
+    assert.equal(decodeCalls, 0);
+  } finally {
+    TextDecoder.prototype.decode = originalDecode;
+  }
+});
+
+test('@valdevra/ai-models ADR-354: resilience and SSE/NDJSON helpers reject non-plain objects, invalid adapters, and bad chunks', async () => {
+  const {
+    sanitizeModelHeaders,
+    assertNotModelRedirect,
+    readHttpErrorDetail,
+    readSafeModelJson,
+    wrapResilientModel,
+    generateStructuredObject,
+  } = await import('../../../src/valdevra/ai/models/resilience.ts');
+
+  // 1. Header/redirect/response guards
+  assert.deepEqual(sanitizeModelHeaders(['x-bad'] as never, 'str' as never), {});
+  await assertNotModelRedirect(null as never, 'test');
+  assert.equal(await readHttpErrorDetail(null as never), 'HTTP unknown');
+  await assert.rejects(() => readSafeModelJson(null as never, 'test'), /valid Response object/);
+  await assert.rejects(() => readSafeModelJson({} as never, 'test'), /not readable/);
+  await assert.rejects(
+    () => readSafeModelJson(new Response('[]', { status: 200 }), 'test'),
+    /must be a non-null object/
+  );
+
+  // 2. wrapResilientModel and generateStructuredObject guards
+  assert.throws(() => wrapResilientModel(null as never), /valid AiModelAdapter/);
+  const wrapped = wrapResilientModel(
+    {
+      id: 'm1',
+      provider: 'custom',
+      capabilities: null as never,
+      generate: async () => ({
+        provider: 'custom',
+        model: 'm1',
+        finishReason: 'stop',
+        message: { role: 'assistant', parts: [{ type: 'text', text: 'ok' }] },
+        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+      }),
+    },
+    null as never
+  );
+  const out = await wrapped.generate({ model: 'm1', messages: [] });
+  assert.equal(out.finishReason, 'stop');
+
+  await assert.rejects(() => generateStructuredObject(null as never), /plain object/);
+  await assert.rejects(
+    () => generateStructuredObject({ model: null, request: { messages: [] }, schema: {} } as never),
+    /valid model/
+  );
+  await assert.rejects(
+    () =>
+      generateStructuredObject({
+        model: wrapped,
+        request: { messages: 'bad' },
+        schema: {},
+      } as never),
+    /request\.messages array/
+  );
+
+  // 3. parseSseStream / parseNdjsonStream non-stream body, null options, and bad chunk guards
+  for await (const _f of parseSseStream({} as never, null as never)) {
+    assert.fail('should not yield from non-stream body');
+  }
+  for await (const _n of parseNdjsonStream({} as never, null as never)) {
+    assert.fail('should not yield from non-stream body');
+  }
+
+  const noisySse = new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      ctrl.enqueue('not-a-uint8array' as never);
+      ctrl.enqueue(new TextEncoder().encode('data: ok\n\n'));
+      ctrl.close();
+    },
+  });
+  const sseOut: string[] = [];
+  for await (const frame of parseSseStream(noisySse, null as never)) {
+    sseOut.push(frame.data);
+  }
+  assert.deepEqual(sseOut, ['ok']);
+
+  const noisyNdjson = new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      ctrl.enqueue(42 as never);
+      ctrl.enqueue(new TextEncoder().encode('{"ok":true}\n'));
+      ctrl.close();
+    },
+  });
+  const ndjsonOut: unknown[] = [];
+  for await (const row of parseNdjsonStream(noisyNdjson, null as never)) {
+    ndjsonOut.push(row);
+  }
+  assert.deepEqual(ndjsonOut, [{ ok: true }]);
+});
+
+test('@valdevra/ai-models ADR-355: model router and OpenAI adapter reject malformed options/requests and skip bad entries', async () => {
+  const { createModelRouter } = await import('../../../src/valdevra/ai/models/router.ts');
+  const { createOpenAiCompatibleModel } = await import('../../../src/valdevra/ai/models/openai.ts');
+
+  // 1. createModelRouter guards
+  assert.throws(() => createModelRouter(null as never), /plain object/);
+  assert.throws(() => createModelRouter({ models: 'bad' as never }), /at least one model adapter/);
+  assert.throws(
+    () => createModelRouter({ models: [{ id: 'x' } as never] }),
+    /invalid model adapter/
+  );
+
+  const okAdapter = {
+    id: 'm-ok',
+    provider: 'custom',
+    capabilities: null as never,
+    generate: async () => ({
+      provider: 'custom',
+      model: 'm-ok',
+      finishReason: 'stop' as const,
+      message: { role: 'assistant' as const, parts: [{ type: 'text' as const, text: 'hi' }] },
+      usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+    }),
+  };
+  const router = createModelRouter({
+    models: [okAdapter],
+    rules: [null as never, { id: 'bad', when: 'nope', modelIds: ['m-ok'] } as never],
+    onFallback: 'not-a-fn' as never,
+  });
+  await assert.rejects(() => router.generate(null as never), /plain object/);
+  const rOut = await router.generate({ model: 'auto', messages: 'bad' as never, tools: 'nope' as never });
+  assert.equal(rOut.model, 'm-ok');
+  assert.equal(router.capabilities.streaming, false);
+
+  // 2. createOpenAiCompatibleModel guards
+  assert.throws(() => createOpenAiCompatibleModel(null as never), /plain object/);
+  assert.throws(() => createOpenAiCompatibleModel({ model: '  ' }), /non-empty model string/);
+  assert.throws(
+    () => createOpenAiCompatibleModel({ model: 'gpt-x', fetch: 'bad' as never }),
+    /fetch option must be a function/
+  );
+
+  let capturedBody: Record<string, unknown> | null = null;
+  const model = createOpenAiCompatibleModel({
+    model: 'gpt-test',
+    apiKey: 'sk-test',
+    baseUrl: 'https://api.example.test/v1',
+    capabilities: null as never,
+    pricing: [] as never,
+    organization: 123 as never,
+    fetch: async (_url, init) => {
+      capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          model: 42,
+          choices: [
+            {
+              finish_reason: 99,
+              message: {
+                content: 'ok',
+                tool_calls: [null, { id: 'tc1', function: 'bad' }],
+              },
+            },
+          ],
+          usage: [],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    },
+  });
+
+  await assert.rejects(() => model.generate(null as never), /plain object/);
+  const genRes = await model.generate({
+    model: 'gpt-test',
+    systemInstruction: 123 as never,
+    messages: [
+      null as never,
+      { role: 'user', name: 42 as never, parts: [null as never, { type: 'text', text: 'hello' }] },
+    ],
+    tools: [null as never, { name: 'ping', description: 'd', parametersJsonSchema: {} }],
+    toolChoice: {} as never,
+    config: { stopSequences: 99 as never, responseFormat: [] as never },
+  });
+  assert.equal(genRes.model, 'gpt-test');
+  assert.equal(genRes.finishReason, 'stop');
+  assert.equal(genRes.message.parts.length, 2);
+  assert.equal(genRes.message.parts[1].type, 'toolCall');
+  assert.equal((capturedBody as unknown as { tools: unknown[] }).tools.length, 1);
+  assert.equal((capturedBody as unknown as { tool_choice?: unknown }).tool_choice, undefined);
+});
+
+test('@valdevra/ai-models ADR-356: Anthropic and Gemini adapters reject malformed options/requests and skip bad entries', async () => {
+  const { createAnthropicModel } = await import('../../../src/valdevra/ai/models/anthropic.ts');
+  const { createGeminiModel } = await import('../../../src/valdevra/ai/models/gemini.ts');
+
+  // 1. Anthropic guards
+  assert.throws(() => createAnthropicModel(null as never), /plain object/);
+  assert.throws(() => createAnthropicModel({ model: '' }), /non-empty model string/);
+  assert.throws(
+    () => createAnthropicModel({ model: 'claude-x', fetch: 'bad' as never }),
+    /fetch option must be a function/
+  );
+
+  let anthropicBody: Record<string, unknown> | null = null;
+  const anthropic = createAnthropicModel({
+    model: 'claude-test',
+    apiKey: 'sk-ant-test',
+    baseUrl: 'https://api.example.test/v1',
+    defaultMaxTokens: Number.NaN,
+    anthropicVersion: '  ',
+    capabilities: null as never,
+    pricing: [] as never,
+    fetch: async (_url, init) => {
+      anthropicBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          model: 123,
+          stop_reason: 42,
+          content: [null, { type: 'text', text: 'hi' }, { type: 'tool_use', input: [] }],
+          usage: [],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    },
+  });
+
+  await assert.rejects(() => anthropic.generate(null as never), /plain object/);
+  const antRes = await anthropic.generate({
+    model: 'claude-test',
+    systemInstruction: 99 as never,
+    messages: [null as never, { role: 'user', parts: [null as never, { type: 'text', text: 'yo' }] }],
+    tools: [null as never, { name: 't1', description: 'd', parametersJsonSchema: {} }],
+    toolChoice: {} as never,
+    config: { maxOutputTokens: Number.NaN, stopSequences: 123 as never },
+  });
+  assert.equal(antRes.model, 'claude-test');
+  assert.equal(antRes.finishReason, 'stop');
+  assert.equal(antRes.message.parts.length, 2);
+  assert.deepEqual((antRes.message.parts[1] as { args: Record<string, unknown> }).args, {});
+  assert.equal((anthropicBody as unknown as { max_tokens: number }).max_tokens, 4096);
+  assert.equal((anthropicBody as unknown as { tools: unknown[] }).tools.length, 1);
+
+  // 2. Gemini guards
+  assert.throws(() => createGeminiModel(null as never), /plain object/);
+  assert.throws(() => createGeminiModel({ model: '  ' }), /non-empty model string/);
+  assert.throws(
+    () => createGeminiModel({ model: 'gemini-x', fetch: 123 as never }),
+    /fetch option must be a function/
+  );
+
+  let geminiBody: Record<string, unknown> | null = null;
+  const gemini = createGeminiModel({
+    model: 'gemini-test',
+    apiKey: 'gm-test',
+    baseUrl: 'https://api.example.test/v1beta',
+    capabilities: null as never,
+    pricing: [] as never,
+    fetch: async (_url, init) => {
+      geminiBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          modelVersion: 77,
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: { parts: [null, { text: 'ok' }, { functionCall: { name: 'fn', args: [] } }] },
+            },
+          ],
+          usageMetadata: [],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    },
+  });
+
+  await assert.rejects(() => gemini.generate(null as never), /plain object/);
+  const gemRes = await gemini.generate({
+    model: 'gemini-test',
+    systemInstruction: 99 as never,
+    messages: [null as never, { role: 'user', parts: [null as never, { type: 'text', text: 'yo' }] }],
+    tools: [null as never, { name: 'g1', description: 'd', parametersJsonSchema: {} }],
+    toolChoice: {} as never,
+    config: { stopSequences: 123 as never, responseFormat: [] as never },
+  });
+  assert.equal(gemRes.model, 'gemini-test');
+  assert.equal(gemRes.finishReason, 'tool_calls');
+  assert.equal(gemRes.message.parts.length, 2);
+  assert.deepEqual((gemRes.message.parts[1] as { args: Record<string, unknown> }).args, {});
+  assert.equal(
+    (geminiBody as unknown as { tools: Array<{ functionDeclarations: unknown[] }> }).tools[0]
+      .functionDeclarations.length,
+    1
+  );
+});
+
+test('@valdevra/ai-models ADR-357: Ollama adapter rejects malformed options/requests and skips bad entries', async () => {
+  const { createOllamaModel } = await import('../../../src/valdevra/ai/models/ollama.ts');
+
+  assert.throws(() => createOllamaModel(null as never), /plain object/);
+  assert.throws(() => createOllamaModel({ model: '   ' }), /non-empty model string/);
+  assert.throws(
+    () => createOllamaModel({ model: 'llama3', fetch: 'nope' as never }),
+    /fetch option must be a function/
+  );
+
+  let body: Record<string, unknown> | null = null;
+  const ollama = createOllamaModel({
+    model: 'llama-test',
+    baseUrl: 'http://127.0.0.1:11434',
+    capabilities: null as never,
+    fetch: async (_url, init) => {
+      body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          model: 77,
+          message: {
+            content: 'ok',
+            tool_calls: [null, { function: { name: 'ping', arguments: [] } }],
+          },
+          prompt_eval_count: 'bad',
+          eval_count: 5,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    },
+  });
+
+  await assert.rejects(() => ollama.generate(null as never), /plain object/);
+  const res = await ollama.generate({
+    model: 'llama-test',
+    systemInstruction: 99 as never,
+    messages: [null as never, { role: 'user', parts: [null as never, { type: 'text', text: 'hi' }] }],
+    tools: [null as never, { name: 'ping', description: 'd', parametersJsonSchema: {} }],
+    config: { stopSequences: 123 as never, responseFormat: [] as never },
+  });
+  assert.equal(res.model, 'llama-test');
+  assert.equal(res.finishReason, 'tool_calls');
+  assert.equal(res.usage.inputTokens, 0);
+  assert.equal(res.usage.outputTokens, 5);
+  assert.equal(res.message.parts.length, 2);
+  assert.deepEqual((res.message.parts[1] as { args: Record<string, unknown> }).args, {});
+  assert.equal((body as unknown as { tools: unknown[] }).tools.length, 1);
+});

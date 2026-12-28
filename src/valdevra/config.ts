@@ -7,6 +7,7 @@ import {
   type ValdevraPluginConfig,
   type ValdevraUserConfig,
 } from './env.ts';
+import { utf8 } from './runtimeInternals.ts';
 
 export {
   defineConfig,
@@ -27,8 +28,11 @@ export interface GeneratedProjectFile {
 const sq = (s: string): string =>
   `'${s.replace(/[\\'\r\n\u2028\u2029]/g, (c) => ({ '\\': '\\\\', "'": "\\'", '\r': '\\r', '\n': '\\n', '\u2028': '\\u2028', '\u2029': '\\u2029' })[c] ?? c)}'`;
 
-export function generateConfigSource(config: ResolvedValdevraConfig): string {
-  return `import { defineConfig } from './src/lib/valdevra-core.ts';
+export function generateConfigSource(
+  config: ResolvedValdevraConfig,
+  importPath = './src/lib/valdevra-core.ts'
+): string {
+  return `import { defineConfig } from ${sq(importPath)};
 
 export default defineConfig({
   appName: ${sq(config.appName)},
@@ -113,9 +117,9 @@ export function createFetchHandler(options:{endpoints:Array<ReturnType<typeof de
   };
 }
 export function parseCookies(header:string|null|undefined):Record<string,string>{
-  const out:Record<string,string>={};if(!header)return out;
-  for(const part of header.split(';')){const i=part.indexOf('=');if(i<=0)continue;const k=part.slice(0,i).trim();if(!k||isUnsafeKey(k))continue;const r=part.slice(i+1).trim();let v=r;try{v=decodeURIComponent(r);}catch{}Object.defineProperty(out,k,{value:v,enumerable:true,configurable:true,writable:true});}
-  return out;
+  const o:Record<string,string>={},c=/[\\x00-\\x1f\\x7f]/;if(!header)return o;
+  for(const p of header.split(';')){const i=p.indexOf('=');if(i<=0||c.test(p))continue;const k=p.slice(0,i).trim();if(!k||isUnsafeKey(k))continue;let v=p.slice(i+1).trim();try{v=decodeURIComponent(v);}catch{}if(!c.test(v))o[k]=v;}
+  return o;
 }
 export function attachGracefulShutdown(server:{close:(cb:()=>void)=>void;closeIdleConnections?:()=>void;closeAllConnections?:()=>void;},hooks:Array<()=>Promise<void>|void>=[]){
   let closing=false;
@@ -403,7 +407,7 @@ export function buildZipArchive(files: Array<{ path: string; content: string }>)
   if (files.length > 0xffff) {
     throw new RangeError('ZIP archive exceeds 65535 entry limit');
   }
-  const encoder = new TextEncoder();
+  const encoder = utf8;
   const localParts: Uint8Array[] = [];
   const centralParts: Uint8Array[] = [];
   let offset = 0;

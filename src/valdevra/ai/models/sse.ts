@@ -1,7 +1,8 @@
+import { UNSAFE_KEYS as UNSAFE_MODEL_JSON_KEYS } from '../../htmlInternals.ts';
+import { isPlainObject, setOwn, utf8 } from '../../runtimeInternals.ts';
 import { ValdevraAiError } from '../types.ts';
 
 const DEFAULT_MAX_STREAM_BUFFER_BYTES = 4 * 1024 * 1024;
-const UNSAFE_MODEL_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 export function sanitizeModelJson<T>(
   value: T,
@@ -24,12 +25,7 @@ export function sanitizeModelJson<T>(
     const clean: Record<string, unknown> = {};
     for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
       if (UNSAFE_MODEL_JSON_KEYS.has(key)) continue;
-      Object.defineProperty(clean, key, {
-        value: sanitizeModelJson(entry, depth + 1, seen),
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
+      setOwn(clean, key, sanitizeModelJson(entry, depth + 1, seen));
     }
     return clean as T;
   } finally {
@@ -64,7 +60,6 @@ function normalizeMaxStreamBufferBytes(value: number | undefined): number {
 function assertStreamBufferWithinLimit(
   buffer: string,
   maxBufferBytes: number,
-  encoder: TextEncoder,
   format: 'SSE' | 'NDJSON'
 ): void {
   if (buffer.length > maxBufferBytes) {
@@ -73,7 +68,7 @@ function assertStreamBufferWithinLimit(
       `${format} stream buffer exceeded maxBufferBytes (${maxBufferBytes})`
     );
   }
-  if (buffer.length * 4 > maxBufferBytes && encoder.encode(buffer).byteLength > maxBufferBytes) {
+  if (buffer.length * 4 > maxBufferBytes && utf8.encode(buffer).byteLength > maxBufferBytes) {
     throw new ValdevraAiError(
       'MODEL_ERROR',
       `${format} stream buffer exceeded maxBufferBytes (${maxBufferBytes})`
@@ -89,12 +84,12 @@ export async function* parseSseStream(
   body: ReadableStream<Uint8Array> | null,
   options: ParseSseStreamOptions = {}
 ): AsyncIterable<SseFrame> {
-  if (!body) return;
-  const stopOnDone = options.stopOnDone ?? true;
-  const maxBufferBytes = normalizeMaxStreamBufferBytes(options.maxBufferBytes);
+  if (!body || typeof body.getReader !== 'function') return;
+  const safeOptions: ParseSseStreamOptions = isPlainObject(options) ? options : {};
+  const stopOnDone = safeOptions.stopOnDone ?? true;
+  const maxBufferBytes = normalizeMaxStreamBufferBytes(safeOptions.maxBufferBytes);
   const reader = body.getReader();
   const decoder = new TextDecoder();
-  const encoder = new TextEncoder();
   let buffer = '';
   let currentEvent: string | undefined;
   let currentId: string | undefined;
@@ -102,7 +97,7 @@ export async function* parseSseStream(
   let frameBytes = 0;
 
   const addFrameBytes = (chunk: string) => {
-    frameBytes += encoder.encode(chunk).byteLength;
+    frameBytes += utf8.encode(chunk).byteLength;
     if (frameBytes > maxBufferBytes) {
       throw new ValdevraAiError(
         'MODEL_ERROR',
@@ -155,18 +150,36 @@ export async function* parseSseStream(
 
   try {
     while (true) {
-      if (options.signal?.aborted) {
+      if (safeOptions.signal?.aborted) {
         throw new ValdevraAiError('CANCELLED', 'SSE model stream aborted');
       }
       const { done, value } = await reader.read();
       if (done) break;
+      if (!value || typeof value.indexOf !== 'function' || typeof value.byteLength !== 'number') continue;
+      const firstNl = value.indexOf(10);
+      const firstCr = value.indexOf(13);
+      const firstBreak =
+        firstNl === -1 ? firstCr : firstCr === -1 ? firstNl : Math.min(firstNl, firstCr);
+      const pendingBytes = buffer.length > 0 ? utf8.encode(buffer).byteLength : 0;
+      const leadBytes = firstBreak === -1 ? value.byteLength : firstBreak;
+      if (pendingBytes + leadBytes > maxBufferBytes) {
+        throw new ValdevraAiError(
+          'MODEL_ERROR',
+          `SSE stream buffer exceeded maxBufferBytes (${maxBufferBytes})`
+        );
+      }
       buffer += decoder.decode(value, { stream: true });
 
-      let nlIndex = buffer.indexOf('\n');
-      while (nlIndex !== -1) {
-        const rawLine = buffer.slice(0, nlIndex);
-        buffer = buffer.slice(nlIndex + 1);
-        assertStreamBufferWithinLimit(rawLine, maxBufferBytes, encoder, 'SSE');
+      while (true) {
+        const nlIdx = buffer.indexOf('\n');
+        const crIdx = buffer.indexOf('\r');
+        const idx = nlIdx === -1 ? crIdx : crIdx === -1 ? nlIdx : Math.min(nlIdx, crIdx);
+        if (idx === -1) break;
+        if (buffer.charCodeAt(idx) === 13 && idx === buffer.length - 1) break;
+        const rawLine = buffer.slice(0, idx);
+        const step = buffer.charCodeAt(idx) === 13 && buffer.charCodeAt(idx + 1) === 10 ? 2 : 1;
+        buffer = buffer.slice(idx + step);
+        assertStreamBufferWithinLimit(rawLine, maxBufferBytes, 'SSE');
         if (applySseLine(rawLine)) {
           const frame = flushFrame();
           if (frame) {
@@ -176,16 +189,37 @@ export async function* parseSseStream(
             yield frame;
           }
         }
-        nlIndex = buffer.indexOf('\n');
       }
 
-      assertStreamBufferWithinLimit(buffer, maxBufferBytes, encoder, 'SSE');
+      assertStreamBufferWithinLimit(buffer, maxBufferBytes, 'SSE');
     }
 
     buffer += decoder.decode();
-    assertStreamBufferWithinLimit(buffer, maxBufferBytes, encoder, 'SSE');
-    if (buffer.trim().length > 0) {
-      applySseLine(buffer);
+    while (buffer.length > 0) {
+      const nlIdx = buffer.indexOf('\n');
+      const crIdx = buffer.indexOf('\r');
+      const idx = nlIdx === -1 ? crIdx : crIdx === -1 ? nlIdx : Math.min(nlIdx, crIdx);
+      if (idx === -1) {
+        assertStreamBufferWithinLimit(buffer, maxBufferBytes, 'SSE');
+        if (buffer.trim().length > 0) {
+          applySseLine(buffer);
+        }
+        buffer = '';
+        break;
+      }
+      const rawLine = buffer.slice(0, idx);
+      const step = buffer.charCodeAt(idx) === 13 && buffer.charCodeAt(idx + 1) === 10 ? 2 : 1;
+      buffer = buffer.slice(idx + step);
+      assertStreamBufferWithinLimit(rawLine, maxBufferBytes, 'SSE');
+      if (applySseLine(rawLine)) {
+        const frame = flushFrame();
+        if (frame) {
+          if (stopOnDone && frame.data.trim() === '[DONE]') {
+            return;
+          }
+          yield frame;
+        }
+      }
     }
     const trailing = flushFrame();
     if (trailing && !(stopOnDone && trailing.data.trim() === '[DONE]')) {
@@ -196,6 +230,8 @@ export async function* parseSseStream(
       await reader.cancel();
     } catch {
       // Stream may already be closed
+    } finally {
+      reader.releaseLock?.();
     }
   }
 }
@@ -207,27 +243,37 @@ export async function* parseNdjsonStream<T = Record<string, unknown>>(
   body: ReadableStream<Uint8Array> | null,
   options: ParseNdjsonStreamOptions = {}
 ): AsyncIterable<T> {
-  if (!body) return;
-  const maxBufferBytes = normalizeMaxStreamBufferBytes(options.maxBufferBytes);
+  if (!body || typeof body.getReader !== 'function') return;
+  const safeOptions: ParseNdjsonStreamOptions = isPlainObject(options) ? options : {};
+  const maxBufferBytes = normalizeMaxStreamBufferBytes(safeOptions.maxBufferBytes);
   const reader = body.getReader();
   const decoder = new TextDecoder();
-  const encoder = new TextEncoder();
   let buffer = '';
 
   try {
     while (true) {
-      if (options.signal?.aborted) {
+      if (safeOptions.signal?.aborted) {
         throw new ValdevraAiError('CANCELLED', 'NDJSON model stream aborted');
       }
       const { done, value } = await reader.read();
       if (done) break;
+      if (!value || typeof value.indexOf !== 'function' || typeof value.byteLength !== 'number') continue;
+      const firstNl = value.indexOf(10);
+      const pendingBytes = buffer.length > 0 ? utf8.encode(buffer).byteLength : 0;
+      const leadBytes = firstNl === -1 ? value.byteLength : firstNl;
+      if (pendingBytes + leadBytes > maxBufferBytes) {
+        throw new ValdevraAiError(
+          'MODEL_ERROR',
+          `NDJSON stream buffer exceeded maxBufferBytes (${maxBufferBytes})`
+        );
+      }
       buffer += decoder.decode(value, { stream: true });
 
       let nlIndex = buffer.indexOf('\n');
       while (nlIndex !== -1) {
         const rawLine = buffer.slice(0, nlIndex);
         buffer = buffer.slice(nlIndex + 1);
-        assertStreamBufferWithinLimit(rawLine, maxBufferBytes, encoder, 'NDJSON');
+        assertStreamBufferWithinLimit(rawLine, maxBufferBytes, 'NDJSON');
         const line = rawLine.trim();
         if (line.length > 0) {
           let parsed: T;
@@ -244,11 +290,11 @@ export async function* parseNdjsonStream<T = Record<string, unknown>>(
         nlIndex = buffer.indexOf('\n');
       }
 
-      assertStreamBufferWithinLimit(buffer, maxBufferBytes, encoder, 'NDJSON');
+      assertStreamBufferWithinLimit(buffer, maxBufferBytes, 'NDJSON');
     }
 
     buffer += decoder.decode();
-    assertStreamBufferWithinLimit(buffer, maxBufferBytes, encoder, 'NDJSON');
+    assertStreamBufferWithinLimit(buffer, maxBufferBytes, 'NDJSON');
     const rest = buffer.trim();
     if (rest.length > 0) {
       let parsedRest: T;
@@ -267,6 +313,8 @@ export async function* parseNdjsonStream<T = Record<string, unknown>>(
       await reader.cancel();
     } catch {
       // Ignore cleanup errors
+    } finally {
+      reader.releaseLock?.();
     }
   }
 }

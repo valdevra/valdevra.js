@@ -1,4 +1,10 @@
-import { CONTROL_CHAR_RE, hasHttpUserinfo, HTTP_HIER_RE } from './htmlInternals.ts';
+import {
+  CONTROL_CHAR_RE,
+  hasHttpUserinfo,
+  HTTP_HIER_RE,
+  UNSAFE_KEYS,
+} from './htmlInternals.ts';
+import { own, sanitizeSafeTimeoutMs } from './runtimeInternals.ts';
 import { signal, type Signal } from './signals.ts';
 import {
   createRef,
@@ -30,7 +36,7 @@ function readSource<T>(src: T | { get: () => T } | (() => T)): T {
       : (src as T);
 }
 
-const hasOwn = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);
+const hasOwn = (o: object, k: string) => own.call(o, k);
 
 const isOutside = (root: { contains?: (t: Node) => boolean } | null | undefined, node: Node | null): boolean =>
   Boolean(node && root && typeof root.contains === 'function' && !root.contains(node));
@@ -1113,10 +1119,7 @@ export interface CopyButtonProps {
 export const CopyButton = defineComponent<CopyButtonProps>(
   (props) => {
     const status = signal<'idle' | 'copied' | 'failed'>('idle');
-    const resetMs =
-      typeof props.resetMs === 'number' && Number.isFinite(props.resetMs)
-        ? Math.min(2_147_483_647, Math.max(0, Math.floor(props.resetMs)))
-        : 1800;
+    const resetMs = sanitizeSafeTimeoutMs(props.resetMs, 1800, 0);
     let timer: ReturnType<typeof setTimeout> | null = null;
     let disposed = false;
 
@@ -3403,8 +3406,13 @@ export function computeSparklineGeometry(
   if (clean.length === 0) {
     return { points: '', areaPoints: '', count: 0, min: 0, max: 0, latest: 0 };
   }
-  const min = Math.min(...clean);
-  const max = Math.max(...clean);
+  let min = clean[0]!;
+  let max = clean[0]!;
+  for (let i = 1; i < clean.length; i++) {
+    const v = clean[i]!;
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
   const latest = clean[clean.length - 1]!;
   const span = max - min || 1;
   const innerW = Math.max(1, w - pad * 2);
@@ -4493,7 +4501,7 @@ export function safeFormatJson(value: unknown, maxDepth = 4, indent = 2): string
       if (Array.isArray(obj)) return obj.map((item) => clone(item, depth + 1));
       const out: Record<string, unknown> = Object.create(null);
       for (const [k, v] of Object.entries(obj)) {
-        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        if (UNSAFE_KEYS.has(k)) continue;
         out[k] = clone(v, depth + 1);
       }
       return out;

@@ -331,3 +331,293 @@ test('@valdevra/ai-memory ADR-225: addEntry rejects invalid or out-of-range ttlS
     );
   }
 });
+
+test('@valdevra/ai-memory ADR-285: addSession guards fractional and non-finite maxTurns', async () => {
+  const svc = createMemoryService();
+  const session = {
+    id: 'sess-adr285',
+    appName: 'app',
+    userId: 'u1',
+    events: [
+      {
+        id: 'e1',
+        invocationId: 'inv-1',
+        timestamp: new Date().toISOString(),
+        actions: { stateDelta: {} },
+        author: 'user',
+        kind: 'user_message' as const,
+        content: { role: 'user' as const, parts: [{ type: 'text' as const, text: 'first turn' }] },
+      },
+      {
+        id: 'e2',
+        invocationId: 'inv-1',
+        timestamp: new Date().toISOString(),
+        actions: { stateDelta: {} },
+        author: 'agent',
+        kind: 'model_response' as const,
+        content: { role: 'assistant' as const, parts: [{ type: 'text' as const, text: 'second turn' }] },
+      },
+    ],
+  };
+  assert.equal(await svc.addSession(session, { maxTurns: 0.5 }), 0);
+  assert.equal(await svc.addSession(session, { maxTurns: Number.POSITIVE_INFINITY }), 2);
+});
+
+test('@valdevra/ai-memory ADR-286: search guards non-finite and fractional limit and minScore', async () => {
+  const svc = createMemoryService();
+  for (let i = 0; i < 6; i++) {
+    await svc.addEntry({ appName: 'app', userId: 'u1', content: `valdevra guide item ${i}` });
+  }
+  const nanLimit = await svc.search('valdevra guide', { limit: Number.NaN, minScore: Number.NaN });
+  assert.equal(nanLimit.length, 5);
+  const infLimit = await svc.search('valdevra guide', { limit: Number.POSITIVE_INFINITY });
+  assert.equal(infLimit.length, 5);
+  const fracLimit = await svc.search('valdevra guide', { limit: 1.9 });
+  assert.equal(fracLimit.length, 1);
+});
+
+test('@valdevra/ai-memory ADR-308: memoryService and rag compute maxBm25 and collect chunks iteratively without spread overflow', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const memSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/valdevra/ai/memory/memoryService.ts'), 'utf8');
+  const ragSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/valdevra/ai/memory/rag.ts'), 'utf8');
+  assert.equal(/Math\.max\([^)]*\.\.\./.test(memSrc), false);
+  assert.equal(/Math\.max\([^)]*\.\.\./.test(ragSrc), false);
+  assert.equal(/allChunks\.push\(\.\.\./.test(ragSrc), false);
+
+  const svc = createMemoryService();
+  await svc.addEntry({ appName: 'app', userId: 'u1', content: 'alpha beta gamma alpha alpha' });
+  await svc.addEntry({ appName: 'app', userId: 'u1', content: 'alpha delta epsilon' });
+  await svc.addEntry({ appName: 'app', userId: 'u1', content: 'unrelated filler text' });
+  const hits = await svc.search('alpha', { limit: 3 });
+  assert.ok(hits.length >= 2);
+  assert.equal(hits[0].score, 1);
+  assert.ok(hits[1].score < hits[0].score && hits[1].score > 0);
+
+  const store = createInMemoryVectorStore();
+  const upserted = await store.upsertDocuments([
+    { id: 'doc-1', content: 'omega zeta theta omega omega. '.repeat(20) },
+    { id: 'doc-2', content: 'unrelated body text for baseline scoring' },
+  ]);
+  assert.ok(upserted >= 2);
+  const ragHits = await store.retrieve('omega', { topK: 3 });
+  assert.ok(ragHits.length >= 1);
+  assert.equal(ragHits[0].score, 1);
+});
+
+test('@valdevra/ai-memory ADR-330: upsertChunks validates id, content, and cloneable metadata before embedding or mutating store', async () => {
+  let embedCalls = 0;
+  const store = createInMemoryVectorStore({
+    embeddingProvider: {
+      embed: async (texts) => {
+        embedCalls += 1;
+        return texts.map(() => [1, 0]);
+      },
+    },
+  });
+  await assert.rejects(() =>
+    store.upsertChunks([
+      { id: 'good-1', docId: 'd1', index: 0, content: 'valid content' },
+      { id: '   ', docId: 'd1', index: 1, content: 'invalid empty id' },
+    ])
+  );
+  assert.equal(embedCalls, 0);
+  assert.equal(store.count(), 0);
+
+  await assert.rejects(() =>
+    store.upsertChunks([
+      { id: 'good-2', docId: 'd2', index: 0, content: 'valid content' },
+      { id: 'bad-meta', docId: 'd2', index: 1, content: 'fn meta', metadata: { fn: () => {} } },
+    ])
+  );
+  assert.equal(embedCalls, 0);
+  assert.equal(store.count(), 0);
+});
+
+test('@valdevra/ai-memory ADR-331: addEntry avoids premature/update eviction, validates metadata before embed, and addSession honors maxTurns: 0', async () => {
+  let embedCalls = 0;
+  let shouldFailEmbed = false;
+  const svc = createMemoryService({
+    maxEntries: 10,
+    embeddingProvider: {
+      embed: async (texts) => {
+        embedCalls += 1;
+        if (shouldFailEmbed) throw new Error('embed offline');
+        return texts.map(() => [1, 0]);
+      },
+    },
+  });
+
+  for (let i = 0; i < 10; i++) {
+    await svc.addEntry({ id: `k${i}`, appName: 'app', userId: 'u1', content: `entry ${i}` });
+  }
+  const callsAfterSeed = embedCalls;
+
+  // Failed ttlSeconds and uncloneable metadata must not call embed or evict existing entries
+  await assert.rejects(
+    () =>
+      svc.addEntry({
+        id: 'bad-ttl',
+        appName: 'app',
+        userId: 'u1',
+        content: 'bad ttl entry',
+        ttlSeconds: -5,
+      }),
+    /ttlSeconds/i
+  );
+  await assert.rejects(
+    () =>
+      svc.addEntry({
+        id: 'bad-meta',
+        appName: 'app',
+        userId: 'u1',
+        content: 'bad meta entry',
+        metadata: { fn: () => 'nope' },
+      }),
+    /structured-cloneable/i
+  );
+  assert.equal(embedCalls, callsAfterSeed);
+  assert.equal((await svc.listEntries({ appName: 'app', userId: 'u1' })).length, 10);
+
+  // Failed embed must not evict existing entries
+  shouldFailEmbed = true;
+  await assert.rejects(
+    () => svc.addEntry({ id: 'embed-fail', appName: 'app', userId: 'u1', content: 'will fail' }),
+    /embed offline/i
+  );
+  assert.equal((await svc.listEntries({ appName: 'app', userId: 'u1' })).length, 10);
+  assert.ok((await svc.listEntries({ appName: 'app', userId: 'u1' })).some((e) => e.id === 'k0'));
+
+  // Updating an existing ID at capacity must not evict the oldest entry
+  shouldFailEmbed = false;
+  await svc.addEntry({ id: 'k5', appName: 'app', userId: 'u1', content: 'entry 5 updated' });
+  const afterUpdate = await svc.listEntries({ appName: 'app', userId: 'u1' });
+  assert.equal(afterUpdate.length, 10);
+  assert.ok(afterUpdate.some((e) => e.id === 'k0'));
+  assert.equal(afterUpdate.find((e) => e.id === 'k5')?.content, 'entry 5 updated');
+
+  // maxTurns: 0 must ingest zero turns rather than all turns
+  const session = {
+    id: 'sess-adr331',
+    appName: 'app',
+    userId: 'u1',
+    events: [
+      {
+        id: 'e1',
+        invocationId: 'inv-1',
+        timestamp: new Date().toISOString(),
+        actions: { stateDelta: {} },
+        author: 'user',
+        kind: 'user_message' as const,
+        content: { role: 'user' as const, parts: [{ type: 'text' as const, text: 'hello' }] },
+      },
+    ],
+  };
+  assert.equal(await svc.addSession(session, { maxTurns: 0 }), 0);
+});
+
+test('@valdevra/ai-memory ADR-357: memoryService guards malformed inputs and pins scoped accessor userId/namespace', async () => {
+  const {
+    tokenizeText,
+    buildTermFrequency,
+    cosineSimilarity,
+    scoreBm25,
+    createMemoryService: createMem,
+  } = await import('../../../src/valdevra/ai/memory/memoryService.ts');
+
+  assert.deepEqual(tokenizeText(123 as never), []);
+  assert.equal(buildTermFrequency('abc' as never).size, 0);
+  assert.equal(cosineSimilarity('ab' as never, [1, 2]), 0);
+  assert.equal(cosineSimilarity([1, Number.NaN], [1, 1]), 0);
+  assert.deepEqual(scoreBm25('ab' as never, []), []);
+
+  assert.throws(() => createMem(null as never), /plain object/);
+  assert.throws(() => createMem({ embeddingProvider: {} as never }), /embed function/);
+
+  const mem = createMem();
+  await assert.rejects(() => mem.addEntry(null as never), /plain object/);
+  await assert.rejects(
+    () => mem.addEntry({ appName: 'app', userId: 'u1', content: 'ok', metadata: [] as never }),
+    /metadata must be a plain object/
+  );
+  await assert.rejects(() => mem.addSession(null as never), /valid session object/);
+  assert.equal(await mem.deleteEntry(123 as never), false);
+  assert.equal(await mem.clearNamespace(null as never), 0);
+  assert.deepEqual(await mem.listEntries(null as never), []);
+  assert.throws(() => mem.asAccessor({} as never), /appName/);
+
+  await mem.addEntry({
+    appName: 'app',
+    userId: 'alice',
+    namespace: 'private',
+    content: 'secret roadmap alpha token',
+    tags: ['t1', 42 as never],
+  });
+  await mem.addEntry({
+    appName: 'app',
+    userId: 'bob',
+    namespace: 'private',
+    content: 'bob public beta note',
+  });
+
+  // Non-array tags must not turn into character-set matching
+  const nonArrayTagHits = await mem.search('secret', {
+    appName: 'app',
+    userId: 'alice',
+    tags: 't1' as never,
+  });
+  assert.equal(nonArrayTagHits.length, 1);
+
+  // Scoped accessor must ignore caller attempts to override pinned userId/namespace
+  const bobScoped = mem.asAccessor({ appName: 'app', userId: 'bob', namespace: 'private' });
+  const leakAttempt = await bobScoped.search('secret roadmap alpha', {
+    userId: 'alice',
+    namespace: 'other',
+  });
+  assert.equal(leakAttempt.length, 0);
+});
+
+test('@valdevra/ai-memory ADR-358: RAG chunking, vector store, and hybrid retriever guard malformed inputs', async () => {
+  const {
+    chunkDocument: chunkDoc,
+    createInMemoryVectorStore: createVecStore,
+    createHybridRetriever: createHybrid,
+  } = await import('../../../src/valdevra/ai/memory/rag.ts');
+
+  assert.throws(() => chunkDoc(null as never), /plain document/);
+  assert.throws(
+    () => chunkDoc({ id: 'd1', content: 'hello', metadata: [] as never }),
+    /metadata must be a plain object/
+  );
+  assert.throws(() => createVecStore(null as never), /plain object/);
+  assert.throws(() => createVecStore({ embeddingProvider: {} as never }), /embed function/);
+
+  const store = createVecStore();
+  await assert.rejects(() => store.upsertChunks('bad' as never), /array of chunks/);
+  await assert.rejects(() => store.upsertDocuments('bad' as never), /array of documents/);
+  assert.equal(store.deleteDocument(42 as never), 0);
+  await store.upsertDocuments([{ id: 'doc1', content: 'alpha beta gamma' }]);
+  assert.deepEqual(await store.retrieve(123 as never), []);
+  // Non-plain filter is ignored safely
+  const filtered = await store.retrieve('alpha', { filter: [] as never });
+  assert.equal(filtered.length, 1);
+
+  assert.throws(() => createHybrid(null as never), /plain object/);
+  assert.throws(() => createHybrid({ retrievers: 'bad' as never }), /at least one retriever/);
+  assert.throws(() => createHybrid({ retrievers: [{} as never] }), /invalid retriever/);
+
+  const hybrid = createHybrid({
+    retrievers: [
+      {
+        id: 'r1',
+        retrieve: async () => [null as never, { id: 'h1', content: 'ok', score: 0.9, metadata: {} }],
+      },
+    ],
+    weights: 'bad' as never,
+  });
+  assert.deepEqual(await hybrid.retrieve(99 as never), []);
+  const hits = await hybrid.retrieve('ok');
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].id, 'h1');
+});
+

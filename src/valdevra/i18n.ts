@@ -134,8 +134,10 @@ export const RTL_LANGUAGE_CODES = new Set([
 
 
 export function normalizeLocale(raw: string): string {
-  const cleaned = raw.trim().replace(/_/g, '-');
-  if (!cleaned) return 'en';
+  if (typeof raw !== 'string') return 'en';
+  const trimmed = raw.trim();
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return 'en';
+  const cleaned = trimmed.replace(/_/g, '-');
   const parts = cleaned.split('-').filter(Boolean);
   if (parts.length === 0) return 'en';
   const lang = parts[0].toLowerCase();
@@ -503,13 +505,16 @@ export function createI18n<TCatalog extends TranslationCatalogs = TranslationCat
 ): I18nInstance<TCatalog> {
   const defaultLocale = normalizeLocale(String(options.defaultLocale));
   const fallbackLocale = normalizeLocale(options.fallbackLocale ?? defaultLocale);
+  const normalizeSafeLocale = (loc: string): string | null => {
+    const raw = loc.trim();
+    if (!raw || UNSAFE_KEYS.has(raw)) return null;
+    const norm = normalizeLocale(raw);
+    return norm && !UNSAFE_KEYS.has(norm) ? norm : null;
+  };
   const initialMessages: TranslationCatalogs = {};
   for (const [loc, msgs] of Object.entries(options.messages)) {
-    const rawLoc = loc.trim();
-    if (!rawLoc || UNSAFE_KEYS.has(rawLoc)) continue;
-    const norm = normalizeLocale(rawLoc);
-    if (!norm || UNSAFE_KEYS.has(norm)) continue;
-    initialMessages[norm] = msgs;
+    const norm = normalizeSafeLocale(loc);
+    if (norm) initialMessages[norm] = msgs;
   }
 
   const rawSupported =
@@ -518,10 +523,8 @@ export function createI18n<TCatalog extends TranslationCatalogs = TranslationCat
       : Object.keys(initialMessages);
   const supportedSet = new Set<string>();
   for (const loc of rawSupported) {
-    const raw = loc.trim();
-    if (!raw || UNSAFE_KEYS.has(raw)) continue;
-    const norm = normalizeLocale(raw);
-    if (norm && !UNSAFE_KEYS.has(norm)) supportedSet.add(norm);
+    const norm = normalizeSafeLocale(loc);
+    if (norm) supportedSet.add(norm);
   }
   const supportedLocales = Array.from(supportedSet);
 
@@ -648,10 +651,8 @@ export function createI18n<TCatalog extends TranslationCatalogs = TranslationCat
   };
 
   const mergeMessages = (locale: string, nextMessages: TranslationMessages): void => {
-    const rawLoc = locale.trim();
-    if (!rawLoc || UNSAFE_KEYS.has(rawLoc)) return;
-    const norm = normalizeLocale(rawLoc);
-    if (!norm || UNSAFE_KEYS.has(norm)) return;
+    const norm = normalizeSafeLocale(locale);
+    if (!norm) return;
     const current = catalogsSignal.peek();
     const existing = hasOwn.call(current, norm) ? current[norm] : {};
     catalogsSignal.set({
@@ -664,10 +665,8 @@ export function createI18n<TCatalog extends TranslationCatalogs = TranslationCat
     locale: string,
     loader: () => Promise<TranslationMessages> | TranslationMessages
   ): Promise<void> => {
-    const rawLoc = locale.trim();
-    if (!rawLoc || UNSAFE_KEYS.has(rawLoc)) return;
-    const norm = normalizeLocale(rawLoc);
-    if (!norm || UNSAFE_KEYS.has(norm)) return;
+    const norm = normalizeSafeLocale(locale);
+    if (!norm) return;
     const existingPromise = inFlightLoads.get(norm);
     if (existingPromise) return existingPromise;
 
@@ -690,12 +689,7 @@ export function createI18n<TCatalog extends TranslationCatalogs = TranslationCat
   };
 
   const preloadLocales: I18nInstance<TCatalog>['preloadLocales'] = async (loaders) => {
-    const validEntries = Object.entries(loaders).filter(([loc]) => {
-      const rawLoc = loc.trim();
-      if (!rawLoc || UNSAFE_KEYS.has(rawLoc)) return false;
-      const norm = normalizeLocale(rawLoc);
-      return Boolean(norm && !UNSAFE_KEYS.has(norm));
-    });
+    const validEntries = Object.entries(loaders).filter(([loc]) => Boolean(normalizeSafeLocale(loc)));
     await Promise.all(validEntries.map(([loc, loader]) => loadLocale(loc, loader)));
     return validEntries.map(([loc]) => normalizeLocale(loc.trim()));
   };
@@ -709,17 +703,6 @@ export function createI18n<TCatalog extends TranslationCatalogs = TranslationCat
     return new Intl.NumberFormat(loc, formatOpts).format(value);
   };
 
-  const isValidCurrencyCode = (currency: string): boolean => {
-    const trimmed = currency.trim().toUpperCase();
-    if (!/^[A-Z]{3}$/.test(trimmed)) return false;
-    try {
-      new Intl.NumberFormat('en', { style: 'currency', currency: trimmed });
-      return true;
-    } catch {
-      return false;
-    }
-  };
-
   const formatCurrency: I18nInstance<TCatalog>['formatCurrency'] = (
     value,
     currency,
@@ -727,15 +710,22 @@ export function createI18n<TCatalog extends TranslationCatalogs = TranslationCat
     formatOpts
   ) => {
     const loc = normalizeLocale(overrideLocale ?? localeSignal.get());
-    const normalizedCurrency = currency.trim().toUpperCase();
-    if (!isValidCurrencyCode(normalizedCurrency)) {
-      throw new RangeError(`Invalid ISO 4217 currency code "${currency}"`);
+    const trimmed =
+      typeof currency === 'string' && !CONTROL_CHAR_RE.test(currency)
+        ? currency.trim().toUpperCase()
+        : '';
+    if (/^[A-Z]{3}$/.test(trimmed)) {
+      try {
+        return new Intl.NumberFormat(loc, {
+          style: 'currency',
+          currency: trimmed,
+          ...formatOpts,
+        }).format(value);
+      } catch {
+        // Fall through to unified RangeError
+      }
     }
-    return new Intl.NumberFormat(loc, {
-      style: 'currency',
-      currency: normalizedCurrency,
-      ...formatOpts,
-    }).format(value);
+    throw new RangeError(`Invalid ISO 4217 currency code "${currency}"`);
   };
 
   const formatDate: I18nInstance<TCatalog>['formatDate'] = (

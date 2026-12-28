@@ -1382,7 +1382,7 @@ function replaceMatchedMaskPositions(
   computeReplacement: (origMatch: string, groups: RegExpExecArray) => string | null
 ): { code: string; count: number } {
   const { masked } = scanLexicalMask(source);
-  const re = new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`);
+  const re = new RegExp(pattern.source, `${pattern.flags.replace(/[gy]/g, '')}g`);
   let out = '';
   let lastIdx = 0;
   let count = 0;
@@ -2907,6 +2907,7 @@ export function createLiveReloadScript(options: LiveReloadScriptOptions = {}): s
     'es.addEventListener("reload",function(){clearOverlay();window.location.reload();});',
     'es.addEventListener("error-overlay",function(ev){try{var d=JSON.parse(ev.data);showOverlay(d.message||"Compiler error");}catch{}});',
     'es.addEventListener("overlay-clear",clearOverlay);',
+    'window.addEventListener("pagehide",function(){es.close();});',
     '})();',
     '</script>',
   ].join('\n');

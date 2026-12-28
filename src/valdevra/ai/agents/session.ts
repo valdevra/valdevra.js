@@ -1,3 +1,5 @@
+import { UNSAFE_KEYS as UNSAFE_SESSION_KEYS } from '../../htmlInternals.ts';
+import { isPlainObject, sanitizeFiniteInt, setOwn as safeDefineSessionProp } from '../../runtimeInternals.ts';
 import { createScopedStateManager, type StateScopeType } from '../../store.ts';
 import type { AiScopedStateManagerRef } from '../context.ts';
 import type { AiEvent } from '../events.ts';
@@ -64,21 +66,7 @@ function nextSessionId(): string {
   return `sess_${Date.now().toString(36)}_${sessionSeq.toString(36)}`;
 }
 
-const UNSAFE_SESSION_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
-function sanitizeFiniteInt(value: number | undefined, fallback: number, min: number): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
-  return Math.max(min, Math.floor(value));
-}
-
-function safeDefineSessionProp(obj: Record<string, unknown>, key: string, value: unknown): void {
-  Object.defineProperty(obj, key, {
-    value,
-    enumerable: true,
-    writable: true,
-    configurable: true,
-  });
-}
 
 function parseStateDeltaKey(
   rawKey: string,
@@ -86,7 +74,7 @@ function parseStateDeltaKey(
   userId: string,
   sessionId: string
 ): { scope: StateScopeType; scopeId: string; key: string } | null {
-  if (!rawKey || rawKey.startsWith('temp:') || rawKey.startsWith('request:')) {
+  if (typeof rawKey !== 'string' || !rawKey || rawKey.startsWith('temp:') || rawKey.startsWith('request:')) {
     return null;
   }
   if (rawKey.startsWith('app:')) {
@@ -139,9 +127,13 @@ export interface CreateMemorySessionServiceOptions {
 export function createMemorySessionService(
   options: CreateMemorySessionServiceOptions = {}
 ): AiSessionService {
-  const stateManager = options.stateManager ?? createScopedStateManager();
-  const maxEventsPerSession = sanitizeFiniteInt(options.maxEventsPerSession, 500, 10);
-  const maxSessions = sanitizeFiniteInt(options.maxSessions, 500, 1);
+  if (options !== undefined && !isPlainObject(options)) {
+    throw new ValdevraAiError('INVALID_CONFIG', 'createMemorySessionService options must be a plain object');
+  }
+  const safeOpts = (options ?? {}) as unknown as CreateMemorySessionServiceOptions;
+  const stateManager = safeOpts.stateManager ?? createScopedStateManager();
+  const maxEventsPerSession = sanitizeFiniteInt(safeOpts.maxEventsPerSession, 500, 10);
+  const maxSessions = sanitizeFiniteInt(safeOpts.maxSessions, 500, 1);
   const sessions = new Map<
     string,
     {
@@ -156,7 +148,7 @@ export function createMemorySessionService(
   >();
 
   const sessionKey = (appName: string, userId: string, sessionId: string) =>
-    `${appName}::${userId}::${sessionId}`;
+    JSON.stringify([appName, userId, sessionId]);
 
   function applyStateDelta(
     appName: string,
@@ -164,7 +156,7 @@ export function createMemorySessionService(
     sessionId: string,
     delta: Record<string, unknown> | undefined
   ): void {
-    if (!delta) return;
+    if (!isPlainObject(delta)) return;
     for (const [rawKey, val] of Object.entries(delta)) {
       const target = parseStateDeltaKey(rawKey, appName, userId, sessionId);
       if (!target) continue;
@@ -189,12 +181,14 @@ export function createMemorySessionService(
     maxEvents?: number
   ): AiSession {
     const boundedMaxEvents =
-      typeof maxEvents === 'number' && Number.isFinite(maxEvents) && maxEvents > 0
+      typeof maxEvents === 'number' && Number.isFinite(maxEvents) && maxEvents >= 0
         ? Math.floor(maxEvents)
         : undefined;
     const slice =
       boundedMaxEvents !== undefined && record.events.length > boundedMaxEvents
-        ? record.events.slice(-boundedMaxEvents)
+        ? boundedMaxEvents > 0
+          ? record.events.slice(-boundedMaxEvents)
+          : []
         : record.events;
     return {
       id: record.id,
@@ -212,10 +206,34 @@ export function createMemorySessionService(
     stateManager,
 
     async createSession(input) {
-      if (!input.appName.trim() || !input.userId.trim()) {
+      if (!isPlainObject(input)) {
+        throw new ValdevraAiError('INVALID_CONFIG', 'createSession input must be a plain object');
+      }
+      if (
+        typeof input.appName !== 'string' ||
+        !input.appName.trim() ||
+        typeof input.userId !== 'string' ||
+        !input.userId.trim()
+      ) {
         throw new ValdevraAiError('INVALID_CONFIG', 'appName and userId are required to create a session');
       }
-      const id = input.sessionId?.trim() || nextSessionId();
+      if (input.metadata !== undefined && !isPlainObject(input.metadata)) {
+        throw new ValdevraAiError('INVALID_CONFIG', 'Session metadata must be a plain object');
+      }
+      let metadata: Record<string, unknown>;
+      try {
+        metadata = input.metadata ? structuredClone(input.metadata) : {};
+      } catch (err) {
+        throw new ValdevraAiError(
+          'INVALID_CONFIG',
+          `Session metadata must be structured-cloneable: ${err instanceof Error ? err.message : String(err)}`,
+          { cause: err }
+        );
+      }
+      const id =
+        typeof input.sessionId === 'string' && input.sessionId.trim()
+          ? input.sessionId.trim()
+          : nextSessionId();
       const k = sessionKey(input.appName, input.userId, id);
       if (sessions.has(k)) {
         throw new ValdevraAiError('INVALID_CONFIG', `Session "${id}" already exists for user "${input.userId}"`);
@@ -238,7 +256,7 @@ export function createMemorySessionService(
         createdAt: now,
         updatedAt: now,
         events: [] as AiEvent[],
-        metadata: input.metadata ? structuredClone(input.metadata) : {},
+        metadata,
       };
       sessions.set(k, record);
       try {
@@ -252,6 +270,7 @@ export function createMemorySessionService(
     },
 
     async getSession(input) {
+      if (!isPlainObject(input)) return null;
       const k = sessionKey(input.appName, input.userId, input.sessionId);
       const record = sessions.get(k);
       if (!record) return null;
@@ -261,6 +280,7 @@ export function createMemorySessionService(
     },
 
     async listSessions(input) {
+      if (!isPlainObject(input)) return [];
       const out: AiSessionSummary[] = [];
       for (const record of sessions.values()) {
         if (record.appName !== input.appName) continue;
@@ -278,6 +298,7 @@ export function createMemorySessionService(
     },
 
     async deleteSession(input) {
+      if (!isPlainObject(input)) return false;
       const k = sessionKey(input.appName, input.userId, input.sessionId);
       const existed = sessions.delete(k);
       if (existed) {
@@ -287,6 +308,9 @@ export function createMemorySessionService(
     },
 
     async appendEvent(input) {
+      if (!isPlainObject(input) || !isPlainObject(input.event)) {
+        throw new ValdevraAiError('INVALID_CONFIG', 'appendEvent requires a plain input and event object');
+      }
       const k = sessionKey(input.appName, input.userId, input.sessionId);
       const record = sessions.get(k);
       if (!record) {
@@ -295,7 +319,16 @@ export function createMemorySessionService(
           `Session "${input.sessionId}" not found for app "${input.appName}"`
         );
       }
-      const cloned = structuredClone(input.event);
+      let cloned: AiEvent;
+      try {
+        cloned = structuredClone(input.event);
+      } catch (err) {
+        throw new ValdevraAiError(
+          'INVALID_CONFIG',
+          `Session event must be structured-cloneable: ${err instanceof Error ? err.message : String(err)}`,
+          { cause: err }
+        );
+      }
       sessions.delete(k);
       sessions.set(k, record);
       if (!cloned.partial) {
@@ -304,7 +337,13 @@ export function createMemorySessionService(
           record.events.splice(0, record.events.length - maxEventsPerSession);
         }
       }
-      applyStateDelta(input.appName, input.userId, input.sessionId, cloned.actions.stateDelta);
+      const actions = isPlainObject(cloned.actions) ? cloned.actions : undefined;
+      applyStateDelta(
+        input.appName,
+        input.userId,
+        input.sessionId,
+        actions?.stateDelta as Record<string, unknown> | undefined
+      );
       record.updatedAt = new Date().toISOString();
       return materialize(record);
     },
@@ -321,24 +360,34 @@ function safeJsonLength(value: unknown): number {
 }
 
 export function estimatePartTokens(part: AiPart): number {
+  if (!isPlainObject(part)) return 0;
   switch (part.type) {
     case 'text':
     case 'reasoning':
-      return Math.max(1, Math.ceil(part.text.length / 4));
+      return Math.max(1, Math.ceil((typeof part.text === 'string' ? part.text.length : 0) / 4));
     case 'toolCall':
-      return Math.max(4, Math.ceil((part.name.length + safeJsonLength(part.args)) / 4));
+      return Math.max(
+        4,
+        Math.ceil(((typeof part.name === 'string' ? part.name.length : 0) + safeJsonLength(part.args)) / 4)
+      );
     case 'toolResult':
-      return Math.max(4, Math.ceil((part.name.length + safeJsonLength(part.output ?? null)) / 4));
+      return Math.max(
+        4,
+        Math.ceil(((typeof part.name === 'string' ? part.name.length : 0) + safeJsonLength(part.output ?? null)) / 4)
+      );
     case 'inlineData':
-      return Math.max(85, Math.ceil(part.dataBase64.length / 32));
+      return Math.max(85, Math.ceil((typeof part.dataBase64 === 'string' ? part.dataBase64.length : 0) / 32));
     case 'fileData':
     case 'artifactRef':
       return 32;
+    default:
+      return 0;
   }
 }
 
 export function estimateMessageTokens(message: AiMessage): number {
   let tokens = 4;
+  if (!Array.isArray(message?.parts)) return tokens;
   for (const part of message.parts) {
     tokens += estimatePartTokens(part);
   }
@@ -362,19 +411,22 @@ export interface CompactSessionMessagesResult {
 
 function isEventVisibleInBranch(event: AiEvent, branch?: string): boolean {
   if (!branch) return true;
-  const evBranch = typeof event.metadata?.branch === 'string' ? event.metadata.branch : undefined;
+  const meta = isPlainObject(event.metadata) ? event.metadata : undefined;
+  const evBranch = typeof meta?.branch === 'string' ? meta.branch : undefined;
   if (!evBranch) return true;
   return branch === evBranch || branch.startsWith(`${evBranch}.`) || evBranch.startsWith(`${branch}.`);
 }
 
 export function eventsToMessages(events: readonly AiEvent[], branch?: string): AiMessage[] {
+  if (!Array.isArray(events)) return [];
   const out: AiMessage[] = [];
   for (const ev of events) {
-    if (ev.partial || ev.kind === 'model_delta') continue;
-    if (!isEventVisibleInBranch(ev, branch)) continue;
-    if (!ev.content || ev.content.parts.length === 0) continue;
-    if (ev.kind === 'user_message' || ev.kind === 'model_response' || ev.kind === 'tool_result') {
-      out.push(structuredClone(ev.content));
+    if (!isPlainObject(ev) || ev.partial || ev.kind === 'model_delta') continue;
+    const typedEv = ev as unknown as AiEvent;
+    if (!isEventVisibleInBranch(typedEv, branch)) continue;
+    if (!typedEv.content || !Array.isArray(typedEv.content.parts) || typedEv.content.parts.length === 0) continue;
+    if (typedEv.kind === 'user_message' || typedEv.kind === 'model_response' || typedEv.kind === 'tool_result') {
+      out.push(structuredClone(typedEv.content));
     }
   }
   return out;
@@ -383,6 +435,9 @@ export function eventsToMessages(events: readonly AiEvent[], branch?: string): A
 export async function compactSessionMessages(
   options: CompactSessionMessagesOptions
 ): Promise<CompactSessionMessagesResult> {
+  if (!isPlainObject(options)) {
+    return { messages: [], compactedCount: 0, summaryApplied: false, estimatedTokens: 0 };
+  }
   const all = eventsToMessages(options.events, options.branch);
   if (all.length === 0) {
     return { messages: [], compactedCount: 0, summaryApplied: false, estimatedTokens: 0 };
@@ -429,8 +484,9 @@ export async function compactSessionMessages(
   const kept = all.slice(startIdx);
   let summaryApplied = false;
 
-  if (dropped.length > 0 && options.summarizer) {
-    const summaryText = (await options.summarizer(dropped)).trim();
+  if (dropped.length > 0 && typeof options.summarizer === 'function') {
+    const rawSummary = await options.summarizer(dropped);
+    const summaryText = typeof rawSummary === 'string' ? rawSummary.trim() : '';
     if (summaryText) {
       summaryApplied = true;
       kept.unshift({

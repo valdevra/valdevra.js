@@ -8,8 +8,10 @@ import {
   UNSAFE_KEYS as UNSAFE_ROUTER_KEYS,
 } from './htmlInternals.ts';
 import {
+  isContentLengthExceeded,
   MAX_SAFE_TIMER_MS,
   own as hasOwnProp,
+  safeDecodeUriSegment,
   sanitizeFiniteInt,
   sanitizeFiniteNumber,
   sanitizeJsonTree as sanitizeRouterPayload,
@@ -653,7 +655,11 @@ export function isSafeRedirectTarget(
       if (options.allowExternal) return true;
       if (options.allowedOrigins) {
         const targetOrigin = parsed.origin.toLowerCase();
-        if (options.allowedOrigins.some((o) => o.trim().replace(/\/+$/, '').toLowerCase() === targetOrigin)) {
+        if (
+          options.allowedOrigins.some(
+            (o) => !CONTROL_CHAR_RE.test(o) && o.trim().replace(/\/+$/, '').toLowerCase() === targetOrigin
+          )
+        ) {
           return true;
         }
       }
@@ -677,7 +683,7 @@ export function isSafeRedirectTarget(
 
 
 function setQueryEntry(out: ParsedSearchParams, key: string, val: string): void {
-  if (UNSAFE_ROUTER_KEYS.has(key)) return;
+  if (UNSAFE_ROUTER_KEYS.has(key) || CONTROL_CHAR_RE.test(key) || CONTROL_CHAR_RE.test(val)) return;
   const hasExisting = hasOwnProp.call(out, key);
   const existing = hasExisting ? out[key] : undefined;
   const nextVal =
@@ -703,19 +709,9 @@ export function parseSearchParams(input: string | URLSearchParams): ParsedSearch
     const eqIdx = pair.indexOf('=');
     const rawKey = eqIdx >= 0 ? pair.slice(0, eqIdx) : pair;
     const rawVal = eqIdx >= 0 ? pair.slice(eqIdx + 1) : '';
-    let key = rawKey;
-    let val = rawVal;
-    try {
-      key = decodeURIComponent(rawKey.replace(/\+/g, ' '));
-    } catch {
-      key = rawKey;
-    }
-    try {
-      val = decodeURIComponent(rawVal.replace(/\+/g, ' '));
-    } catch {
-      val = rawVal;
-    }
-    setQueryEntry(out, key, val);
+    const key = safeDecodeUriSegment(rawKey.replace(/\+/g, ' '));
+    const val = safeDecodeUriSegment(rawVal.replace(/\+/g, ' '));
+    if (key !== null && val !== null) setQueryEntry(out, key, val);
   }
   return out;
 }
@@ -897,11 +893,9 @@ function matchCompiledSegments(
     if (seg.type === 'wildcard') {
       const decodedTail: string[] = [];
       for (let j = partIdx; j < inputParts.length; j++) {
-        try {
-          decodedTail.push(decodeURIComponent(inputParts[j]));
-        } catch {
-          return null;
-        }
+        const decoded = safeDecodeUriSegment(inputParts[j]);
+        if (decoded === null) return null;
+        decodedTail.push(decoded);
       }
       if (UNSAFE_ROUTER_KEYS.has(seg.value)) return { ...params };
       const next = { ...params };
@@ -911,17 +905,12 @@ function matchCompiledSegments(
 
     if (seg.type === 'optional_param') {
       if (partIdx < inputParts.length) {
-        try {
-          const decoded = decodeURIComponent(inputParts[partIdx]);
-          const next = { ...params };
-          if (!UNSAFE_ROUTER_KEYS.has(seg.value)) {
-            setRouterProp(next, seg.value, decoded);
-          }
-          const consumed = step(segIdx + 1, partIdx + 1, next);
-          if (consumed) return consumed;
-        } catch {
-          return null;
-        }
+        const decoded = safeDecodeUriSegment(inputParts[partIdx]);
+        if (decoded === null) return null;
+        const next = { ...params };
+        if (!UNSAFE_ROUTER_KEYS.has(seg.value)) setRouterProp(next, seg.value, decoded);
+        const consumed = step(segIdx + 1, partIdx + 1, next);
+        if (consumed) return consumed;
       }
       return step(segIdx + 1, partIdx, params);
     }
@@ -931,16 +920,11 @@ function matchCompiledSegments(
     }
 
     if (seg.type === 'param') {
-      try {
-        const decoded = decodeURIComponent(inputParts[partIdx]);
-        const next = { ...params };
-        if (!UNSAFE_ROUTER_KEYS.has(seg.value)) {
-          setRouterProp(next, seg.value, decoded);
-        }
-        return step(segIdx + 1, partIdx + 1, next);
-      } catch {
-        return null;
-      }
+      const decoded = safeDecodeUriSegment(inputParts[partIdx]);
+      if (decoded === null) return null;
+      const next = { ...params };
+      if (!UNSAFE_ROUTER_KEYS.has(seg.value)) setRouterProp(next, seg.value, decoded);
+      return step(segIdx + 1, partIdx + 1, next);
     }
 
     if (seg.value === inputParts[partIdx]) {
@@ -3181,16 +3165,13 @@ export function bindBrowserRouter(
       return;
     }
     if (hash && hash.length > 1 && win!.document?.getElementById) {
-      let hashId = hash.slice(1);
-      try {
-        hashId = decodeURIComponent(hashId);
-      } catch {
-        // Keep raw fragment id when malformed percent-encoding appears
-      }
-      const targetEl = win!.document.getElementById(hashId);
-      if (targetEl?.scrollIntoView) {
-        targetEl.scrollIntoView();
-        return;
+      const hashId = safeDecodeUriSegment(hash.slice(1));
+      if (hashId) {
+        const targetEl = win!.document.getElementById(hashId);
+        if (targetEl?.scrollIntoView) {
+          targetEl.scrollIntoView();
+          return;
+        }
       }
     }
     win!.scrollTo(0, 0);
@@ -3473,12 +3454,8 @@ async function parseActionRequestPayload(
   maxBodyBytes: number
 ): Promise<{ ok: true; payload: unknown } | { ok: false; status: number; error: string }> {
   const safeLimit = sanitizeFiniteInt(maxBodyBytes, 1_048_576, 1024);
-  const contentLengthHeader = request.headers.get('content-length');
-  if (contentLengthHeader) {
-    const declaredLen = Number(contentLengthHeader);
-    if (Number.isFinite(declaredLen) && declaredLen > safeLimit) {
-      return payloadTooLarge(safeLimit);
-    }
+  if (isContentLengthExceeded(request.headers.get('content-length'), safeLimit)) {
+    return payloadTooLarge(safeLimit);
   }
 
   const contentType = (request.headers.get('content-type') ?? '').toLowerCase();
@@ -3612,14 +3589,11 @@ export function createRouteRequestHandler(
       if (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') {
         if (csrfProtect) {
           const h = (k: string) => request.headers.get(k);
-          const origin = h('origin');
-          const referer = h('referer');
           const rawHost = (options.trustProxy === true && h('x-forwarded-host')) || h('host');
-          const host = rawHost ? rawHost.split(',')[0].trim().toLowerCase() : null;
+          const host = rawHost && !CONTROL_CHAR_RE.test(rawHost) ? rawHost.split(',')[0].trim().toLowerCase() : null;
           const rawCustomHeader = h('x-requested-with');
-          const customHeader = rawCustomHeader?.trim();
+          const csrfSrc = h('origin') || h('referer');
           let csrfOk = false;
-          const csrfSrc = origin || referer;
           if (csrfSrc && host) {
             try {
               const trimmedSrc = csrfSrc.trim();
@@ -3632,10 +3606,9 @@ export function createRouteRequestHandler(
               csrfOk = false;
             }
           } else if (
-            !origin &&
-            !referer &&
-            customHeader &&
-            !CONTROL_CHAR_RE.test(rawCustomHeader!)
+            !csrfSrc &&
+            rawCustomHeader?.trim() &&
+            !CONTROL_CHAR_RE.test(rawCustomHeader)
           ) {
             csrfOk = true;
           }
@@ -3682,7 +3655,11 @@ export function createRouteRequestHandler(
           return new Response(null, { status: 303, headers: { location: safeTarget } });
         }
 
-        return jsonRes(actionResult, actionResult.status ?? (actionResult.ok ? 200 : 400));
+        return jsonRes(
+          actionResult,
+          actionResult.status ?? (actionResult.ok ? 200 : 400),
+          actionResult.status === 405 ? { allow: 'GET, HEAD' } : undefined
+        );
       }
 
       if (method !== 'GET' && method !== 'HEAD') {

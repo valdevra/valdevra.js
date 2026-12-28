@@ -1,3 +1,4 @@
+import { MAX_SAFE_TIMER_MS, own } from './runtimeInternals.ts';
 import { effect, signal, type Signal } from './signals.ts';
 import {
   computeVirtualWindow,
@@ -15,11 +16,9 @@ import {
   type ViewChild,
 } from './view.ts';
 
-const MAX_TIMER_MS = 2_147_483_647;
-
 function clampTimerMs(ms: number | undefined, fallback: number): number {
   if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return fallback;
-  return Math.min(MAX_TIMER_MS, Math.floor(ms));
+  return Math.min(MAX_SAFE_TIMER_MS, Math.floor(ms));
 }
 
 function escapeAttrSelector(value: string): string {
@@ -1378,7 +1377,7 @@ export function DataTable<T>(props: DataTableProps<T>): ViewChild {
     const readVal = (row: T): string | number => {
       if (col.sortValue) return col.sortValue(row);
       const rec = row as Record<string, unknown>;
-      if (!Object.prototype.hasOwnProperty.call(rec, col.key)) return '';
+      if (!own.call(rec, col.key)) return '';
       const v = rec[col.key];
       return typeof v === 'number' ? v : String(v ?? '');
     };
@@ -1483,7 +1482,7 @@ export function DataTable<T>(props: DataTableProps<T>): ViewChild {
               cols.map((col) => {
                 const cellVal = col.render
                   ? col.render(row, idx)
-                  : Object.prototype.hasOwnProperty.call(row as object, col.key)
+                  : own.call(row as object, col.key)
                     ? String((row as Record<string, unknown>)[col.key] ?? '')
                     : '';
                 return h('td', { className: col.className ?? props.cellClassName }, cellVal);

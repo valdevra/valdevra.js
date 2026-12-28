@@ -1,4 +1,5 @@
 import type { ResolvedValdevraConfig } from './config.ts';
+import { CONTROL_CHAR_RE, UNSAFE_KEYS } from './htmlInternals.ts';
 
 export type DeployPlatform =
   | 'cloudflare-workers'
@@ -31,14 +32,15 @@ export interface GenerateDeployBundleOptions {
 }
 
 function sanitizeDeploySlug(raw: string | undefined, fallback: string): string {
-  const cleaned = String(raw ?? '')
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, '-')
     .replace(/-+/g, '-')
     .replace(/\.{2,}/g, '.')
     .replace(/^[.-]+|[.-]+$/g, '');
-  if (!cleaned || cleaned === '.' || cleaned === '..' || cleaned === '__proto__' || cleaned === 'constructor' || cleaned === 'prototype') {
+  if (!cleaned || cleaned === '.' || cleaned === '..' || UNSAFE_KEYS.has(cleaned)) {
     return fallback;
   }
   const capped = cleaned.slice(0, 63).replace(/[.-]+$/g, '');
@@ -46,23 +48,23 @@ function sanitizeDeploySlug(raw: string | undefined, fallback: string): string {
 }
 
 function sanitizeDeployValue(raw: string | undefined, fallback: string): string {
-  const cleaned = String(raw ?? '')
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw
     .replace(/[\x00-\x1f\x7f"'`\\$]/g, '')
     .trim();
   return cleaned || fallback;
 }
 
 function sanitizeDeployPort(raw: number | undefined): number {
-  const n = Number(raw);
-  if (!Number.isInteger(n) || n < 1 || n > 65535) return 3000;
-  return n;
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1 || raw > 65535) return 3000;
+  return raw;
 }
 
 function sanitizeHealthPath(raw: string | undefined, fallback = '/api/health'): string {
-  if (raw === undefined) return fallback;
-  const trimmed = String(raw).trim();
-  // eslint-disable-next-line no-control-regex
-  if (!trimmed || /[\u0000-\u001f\u007f"'`\\$\s?#]/.test(trimmed)) return fallback;
+  if (raw === undefined || typeof raw !== 'string') return fallback;
+  if (CONTROL_CHAR_RE.test(raw)) return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed || /["'`\\$\s?#]/.test(trimmed)) return fallback;
   const normalized = trimmed.replace(/\/+/g, '/');
   if (!normalized.startsWith('/')) return fallback;
   if (normalized === '/') return '/';
@@ -86,7 +88,14 @@ const VALID_DEPLOY_PLATFORMS = new Set<DeployPlatform>([
 ]);
 
 export function generateDeployBundle(options: GenerateDeployBundleOptions): DeployManifestFile[] {
-  const { platform, config } = options;
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError('generateDeployBundle: options must be a plain object');
+  }
+  const { platform } = options;
+  const config =
+    options.config && typeof options.config === 'object' && !Array.isArray(options.config)
+      ? options.config
+      : ({} as ResolvedValdevraConfig);
   if (!VALID_DEPLOY_PLATFORMS.has(platform)) {
     throw new RangeError(`Unsupported deploy platform "${String(platform)}"`);
   }
@@ -96,7 +105,9 @@ export function generateDeployBundle(options: GenerateDeployBundleOptions): Depl
   const region = sanitizeDeploySlug(options.region, 'iad');
   const healthPath = sanitizeHealthPath(options.healthPath, '/api/health');
   const rawCompatDate =
-    typeof options.compatibilityDate === 'string' ? options.compatibilityDate.trim() : '';
+    typeof options.compatibilityDate === 'string' && !CONTROL_CHAR_RE.test(options.compatibilityDate)
+      ? options.compatibilityDate.trim()
+      : '';
   const isValidCompatDate = (() => {
     const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(rawCompatDate);
     if (!m) return false;
@@ -125,16 +136,16 @@ VALDEVRA_APP = "${appSlug}"
 VALDEVRA_ROUTING = "${routingSafe}"
 VALDEVRA_HEALTH_PATH = "${healthPath}"
 
-# Optional R2 / KV bindings for tenant sessions and @valdevra/server artifacts:
+# Optional R2 / KV bindings for tenant sessions and @valdevra/valdevra/server artifacts:
 # [[r2_buckets]]
 # binding = "ARTIFACTS_BUCKET"
 # bucket_name = "${appSlug}-artifacts"
 `;
-    const workerEntry = `import { createFetchHandler } from '@valdevra/server';
-import { endpoints } from '../../src/routes/api/health.ts';
+    const workerEntry = `import { createFetchHandler } from '../../src/lib/valdevra-core.ts';
+import { healthEndpoint } from '../../src/routes/api/health.ts';
 
 const handleRequest = createFetchHandler({
-  endpoints,
+  endpoints: [healthEndpoint],
 });
 
 export default {
@@ -171,15 +182,15 @@ export default {
       null,
       2
     );
-    const edgeHandler = `import { createFetchHandler } from '@valdevra/server';
-import { endpoints } from '../src/routes/api/health.ts';
+    const edgeHandler = `import { createFetchHandler } from '../src/lib/valdevra-core.ts';
+import { healthEndpoint } from '../src/routes/api/health.ts';
 
 export const config = {
   runtime: 'edge',
 };
 
 const handler = createFetchHandler({
-  endpoints,
+  endpoints: [healthEndpoint],
 });
 
 export default function vercelEdgeEntry(request: Request): Promise<Response> {
@@ -206,11 +217,11 @@ export default function vercelEdgeEntry(request: Request): Promise<Response> {
       null,
       2
     );
-    const denoEntry = `import { createFetchHandler } from '@valdevra/server';
-import { endpoints } from '../../src/routes/api/health.ts';
+    const denoEntry = `import { createFetchHandler } from '../../src/lib/valdevra-core.ts';
+import { healthEndpoint } from '../../src/routes/api/health.ts';
 
 const handle = createFetchHandler({
-  endpoints,
+  endpoints: [healthEndpoint],
 });
 
 Deno.serve({ port: ${port} }, (req: Request) => handle(req));
@@ -303,7 +314,11 @@ kill_timeout = "5s"
 
 export function createDeploymentPlan(options: GenerateDeployBundleOptions): DeploymentPlan {
   const files = generateDeployBundle(options);
-  const { platform, config } = options;
+  const { platform } = options;
+  const config =
+    options.config && typeof options.config === 'object' && !Array.isArray(options.config)
+      ? options.config
+      : ({} as ResolvedValdevraConfig);
   const appSlug = sanitizeDeployValue(sanitizeDeploySlug(config.appName, 'valdevra-app'), 'valdevra-app');
   const port = sanitizeDeployPort(config.port);
   const healthPath = sanitizeHealthPath(options.healthPath, '/api/health');
@@ -327,7 +342,7 @@ export function createDeploymentPlan(options: GenerateDeployBundleOptions): Depl
     {
       check: 'Zero External Runtime Dependencies',
       status: 'pass',
-      detail: '@valdevra/core & @valdevra/server Web Fetch bundles require zero runtime npm packages',
+      detail: '@valdevra/valdevra Web Fetch bundles require zero runtime npm packages',
     },
     {
       check: 'Health Endpoint Readiness',

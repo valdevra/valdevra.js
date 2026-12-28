@@ -7,8 +7,21 @@ import {
   type SupportedCompressionEncoding,
   type ValdevraRequest,
 } from './middleware.ts';
-import { CONTROL_CHAR_RE, escapeHtmlText, HTTP_HIER_RE, UNSAFE_KEYS as UNSAFE_OBJECT_KEYS } from './htmlInternals.ts';
-import { readHeaderCI, setOwn, toSafeIso, utf8, utf8Dec } from './runtimeInternals.ts';
+import { fromBase64Url, timingSafeEqualBytes, toBase64Url } from './cryptoInternals.ts';
+import { CONTROL_CHAR_GLOBAL_RE, CONTROL_CHAR_RE, escapeHtmlText, HTTP_HIER_RE, UNSAFE_KEYS as UNSAFE_OBJECT_KEYS } from './htmlInternals.ts';
+import {
+  appendVaryHeader,
+  fnv1a,
+  isContentLengthExceeded,
+  MAX_SAFE_TIMER_MS,
+  own,
+  parseCacheControlDirectives,
+  readHeaderCI,
+  setSafeOwn as setSafeEdgeProperty,
+  toSafeIso,
+  utf8,
+  utf8Dec,
+} from './runtimeInternals.ts';
 import type { EndpointDefinition, EndpointUploadedFile, PageDefinition } from './ssr.ts';
 import { compileAppRoutes, matchesIfNoneMatch } from './ssr.ts';
 export { matchesIfNoneMatch };
@@ -36,10 +49,11 @@ export interface CookieSerializeOptions {
 
 export function parseCookies(cookieHeader: string | null | undefined): Record<string, string> {
   const out: Record<string, string> = {};
-  if (!cookieHeader) return out;
+  if (typeof cookieHeader !== 'string' || !cookieHeader) return out;
 
   const pairs = cookieHeader.split(';');
   for (const rawPair of pairs) {
+    if (CONTROL_CHAR_RE.test(rawPair)) continue;
     const idx = rawPair.indexOf('=');
     if (idx <= 0) continue;
     const key = rawPair.slice(0, idx).trim();
@@ -51,12 +65,8 @@ export function parseCookies(cookieHeader: string | null | undefined): Record<st
     } catch {
       decoded = val;
     }
-    Object.defineProperty(out, key, {
-      value: decoded,
-      enumerable: true,
-      configurable: true,
-      writable: true,
-    });
+    if (CONTROL_CHAR_RE.test(decoded)) continue;
+    setSafeEdgeProperty(out, key, decoded);
   }
   return out;
 }
@@ -88,71 +98,48 @@ export function serializeCookie(
   value: string,
   options: CookieSerializeOptions = {}
 ): string {
-  if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) {
-    throw new Error(`Invalid cookie name "${name}"`);
+  if (typeof name !== 'string' || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) {
+    throw new Error(`Invalid cookie name "${String(name)}"`);
   }
-  const safePath = assertCleanCookieAttr(options.path ?? '/', 'Path');
+  if (typeof value !== 'string') {
+    throw new TypeError('Cookie value must be a string');
+  }
+  const safeOptions = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+  const rawPath = safeOptions.path === undefined ? '/' : safeOptions.path;
+  if (typeof rawPath !== 'string') {
+    throw new Error('Invalid cookie Path: must be a string');
+  }
+  const safePath = assertCleanCookieAttr(rawPath, 'Path');
   const parts = [`${name}=${encodeURIComponent(value)}`];
   parts.push(`Path=${safePath}`);
-  if (options.domain) {
-    parts.push(`Domain=${assertCleanCookieAttr(options.domain, 'Domain')}`);
+  if (safeOptions.domain !== undefined && safeOptions.domain !== '') {
+    if (typeof safeOptions.domain !== 'string') {
+      throw new Error('Invalid cookie Domain: must be a string');
+    }
+    parts.push(`Domain=${assertCleanCookieAttr(safeOptions.domain, 'Domain')}`);
   }
-  if (options.maxAge !== undefined) {
-    if (!Number.isFinite(options.maxAge)) {
+  if (safeOptions.maxAge !== undefined) {
+    if (typeof safeOptions.maxAge !== 'number' || !Number.isFinite(safeOptions.maxAge)) {
       throw new Error('Invalid cookie Max-Age: must be a finite number');
     }
-    parts.push(`Max-Age=${Math.floor(options.maxAge)}`);
+    parts.push(`Max-Age=${Math.floor(safeOptions.maxAge)}`);
   }
-  if (options.expires) {
-    if (Number.isNaN(options.expires.getTime())) {
+  if (safeOptions.expires) {
+    if (!(safeOptions.expires instanceof Date) || Number.isNaN(safeOptions.expires.getTime())) {
       throw new Error('Invalid cookie Expires date');
     }
-    parts.push(`Expires=${options.expires.toUTCString()}`);
+    parts.push(`Expires=${safeOptions.expires.toUTCString()}`);
   }
-  if (options.httpOnly ?? true) parts.push('HttpOnly');
-  if (options.secure) parts.push('Secure');
-  if (options.sameSite) {
-    if (options.sameSite !== 'Strict' && options.sameSite !== 'Lax' && options.sameSite !== 'None') {
-      throw new Error(`Invalid cookie SameSite value "${String(options.sameSite)}"`);
+  if (safeOptions.httpOnly ?? true) parts.push('HttpOnly');
+  if (safeOptions.secure) parts.push('Secure');
+  if (safeOptions.sameSite) {
+    if (safeOptions.sameSite !== 'Strict' && safeOptions.sameSite !== 'Lax' && safeOptions.sameSite !== 'None') {
+      throw new Error(`Invalid cookie SameSite value "${String(safeOptions.sameSite)}"`);
     }
-    parts.push(`SameSite=${options.sameSite}`);
+    parts.push(`SameSite=${safeOptions.sameSite}`);
   }
-  if (options.partitioned) parts.push('Partitioned');
+  if (safeOptions.partitioned) parts.push('Partitioned');
   return parts.join('; ');
-}
-
-function toBase64Url(bytes: Uint8Array): string {
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
-}
-
-function fromBase64Url(input: string): Uint8Array | null {
-  if (typeof input !== 'string' || !/^[A-Za-z0-9_-]*$/.test(input) || input.length % 4 === 1) {
-    return null;
-  }
-  try {
-    const padded = input.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((input.length + 3) % 4);
-    const binary = atob(padded);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    return bytes;
-  } catch {
-    return null;
-  }
-}
-
-function timingSafeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) {
-    diff |= a[i] ^ b[i];
-  }
-  return diff === 0;
 }
 
 async function importHmacKey(secret: string): Promise<CryptoKey> {
@@ -306,14 +293,19 @@ export function createSessionManager<TClaims extends Record<string, unknown>>(
 export function cookieCsrfGuard(
   options: { customHeader?: string; trustProxy?: boolean } = {}
 ): NamedMiddleware {
+  const safeOptions = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
   const safeMethods = new Set(['GET', 'HEAD', 'OPTIONS']);
-  const customHeader = (options.customHeader ?? 'x-requested-with').toLowerCase();
-  const trustProxy = options.trustProxy === true;
+  const customHeader = (
+    typeof safeOptions.customHeader === 'string' && safeOptions.customHeader.trim()
+      ? safeOptions.customHeader
+      : 'x-requested-with'
+  ).toLowerCase();
+  const trustProxy = safeOptions.trustProxy === true;
 
   return {
     name: 'cookieCsrfGuard',
     handler: async (ctx, next) => {
-      if (safeMethods.has(ctx.req.method)) {
+      if (safeMethods.has(ctx.req.method.toUpperCase())) {
         await next();
         return;
       }
@@ -324,15 +316,11 @@ export function cookieCsrfGuard(
       const origin = getHeaderCI('origin');
       const referer = getHeaderCI('referer');
       const csrfSrc = origin || referer;
-      const rawForwardedHost = trustProxy ? getHeaderCI('x-forwarded-host') : undefined;
-      const rawHostHeader = getHeaderCI('host');
-      const forwardedHost =
-        rawForwardedHost && !CONTROL_CHAR_RE.test(rawForwardedHost)
-          ? rawForwardedHost.split(',')[0]?.trim()
-          : undefined;
+      const rawHost = (trustProxy && getHeaderCI('x-forwarded-host')) || getHeaderCI('host');
       const host =
-        forwardedHost ||
-        (rawHostHeader && !CONTROL_CHAR_RE.test(rawHostHeader) ? rawHostHeader.trim() : undefined);
+        rawHost && !CONTROL_CHAR_RE.test(rawHost)
+          ? rawHost.split(',')[0]?.trim() || undefined
+          : undefined;
       const customVal = getHeaderCI(customHeader);
       const hasCustomHeader =
         typeof customVal === 'string' && customVal.trim().length > 0 && !CONTROL_CHAR_RE.test(customVal);
@@ -378,12 +366,7 @@ export function cookieCsrfGuard(
 
 export function computeWeakEtag(payload: unknown): string {
   const serialized = typeof payload === 'string' ? payload : JSON.stringify(payload ?? null);
-  let hash = 2166136261;
-  for (let i = 0; i < serialized.length; i++) {
-    hash ^= serialized.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return `W/"${serialized.length}-${(hash >>> 0).toString(16)}"`;
+  return `W/"${serialized.length}-${fnv1a(serialized).toString(16)}"`;
 }
 
 export interface ResponseCacheOptions {
@@ -443,29 +426,15 @@ interface CachedHttpEntry {
   storedAt: number;
 }
 
-function parseCacheControlDirectives(header: string | undefined): Set<string> {
-  const out = new Set<string>();
-  if (!header) return out;
-  for (const part of header.toLowerCase().split(',')) {
-    const token = part.trim();
-    if (token) out.add(token);
-  }
-  return out;
+function isZeroDeltaSeconds(value: string | undefined): boolean {
+  return value !== undefined && /^0+$/.test(value);
 }
 
 function normalizeRequestHeaders(headers: Record<string, string> | undefined): Record<string, string> {
   const out: Record<string, string> = {};
-  if (!headers) return out;
+  if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return out;
   for (const [k, v] of Object.entries(headers)) {
-    const lower = k.toLowerCase();
-    if (v !== undefined && !UNSAFE_OBJECT_KEYS.has(lower)) {
-      Object.defineProperty(out, lower, {
-        value: String(v),
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
-    }
+    if (v !== undefined) setSafeEdgeProperty(out, k.toLowerCase(), String(v));
   }
   return out;
 }
@@ -486,11 +455,18 @@ function isResponseCacheable(
 ): boolean {
   if (status < 200 || status >= 300 || status === 206) return false;
   if (headers['set-cookie']) return false;
-  const varyRaw = (headers['vary'] ?? '').trim();
-  if (varyRaw === '*') return false;
+  if ((headers['vary'] ?? '').split(',').some((v) => v.trim() === '*')) return false;
   if (respectCacheControl) {
-    const cc = parseCacheControlDirectives(headers['cache-control']);
-    if (cc.has('no-store') || cc.has('private') || cc.has('no-cache') || cc.has('max-age=0')) {
+    const rawCc = headers['cache-control'];
+    if (rawCc && CONTROL_CHAR_RE.test(rawCc)) return false;
+    const cc = parseCacheControlDirectives(rawCc);
+    if (
+      cc.has('no-store') ||
+      cc.has('private') ||
+      cc.has('no-cache') ||
+      isZeroDeltaSeconds(cc.get('max-age')) ||
+      isZeroDeltaSeconds(cc.get('s-maxage'))
+    ) {
       return false;
     }
   }
@@ -498,17 +474,27 @@ function isResponseCacheable(
 }
 
 export function responseCache(options: ResponseCacheOptions = {}): ResponseCacheMiddleware {
-  const ttlMs = normalizeNonNegativeEdgeInt(options.ttlMs, 15_000);
-  const swrMs = normalizeNonNegativeEdgeInt(options.staleWhileRevalidateMs, 0);
-  const maxEntries = normalizePositiveEdgeInt(options.maxEntries, 100);
+  const safeOptions = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+  const ttlMs = normalizeNonNegativeEdgeInt(safeOptions.ttlMs, 15_000);
+  const swrMs = normalizeNonNegativeEdgeInt(safeOptions.staleWhileRevalidateMs, 0);
+  const maxEntries = normalizePositiveEdgeInt(safeOptions.maxEntries, 100);
   const maxMemoryBytes =
-    options.maxMemoryBytes === undefined
+    safeOptions.maxMemoryBytes === undefined
       ? null
-      : normalizePositiveEdgeInt(options.maxMemoryBytes, 16 * 1024 * 1024);
-  const configuredVary = (options.varyHeaders ?? []).map((h) => h.trim().toLowerCase()).filter(Boolean);
-  const respectCacheControl = options.respectCacheControl ?? true;
+      : normalizePositiveEdgeInt(safeOptions.maxMemoryBytes, 16 * 1024 * 1024);
+  const configuredVary = Array.isArray(safeOptions.varyHeaders)
+    ? safeOptions.varyHeaders
+        .filter((h): h is string => typeof h === 'string')
+        .map((h) => h.trim().toLowerCase())
+        .filter(Boolean)
+    : [];
+  const respectCacheControl = safeOptions.respectCacheControl ?? true;
+  const safeCacheControl =
+    typeof safeOptions.cacheControl === 'string' && !CONTROL_CHAR_RE.test(safeOptions.cacheControl)
+      ? safeOptions.cacheControl
+      : undefined;
   const getNow = () => {
-    const raw = options.now ? options.now() : Date.now();
+    const raw = typeof safeOptions.now === 'function' ? safeOptions.now() : Date.now();
     return Number.isFinite(raw) ? raw : Date.now();
   };
 
@@ -530,11 +516,12 @@ export function responseCache(options: ResponseCacheOptions = {}): ResponseCache
   let revalidationErrors = 0;
 
   const defaultKeyFn = (req: ValdevraRequest) => {
-    const normalizedMethod = req.method === 'HEAD' ? 'GET' : req.method;
+    const upperMethod = req.method.toUpperCase();
+    const normalizedMethod = upperMethod === 'HEAD' ? 'GET' : upperMethod;
     const rawPath = req.path;
     const qIdx = rawPath.indexOf('?');
     const basePath = qIdx >= 0 ? rawPath.slice(0, qIdx) : rawPath;
-    if (options.ignoreQuery) {
+    if (safeOptions.ignoreQuery) {
       return `${normalizedMethod}:${basePath}`;
     }
     const mergedQuery: Record<string, string> = {};
@@ -546,10 +533,12 @@ export function responseCache(options: ResponseCacheOptions = {}): ResponseCache
         }
       }
     }
-    const reqQuery = req.query ?? {};
-    for (const [k, v] of Object.entries(reqQuery)) {
-      if (v !== undefined && !UNSAFE_OBJECT_KEYS.has(k)) {
-        setSafeEdgeProperty(mergedQuery, k, String(v));
+    const reqQuery = req.query;
+    if (reqQuery && typeof reqQuery === 'object' && !Array.isArray(reqQuery)) {
+      for (const [k, v] of Object.entries(reqQuery)) {
+        if (v !== undefined && !UNSAFE_OBJECT_KEYS.has(k)) {
+          setSafeEdgeProperty(mergedQuery, k, String(v));
+        }
       }
     }
     const queryKeys = Object.keys(mergedQuery).sort();
@@ -621,18 +610,7 @@ export function responseCache(options: ResponseCacheOptions = {}): ResponseCache
     body: unknown,
     nowMs: number
   ): { etag: string; stored: boolean } {
-    const normalizedResHeaders: Record<string, string> = {};
-    for (const [k, v] of Object.entries(resHeaders)) {
-      const lower = k.toLowerCase();
-      if (v !== undefined && !UNSAFE_OBJECT_KEYS.has(lower)) {
-        Object.defineProperty(normalizedResHeaders, lower, {
-          value: String(v),
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        });
-      }
-    }
+    const normalizedResHeaders = normalizeRequestHeaders(resHeaders);
     const responseVary = (normalizedResHeaders['vary'] ?? '')
       .split(',')
       .map((v) => v.trim().toLowerCase())
@@ -642,18 +620,26 @@ export function responseCache(options: ResponseCacheOptions = {}): ResponseCache
     const fullCacheKey = varyFingerprint ? `${baseKey}::vary[${varyFingerprint}]` : baseKey;
 
     const etag = normalizedResHeaders['etag'] || computeWeakEtag(body);
-    const resolvedTags =
-      typeof options.tags === 'function'
-        ? options.tags(req)
-        : Array.isArray(options.tags)
-        ? options.tags
+    const computedTags =
+      typeof safeOptions.tags === 'function'
+        ? safeOptions.tags(req)
+        : Array.isArray(safeOptions.tags)
+        ? safeOptions.tags
         : [];
-    const tags = Array.from(new Set(resolvedTags.map((t) => t.trim()).filter(Boolean)));
+    const resolvedTags = Array.isArray(computedTags) ? computedTags : [];
+    const tags = Array.from(
+      new Set(
+        resolvedTags
+          .filter((t): t is string => typeof t === 'string')
+          .map((t) => t.replace(CONTROL_CHAR_GLOBAL_RE, '').trim())
+          .filter(Boolean)
+      )
+    );
 
     const cachedHeaders: Record<string, string> = {
       ...normalizedResHeaders,
       etag,
-      'cache-control': options.cacheControl ?? `public, max-age=${Math.max(0, Math.floor(ttlMs / 1000))}`,
+      'cache-control': safeCacheControl ?? `public, max-age=${Math.max(0, Math.floor(ttlMs / 1000))}`,
     };
     if (varyHeaders.length > 0 && !cachedHeaders['vary']) {
       cachedHeaders['vary'] = varyHeaders.join(', ');
@@ -731,18 +717,20 @@ export function responseCache(options: ResponseCacheOptions = {}): ResponseCache
       }
 
       const reqHeaders = normalizeRequestHeaders(ctx.req.headers);
-      const reqCc = parseCacheControlDirectives(reqHeaders['cache-control']);
-      const hasAuth = !options.allowAuthorization && Boolean(reqHeaders['authorization']);
-      const hasCookie = !options.allowCookies && Boolean(reqHeaders['cookie']);
-      if (hasAuth || hasCookie || (respectCacheControl && reqCc.has('no-store'))) {
+      const rawReqCc = reqHeaders['cache-control'];
+      const reqCcHasCtrl = Boolean(rawReqCc && CONTROL_CHAR_RE.test(rawReqCc));
+      const reqCc = reqCcHasCtrl ? new Map<string, string>() : parseCacheControlDirectives(rawReqCc);
+      const hasAuth = !safeOptions.allowAuthorization && Boolean(reqHeaders['authorization']);
+      const hasCookie = !safeOptions.allowCookies && Boolean(reqHeaders['cookie']);
+      if (hasAuth || hasCookie || (respectCacheControl && (reqCcHasCtrl || reqCc.has('no-store')))) {
         ctx.res.headers['x-valdevra-cache'] = 'BYPASS';
         await next();
         return;
       }
 
       const forceRevalidate =
-        respectCacheControl && (reqCc.has('no-cache') || reqCc.has('max-age=0'));
-      const baseKey = (options.keyFn ?? defaultKeyFn)(ctx.req);
+        respectCacheControl && (reqCc.has('no-cache') || isZeroDeltaSeconds(reqCc.get('max-age')));
+      const baseKey = (typeof safeOptions.keyFn === 'function' ? safeOptions.keyFn : defaultKeyFn)(ctx.req);
       const now = getNow();
       const existing = forceRevalidate ? undefined : findMatchingEntry(baseKey, reqHeaders);
 
@@ -762,12 +750,16 @@ export function responseCache(options: ResponseCacheOptions = {}): ResponseCache
             etag: existing.etag,
             age: String(ageSec),
             'cache-control':
-              options.cacheControl ?? `public, max-age=${Math.max(0, Math.floor((ttlMs - ageMs) / 1000))}`,
+              safeCacheControl ?? `public, max-age=${Math.max(0, Math.floor((ttlMs - ageMs) / 1000))}`,
             'x-valdevra-cache': 'HIT',
           };
           const ifNoneMatched = matchesIfNoneMatch(reqHeaders['if-none-match'], existing.etag);
           if (method === 'HEAD' || ifNoneMatched) {
-            if (ifNoneMatched) ctx.res.status = 304;
+            if (ifNoneMatched) {
+              ctx.res.status = 304;
+              delete ctx.res.headers['content-length'];
+              delete ctx.res.headers['transfer-encoding'];
+            }
             ctx.res.body = null;
           } else {
             ctx.res.body = existing.body;
@@ -840,12 +832,14 @@ export function responseCache(options: ResponseCacheOptions = {}): ResponseCache
         const { etag } = storeResponse(baseKey, ctx.req, reqHeaders, ctx.res.status, resHeaders, ctx.res.body, getNow());
         ctx.res.headers['etag'] = etag;
         ctx.res.headers['cache-control'] =
-          options.cacheControl ?? `public, max-age=${Math.max(0, Math.floor(ttlMs / 1000))}`;
+          safeCacheControl ?? `public, max-age=${Math.max(0, Math.floor(ttlMs / 1000))}`;
         ctx.res.headers['x-valdevra-cache'] = 'MISS';
         if (resHeaders['vary']) ctx.res.headers['vary'] = resHeaders['vary'];
 
         if (matchesIfNoneMatch(reqHeaders['if-none-match'], etag)) {
           ctx.res.status = 304;
+          delete ctx.res.headers['content-length'];
+          delete ctx.res.headers['transfer-encoding'];
           ctx.res.body = null;
         } else if (method === 'HEAD') {
           ctx.res.body = null;
@@ -856,6 +850,7 @@ export function responseCache(options: ResponseCacheOptions = {}): ResponseCache
       }
     },
     invalidate(key: string): boolean {
+      if (typeof key !== 'string') return false;
       let removed = false;
       if (removeEntry(key)) removed = true;
       const variants = baseVariants.get(key);
@@ -867,6 +862,7 @@ export function responseCache(options: ResponseCacheOptions = {}): ResponseCache
       return removed;
     },
     invalidatePrefix(prefix: string): number {
+      if (typeof prefix !== 'string') return 0;
       let count = 0;
       for (const entry of Array.from(store.values())) {
         if (entry.baseKey.startsWith(prefix) || entry.cacheKey.startsWith(prefix)) {
@@ -876,6 +872,7 @@ export function responseCache(options: ResponseCacheOptions = {}): ResponseCache
       return count;
     },
     invalidateTag(tag: string): number {
+      if (typeof tag !== 'string') return 0;
       const bucket = tagIndex.get(tag);
       if (!bucket) return 0;
       const keys = Array.from(bucket);
@@ -970,6 +967,7 @@ export interface StaticAssetCachePolicy {
 }
 
 export function isImmutableAssetPath(assetPath: string): boolean {
+  if (typeof assetPath !== 'string') return false;
   const clean = assetPath.split('?')[0].toLowerCase();
   const base = clean.slice(clean.lastIndexOf('/') + 1);
   if (
@@ -993,9 +991,10 @@ export function resolveStaticAssetCachePolicy(
   contentOrEtagInput: string | Uint8Array,
   options: StaticAssetCachePolicyOptions = {}
 ): StaticAssetCachePolicy {
-  const immutable = options.isImmutable ?? isImmutableAssetPath(assetPath);
-  const immutableMaxAgeSec = normalizePositiveEdgeInt(options.immutableMaxAgeSec, 31_536_000, 60);
-  const mutableMaxAgeSec = normalizeNonNegativeEdgeInt(options.mutableMaxAgeSec, 0);
+  const safeOptions = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+  const immutable = safeOptions.isImmutable ?? isImmutableAssetPath(assetPath);
+  const immutableMaxAgeSec = normalizePositiveEdgeInt(safeOptions.immutableMaxAgeSec, 31_536_000, 60);
+  const mutableMaxAgeSec = normalizeNonNegativeEdgeInt(safeOptions.mutableMaxAgeSec, 0);
 
   let cacheControl: string;
   if (immutable) {
@@ -1003,15 +1002,15 @@ export function resolveStaticAssetCachePolicy(
   } else {
     const parts = [`public`, `max-age=${mutableMaxAgeSec}`];
     if (mutableMaxAgeSec === 0) parts.push('must-revalidate');
-    if (options.sMaxAgeSec !== undefined && Number.isFinite(options.sMaxAgeSec) && options.sMaxAgeSec > 0) {
-      parts.push(`s-maxage=${Math.floor(options.sMaxAgeSec)}`);
+    if (safeOptions.sMaxAgeSec !== undefined && Number.isFinite(safeOptions.sMaxAgeSec) && safeOptions.sMaxAgeSec > 0) {
+      parts.push(`s-maxage=${Math.floor(safeOptions.sMaxAgeSec)}`);
     }
     if (
-      options.staleWhileRevalidateSec !== undefined &&
-      Number.isFinite(options.staleWhileRevalidateSec) &&
-      options.staleWhileRevalidateSec > 0
+      safeOptions.staleWhileRevalidateSec !== undefined &&
+      Number.isFinite(safeOptions.staleWhileRevalidateSec) &&
+      safeOptions.staleWhileRevalidateSec > 0
     ) {
-      parts.push(`stale-while-revalidate=${Math.floor(options.staleWhileRevalidateSec)}`);
+      parts.push(`stale-while-revalidate=${Math.floor(safeOptions.staleWhileRevalidateSec)}`);
     }
     cacheControl = parts.join(', ');
   }
@@ -1022,20 +1021,17 @@ export function resolveStaticAssetCachePolicy(
       ? contentOrEtagInput
       : computeWeakEtag(contentOrEtagInput);
   } else {
-    let hash = 2166136261;
-    for (let i = 0; i < contentOrEtagInput.byteLength; i++) {
-      hash ^= contentOrEtagInput[i];
-      hash = Math.imul(hash, 16777619);
-    }
-    etag = `W/"${contentOrEtagInput.byteLength}-${(hash >>> 0).toString(16)}"`;
+    etag = `W/"${contentOrEtagInput.byteLength}-${fnv1a(contentOrEtagInput).toString(16)}"`;
   }
 
   const lastModified =
-    options.lastModified instanceof Date
-      ? !Number.isNaN(options.lastModified.getTime())
-        ? options.lastModified.toUTCString()
+    safeOptions.lastModified instanceof Date
+      ? !Number.isNaN(safeOptions.lastModified.getTime())
+        ? safeOptions.lastModified.toUTCString()
         : undefined
-      : options.lastModified;
+      : typeof safeOptions.lastModified === 'string' && !CONTROL_CHAR_RE.test(safeOptions.lastModified)
+      ? safeOptions.lastModified
+      : undefined;
 
   return {
     immutable,
@@ -1052,9 +1048,15 @@ export function createStaticAssetResponse(
   body: string | Uint8Array,
   options: StaticAssetCachePolicyOptions & { contentType?: string } = {}
 ): Response {
-  const policy = resolveStaticAssetCachePolicy(assetPath, body, options);
+  const safeOptions = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+  const contentType =
+    safeOptions.contentType === undefined ? 'application/octet-stream' : safeOptions.contentType;
+  if (typeof contentType !== 'string' || CONTROL_CHAR_RE.test(contentType)) {
+    throw new Error('Invalid static asset content-type header value');
+  }
+  const policy = resolveStaticAssetCachePolicy(assetPath, body, safeOptions);
   const headers = new Headers();
-  headers.set('content-type', options.contentType ?? 'application/octet-stream');
+  headers.set('content-type', contentType);
   headers.set('cache-control', policy.cacheControl);
   headers.set('etag', policy.etag);
   headers.set('vary', policy.vary);
@@ -1063,12 +1065,13 @@ export function createStaticAssetResponse(
     headers.set('last-modified', policy.lastModified);
   }
 
+  const method = request.method.toUpperCase();
   const ifNoneMatch = request.headers.get('if-none-match');
-  if (matchesIfNoneMatch(ifNoneMatch, policy.etag)) {
+  if ((method === 'GET' || method === 'HEAD') && matchesIfNoneMatch(ifNoneMatch, policy.etag)) {
     return new Response(null, { status: 304, headers });
   }
 
-  if (request.method.toUpperCase() === 'HEAD') {
+  if (method === 'HEAD') {
     return new Response(null, { status: 200, headers });
   }
 
@@ -1101,14 +1104,13 @@ function matchPathPattern(
     if (seg.startsWith('*')) {
       const restName = seg.slice(1) || 'wildcard';
       try {
-        if (!UNSAFE_OBJECT_KEYS.has(restName)) {
-          Object.defineProperty(params, restName, {
-            value: uSegs.slice(i).map((s) => decodeURIComponent(s)).join('/'),
-            writable: true,
-            enumerable: true,
-            configurable: true,
-          });
+        const decodedParts: string[] = [];
+        for (const s of uSegs.slice(i)) {
+          const decoded = decodeURIComponent(s);
+          if (CONTROL_CHAR_RE.test(decoded)) return null;
+          decodedParts.push(decoded);
         }
+        setSafeEdgeProperty(params, restName, decodedParts.join('/'));
       } catch {
         return null;
       }
@@ -1118,14 +1120,8 @@ function matchPathPattern(
       const paramName = seg.slice(1);
       try {
         const decoded = decodeURIComponent(uSegs[i]);
-        if (paramName && !UNSAFE_OBJECT_KEYS.has(paramName)) {
-          Object.defineProperty(params, paramName, {
-            value: decoded,
-            writable: true,
-            enumerable: true,
-            configurable: true,
-          });
-        }
+        if (CONTROL_CHAR_RE.test(decoded)) return null;
+        setSafeEdgeProperty(params, paramName, decoded);
       } catch {
         return null;
       }
@@ -1178,12 +1174,13 @@ export interface ParsedRequestBodyResult {
   byteLength: number;
 }
 
-function setSafeEdgeProperty(target: Record<string, unknown>, key: string, value: unknown): void {
-  if (!key || UNSAFE_OBJECT_KEYS.has(key)) return;
-  setOwn(target, key, value);
-}
 
-function sanitizeParsedJson<T = unknown>(value: T, depth = 0): T {
+
+function sanitizeParsedJson<T = unknown>(
+  value: T,
+  depth = 0,
+  seen: WeakSet<object> = new WeakSet()
+): T {
   if (value === null || typeof value !== 'object') return value;
   if (depth > 32) {
     throw new ValdevraHttpError(400, 'JSON payload exceeds maximum nesting depth', {
@@ -1191,20 +1188,32 @@ function sanitizeParsedJson<T = unknown>(value: T, depth = 0): T {
       expose: true,
     });
   }
-  if (Array.isArray(value)) {
-    return value.map((item) => sanitizeParsedJson(item, depth + 1)) as unknown as T;
+  const obj = value as object;
+  if (seen.has(obj)) {
+    throw new ValdevraHttpError(400, 'Circular reference detected in JSON payload', {
+      code: 'INVALID_JSON',
+      expose: true,
+    });
   }
-  const clean: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (UNSAFE_OBJECT_KEYS.has(k)) continue;
-    setSafeEdgeProperty(clean, k, sanitizeParsedJson(v, depth + 1));
+  seen.add(obj);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => sanitizeParsedJson(item, depth + 1, seen)) as unknown as T;
+    }
+    const clean: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (UNSAFE_OBJECT_KEYS.has(k)) continue;
+      setSafeEdgeProperty(clean, k, sanitizeParsedJson(v, depth + 1, seen));
+    }
+    return clean as T;
+  } finally {
+    seen.delete(obj);
   }
-  return clean as T;
 }
 
 function appendFieldValue(target: Record<string, unknown>, key: string, value: unknown): void {
   if (UNSAFE_OBJECT_KEYS.has(key)) return;
-  if (Object.prototype.hasOwnProperty.call(target, key)) {
+  if (own.call(target, key)) {
     const existing = target[key];
     if (Array.isArray(existing)) {
       existing.push(value);
@@ -1270,15 +1279,14 @@ export async function parseRequestBody(
   const contentType = rawContentType.split(';')[0].trim().toLowerCase();
 
   const declaredLenRaw = request.headers.get('content-length');
-  if (declaredLenRaw !== null) {
-    const declaredLen = Number(declaredLenRaw);
-    if (Number.isFinite(declaredLen) && declaredLen > maxBodyBytes) {
-      throw new ValdevraHttpError(413, 'Payload Too Large', {
-        code: 'PAYLOAD_TOO_LARGE',
-        expose: true,
-        details: { maxBodyBytes, declaredBytes: declaredLen },
-      });
-    }
+  if (isContentLengthExceeded(declaredLenRaw, maxBodyBytes)) {
+    const rawTrimmed = declaredLenRaw?.trim() ?? '';
+    const rawNum = Number(rawTrimmed);
+    throw new ValdevraHttpError(413, 'Payload Too Large', {
+      code: 'PAYLOAD_TOO_LARGE',
+      expose: true,
+      details: { maxBodyBytes, declaredBytes: Number.isSafeInteger(rawNum) ? rawNum : rawTrimmed },
+    });
   }
 
   if (request.body === null) {
@@ -1544,8 +1552,9 @@ export function negotiateAccept<T extends string>(
   acceptHeader: string | null | undefined,
   supportedTypes: readonly T[]
 ): T | null {
-  if (supportedTypes.length === 0) return null;
-  if (!acceptHeader || !acceptHeader.trim()) return supportedTypes[0];
+  if (!Array.isArray(supportedTypes) || supportedTypes.length === 0) return null;
+  if (typeof acceptHeader !== 'string' || !acceptHeader.trim()) return supportedTypes[0];
+  if (CONTROL_CHAR_RE.test(acceptHeader)) return null;
 
   const ranges = parseQualityHeader(acceptHeader);
   if (ranges.length === 0) return supportedTypes[0];
@@ -1602,7 +1611,13 @@ export function negotiateEncoding(
   acceptEncodingHeader: string | null | undefined,
   supportedEncodings: readonly SupportedCompressionEncoding[] = ['gzip', 'deflate']
 ): SupportedCompressionEncoding | null {
-  if (!acceptEncodingHeader || !acceptEncodingHeader.trim() || supportedEncodings.length === 0) {
+  if (
+    !Array.isArray(supportedEncodings) ||
+    typeof acceptEncodingHeader !== 'string' ||
+    CONTROL_CHAR_RE.test(acceptEncodingHeader) ||
+    !acceptEncodingHeader.trim() ||
+    supportedEncodings.length === 0
+  ) {
     return null;
   }
   const ranges = parseQualityHeader(acceptEncodingHeader);
@@ -1633,8 +1648,9 @@ export function negotiateLanguage<T extends string>(
   acceptLanguageHeader: string | null | undefined,
   supportedLocales: readonly T[]
 ): T | null {
-  if (supportedLocales.length === 0) return null;
-  if (!acceptLanguageHeader || !acceptLanguageHeader.trim()) return supportedLocales[0];
+  if (!Array.isArray(supportedLocales) || supportedLocales.length === 0) return null;
+  if (typeof acceptLanguageHeader !== 'string' || !acceptLanguageHeader.trim()) return supportedLocales[0];
+  if (CONTROL_CHAR_RE.test(acceptLanguageHeader)) return null;
 
   const ranges = parseQualityHeader(acceptLanguageHeader);
   if (ranges.length === 0) return supportedLocales[0];
@@ -1688,10 +1704,16 @@ export function negotiateResponse(
   data: unknown,
   options: NegotiateResponseOptions = {}
 ): Response {
-  const supported = options.supported ?? ['application/json', 'text/html', 'text/plain'];
-  const status = options.status ?? 200;
+  const safeOptions = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+  const supported = Array.isArray(safeOptions.supported)
+    ? safeOptions.supported
+    : (['application/json', 'text/html', 'text/plain'] as const);
+  const status = safeOptions.status ?? 200;
   const matched = negotiateAccept(request.headers.get('accept'), supported);
-  const headers: Record<string, string> = { ...(options.headers ?? {}) };
+  const headers: Record<string, string> =
+    safeOptions.headers && typeof safeOptions.headers === 'object' && !Array.isArray(safeOptions.headers)
+      ? { ...safeOptions.headers }
+      : {};
   for (const k of Object.keys(headers)) {
     if (k.toLowerCase() === 'content-type') {
       delete headers[k];
@@ -1699,15 +1721,12 @@ export function negotiateResponse(
   }
   const varyKey = Object.keys(headers).find((k) => k.toLowerCase() === 'vary');
   if (varyKey) {
-    const existing = headers[varyKey];
-    const hasWildcard = existing.trim() === '*';
-    const hasAccept = hasWildcard || existing.split(',').some((v) => v.trim().toLowerCase() === 'accept');
-    headers[varyKey] = hasAccept ? existing : `${existing}, Accept`;
+    headers[varyKey] = appendVaryHeader(headers[varyKey], 'Accept');
   } else {
     headers['vary'] = 'Accept';
   }
 
-  if (!matched && options.strict) {
+  if (!matched && safeOptions.strict) {
     headers['content-type'] = 'application/json; charset=utf-8';
     return new Response(
       JSON.stringify({ error: 'Not Acceptable', supported }),
@@ -1715,28 +1734,46 @@ export function negotiateResponse(
     );
   }
 
+  const isNullBody =
+    request.method.toUpperCase() === 'HEAD' ||
+    status === 101 ||
+    status === 204 ||
+    status === 205 ||
+    status === 304;
+  if (isNullBody) {
+    for (const k of Object.keys(headers)) {
+      const lk = k.toLowerCase();
+      if (lk === 'content-length' || lk === 'transfer-encoding') {
+        delete headers[k];
+      }
+    }
+    if (status === 101 || status === 204 || status === 205 || status === 304) {
+      return new Response(null, { status, headers });
+    }
+  }
+
   const chosen = matched ?? supported[0] ?? 'application/json';
   if (chosen === 'text/html') {
     headers['content-type'] = 'text/html; charset=utf-8';
-    const html = options.htmlRenderer
-      ? options.htmlRenderer(data)
+    const html = safeOptions.htmlRenderer
+      ? safeOptions.htmlRenderer(data)
       : typeof data === 'string'
         ? data
         : `<pre>${escapeHtmlText(JSON.stringify(data ?? null, null, 2))}</pre>`;
-    return new Response(html, { status, headers });
+    return new Response(isNullBody ? null : html, { status, headers });
   }
   if (chosen === 'text/plain') {
     headers['content-type'] = 'text/plain; charset=utf-8';
-    const text = options.textRenderer
-      ? options.textRenderer(data)
+    const text = safeOptions.textRenderer
+      ? safeOptions.textRenderer(data)
       : typeof data === 'string'
         ? data
         : JSON.stringify(data ?? null);
-    return new Response(text, { status, headers });
+    return new Response(isNullBody ? null : text, { status, headers });
   }
 
   headers['content-type'] = 'application/json; charset=utf-8';
-  return new Response(JSON.stringify(data ?? null), { status, headers });
+  return new Response(isNullBody ? null : JSON.stringify(data ?? null), { status, headers });
 }
 
 export async function compressWebResponse(
@@ -1748,21 +1785,15 @@ export async function compressWebResponse(
   const encodings = options.encodings?.length ? options.encodings : (['gzip', 'deflate'] as const);
 
   const headers = new Headers(response.headers);
-  const existingVary = headers.get('vary');
-  if (!existingVary) {
-    headers.set('vary', 'Accept-Encoding');
-  } else if (
-    existingVary.trim() !== '*' &&
-    !existingVary.split(',').some((v) => v.trim().toLowerCase() === 'accept-encoding')
-  ) {
-    headers.set('vary', `${existingVary}, Accept-Encoding`);
-  }
+  headers.set('vary', appendVaryHeader(headers.get('vary') ?? undefined, 'Accept-Encoding'));
 
   const method = request.method.toUpperCase();
   if (
     typeof CompressionStream !== 'function' ||
     method === 'HEAD' ||
+    response.status === 101 ||
     response.status === 204 ||
+    response.status === 205 ||
     response.status === 304 ||
     response.status < 200 ||
     !response.body ||
@@ -1775,12 +1806,18 @@ export async function compressWebResponse(
     });
   }
 
-  const reqCc = (request.headers.get('cache-control') ?? '').toLowerCase();
-  const resCc = (headers.get('cache-control') ?? '').toLowerCase();
+  const rawReqCc = request.headers.get('cache-control') ?? undefined;
+  const rawResCc = headers.get('cache-control') ?? undefined;
+  const reqCcCtrl = Boolean(rawReqCc && CONTROL_CHAR_RE.test(rawReqCc));
+  const resCcCtrl = Boolean(rawResCc && CONTROL_CHAR_RE.test(rawResCc));
+  const reqCc = reqCcCtrl ? null : parseCacheControlDirectives(rawReqCc);
+  const resCc = resCcCtrl ? null : parseCacheControlDirectives(rawResCc);
   const contentType = (headers.get('content-type') ?? '').toLowerCase();
   if (
-    reqCc.includes('no-transform') ||
-    resCc.includes('no-transform') ||
+    reqCcCtrl ||
+    resCcCtrl ||
+    reqCc?.has('no-transform') ||
+    resCc?.has('no-transform') ||
     contentType.includes('text/event-stream')
   ) {
     return new Response(response.body, {
@@ -1851,8 +1888,20 @@ export interface FetchHandlerOptions {
 }
 
 export function createFetchHandler(options: FetchHandlerOptions) {
-  const pages = options.pages ?? [];
-  const endpoints = options.endpoints ?? [];
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError('createFetchHandler options must be an object');
+  }
+  const pages = Array.isArray(options.pages) ? options.pages : [];
+  const endpoints = Array.isArray(options.endpoints)
+    ? options.endpoints.filter(
+        (e) =>
+          e &&
+          typeof e === 'object' &&
+          !Array.isArray(e) &&
+          typeof e.path === 'string' &&
+          typeof e.method === 'string'
+      )
+    : [];
   const openApiPath = options.openApiPath === undefined ? '/api/openapi.json' : options.openApiPath;
   const maxBodyBytes = normalizePositiveEdgeInt(options.maxBodyBytes, 1_048_576);
   const exposeErrors = options.exposeErrors ?? false;
@@ -1864,10 +1913,13 @@ export function createFetchHandler(options: FetchHandlerOptions) {
   }
   if (options.compress) {
     builtInMiddlewares.push(
-      compressMiddleware(typeof options.compress === 'object' ? options.compress : {})
+      compressMiddleware(
+        typeof options.compress === 'object' && !Array.isArray(options.compress) ? options.compress : {}
+      )
     );
   }
-  const effectiveMiddlewares = [...builtInMiddlewares, ...(options.middlewares ?? [])];
+  const customMiddlewares = Array.isArray(options.middlewares) ? options.middlewares : [];
+  const effectiveMiddlewares = [...builtInMiddlewares, ...customMiddlewares];
 
   return async function handleFetch(request: Request): Promise<Response> {
     let url: URL;
@@ -1888,14 +1940,7 @@ export function createFetchHandler(options: FetchHandlerOptions) {
 
     const reqHeaders: Record<string, string> = {};
     request.headers.forEach((value, key) => {
-      const lowerKey = key.toLowerCase();
-      if (UNSAFE_OBJECT_KEYS.has(lowerKey)) return;
-      Object.defineProperty(reqHeaders, lowerKey, {
-        value,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
+      setSafeEdgeProperty(reqHeaders, key.toLowerCase(), value);
     });
 
     const baseHeaders: Record<string, string> = {
@@ -2140,7 +2185,12 @@ function toWebResponse(
   isHead = false
 ): Response {
   const headers = { ...resState.headers };
-  if (resState.status === 204 || resState.status === 304) {
+  if (
+    resState.status === 101 ||
+    resState.status === 204 ||
+    resState.status === 205 ||
+    resState.status === 304
+  ) {
     delete headers['content-length'];
     delete headers['transfer-encoding'];
     return new Response(null, { status: resState.status, headers });
@@ -2185,8 +2235,9 @@ export function attachGracefulShutdown(
   server: GracefulShutdownServerLike,
   options: GracefulShutdownOptions = {}
 ) {
+  const safeOptions = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
   let shuttingDown = false;
-  const timeoutMs = Math.min(2_147_483_647, normalizePositiveEdgeInt(options.timeoutMs, 5000));
+  const timeoutMs = Math.min(MAX_SAFE_TIMER_MS, normalizePositiveEdgeInt(safeOptions.timeoutMs, 5000));
 
   const nodeProcess = (globalThis as {
     process?: {
@@ -2199,10 +2250,10 @@ export function attachGracefulShutdown(
   async function shutdown(signalName: string): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
-    options.onLog?.(`Graceful shutdown initiated (${signalName})`);
+    safeOptions.onLog?.(`Graceful shutdown initiated (${signalName})`);
 
-    if (options.wsServer) {
-      for (const client of options.wsServer.clients) {
+    if (safeOptions.wsServer) {
+      for (const client of safeOptions.wsServer.clients) {
         try {
           client.close(1001, 'Server shutting down');
         } catch {
@@ -2211,15 +2262,16 @@ export function attachGracefulShutdown(
       }
       await new Promise<void>((resolve) => {
         try {
-          options.wsServer!.close(() => resolve());
+          safeOptions.wsServer!.close(() => resolve());
         } catch {
           resolve();
         }
       });
     }
 
-    if (options.hooks && options.hooks.length > 0) {
-      for (const hook of options.hooks) {
+    if (Array.isArray(safeOptions.hooks) && safeOptions.hooks.length > 0) {
+      for (const hook of safeOptions.hooks) {
+        if (typeof hook !== 'function') continue;
         try {
           await hook();
         } catch {
@@ -2244,9 +2296,13 @@ export function attachGracefulShutdown(
         }
         done();
       }, timeoutMs);
-      server.close(() => {
+      try {
+        server.close(() => {
+          done();
+        });
+      } catch {
         done();
-      });
+      }
       try {
         server.closeIdleConnections?.();
       } catch {
@@ -2254,8 +2310,8 @@ export function attachGracefulShutdown(
       }
     });
 
-    options.onLog?.('Graceful shutdown completed');
-    if (options.exitProcess && typeof nodeProcess?.exit === 'function') {
+    safeOptions.onLog?.('Graceful shutdown completed');
+    if (safeOptions.exitProcess && typeof nodeProcess?.exit === 'function') {
       nodeProcess.exit(0);
     }
   }

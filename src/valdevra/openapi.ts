@@ -1,5 +1,5 @@
 import { UNSAFE_KEYS as UNSAFE_OPENAPI_KEYS } from './htmlInternals.ts';
-import { setOwn } from './runtimeInternals.ts';
+import { isPlainObject, own, setOwn } from './runtimeInternals.ts';
 import type { EndpointDefinition, EndpointSchema } from './ssr.ts';
 import type { JsonSchemaNode } from './validator.ts';
 
@@ -28,7 +28,7 @@ export interface GenerateOpenApiOptions {
 }
 
 function toOpenApiPath(expressPath: string): string {
-  return expressPath.replace(/:([a-zA-Z0-9_]+)/g, '{$1}');
+  return (typeof expressPath === 'string' ? expressPath : '').replace(/:([a-zA-Z0-9_]+)/g, '{$1}');
 }
 
 function extractSchemaJson(schema?: EndpointSchema<any>): JsonSchemaNode | null {
@@ -62,8 +62,16 @@ function extractStructuredParams(
   schema?: EndpointSchema<any>
 ): Array<Record<string, unknown>> {
   const json = extractSchemaJson(schema);
-  if (!json || !json.properties) return [];
-  const requiredSet = new Set(json.required ?? []);
+  if (
+    !json ||
+    typeof json !== 'object' ||
+    !json.properties ||
+    typeof json.properties !== 'object' ||
+    Array.isArray(json.properties)
+  ) {
+    return [];
+  }
+  const requiredSet = new Set(Array.isArray(json.required) ? json.required : []);
   return Object.entries(json.properties)
     .filter(([name]) => !UNSAFE_OPENAPI_KEYS.has(name))
     .map(([name, propSchema]) => ({
@@ -81,16 +89,23 @@ function setSafeOpenApiProp<T>(target: Record<string, T>, key: string, value: T)
 }
 
 export function generateOpenApiSpec(options: GenerateOpenApiOptions): OpenApiSpec {
+  if (!isPlainObject(options)) {
+    throw new TypeError('generateOpenApiSpec requires a plain options object');
+  }
   const paths: Record<string, Record<string, unknown>> = {};
   const componentSchemas: Record<string, unknown> = {};
+  const endpoints = Array.isArray(options.endpoints) ? options.endpoints : [];
 
-  for (const ep of options.endpoints) {
-    const openApiPath = toOpenApiPath(ep.path);
-    const methodLower = ep.method.toLowerCase();
-    if (UNSAFE_OPENAPI_KEYS.has(openApiPath) || UNSAFE_OPENAPI_KEYS.has(methodLower)) {
+  for (const ep of endpoints) {
+    if (!isPlainObject(ep) || typeof ep.path !== 'string' || typeof ep.method !== 'string') {
       continue;
     }
-    if (!Object.prototype.hasOwnProperty.call(paths, openApiPath)) {
+    const openApiPath = toOpenApiPath(ep.path);
+    const methodLower = ep.method.toLowerCase();
+    if (!openApiPath || !methodLower || UNSAFE_OPENAPI_KEYS.has(openApiPath) || UNSAFE_OPENAPI_KEYS.has(methodLower)) {
+      continue;
+    }
+    if (!own.call(paths, openApiPath)) {
       setSafeOpenApiProp(paths, openApiPath, {});
     }
 
@@ -185,9 +200,9 @@ export function generateOpenApiSpec(options: GenerateOpenApiOptions): OpenApiSpe
       description: options.description ?? 'Auto-compiled by Valdevra.js Pro OpenAPI Generator',
     },
     servers:
-      options.servers && options.servers.length > 0
+      Array.isArray(options.servers) && options.servers.length > 0
         ? options.servers
-        : [{ url: options.serverUrl ?? 'http://localhost:3000', description: 'Primary Runtime' }],
+        : [{ url: typeof options.serverUrl === 'string' ? options.serverUrl : 'http://localhost:3000', description: 'Primary Runtime' }],
     paths,
     components: {
       securitySchemes: {
@@ -206,67 +221,98 @@ function formatTsPropertyKey(key: string): string {
   return /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(key) ? key : JSON.stringify(key);
 }
 
-function jsonSchemaToTsType(node: JsonSchemaNode, indent = 0): string {
-  const pad = '  '.repeat(indent);
-  const extended = node as JsonSchemaNode & {
-    anyOf?: JsonSchemaNode[];
-    allOf?: JsonSchemaNode[];
-  };
-  if (extended.oneOf && extended.oneOf.length > 0) {
-    return extended.oneOf.map((variant) => jsonSchemaToTsType(variant, indent)).join(' | ');
+function jsonSchemaToTsType(
+  node: JsonSchemaNode,
+  indent = 0,
+  depth = 0,
+  seen = new WeakSet<object>()
+): string {
+  if (!node || typeof node !== 'object' || Array.isArray(node)) return 'unknown';
+  if (depth > 32 || seen.has(node)) return 'unknown';
+  seen.add(node);
+  try {
+    const pad = '  '.repeat(indent);
+    const extended = node as JsonSchemaNode & {
+      anyOf?: JsonSchemaNode[];
+      allOf?: JsonSchemaNode[];
+    };
+    if (Array.isArray(extended.oneOf) && extended.oneOf.length > 0) {
+      return extended.oneOf
+        .map((variant) => jsonSchemaToTsType(variant, indent, depth + 1, seen))
+        .join(' | ');
+    }
+    if (Array.isArray(extended.anyOf) && extended.anyOf.length > 0) {
+      return extended.anyOf
+        .map((variant) => jsonSchemaToTsType(variant, indent, depth + 1, seen))
+        .join(' | ');
+    }
+    if (Array.isArray(extended.allOf) && extended.allOf.length > 0) {
+      return extended.allOf
+        .map((variant) => {
+          const rendered = jsonSchemaToTsType(variant, indent, depth + 1, seen);
+          const needsParens =
+            Boolean(variant?.oneOf?.length) ||
+            Boolean((variant as { anyOf?: JsonSchemaNode[] } | undefined)?.anyOf?.length) ||
+            Array.isArray(variant?.type) ||
+            (Array.isArray(variant?.enum) && variant.enum.length > 1);
+          return needsParens ? `(${rendered})` : rendered;
+        })
+        .join(' & ');
+    }
+    if (node.const !== undefined) return JSON.stringify(node.const);
+    if (Array.isArray(node.enum)) {
+      return node.enum.length > 0 ? node.enum.map((v) => JSON.stringify(v)).join(' | ') : 'never';
+    }
+    if (Array.isArray(node.type)) {
+      return node.type.length > 0
+        ? node.type
+            .map((t) =>
+              jsonSchemaToTsType(
+                { ...node, type: t as JsonSchemaNode['type'] },
+                indent,
+                depth + 1,
+                seen
+              )
+            )
+            .join(' | ')
+        : 'never';
+    }
+    if ((node.type as string) === 'null') return 'null';
+    if (node.type === 'string') return 'string';
+    if (node.type === 'number' || node.type === 'integer') return 'number';
+    if (node.type === 'boolean') return 'boolean';
+    if (node.type === 'array') {
+      const inner = node.items ? jsonSchemaToTsType(node.items, indent, depth + 1, seen) : 'unknown';
+      return `Array<${inner}>`;
+    }
+    if (
+      node.type === 'object' &&
+      node.properties &&
+      typeof node.properties === 'object' &&
+      !Array.isArray(node.properties)
+    ) {
+      const requiredSet = new Set(Array.isArray(node.required) ? node.required : []);
+      const entries = Object.entries(node.properties).filter(([key]) => !UNSAFE_OPENAPI_KEYS.has(key));
+      if (entries.length === 0) return 'Record<string, unknown>';
+      const lines = entries.map(([key, propSchema]) => {
+        const opt = requiredSet.has(key) ? '' : '?';
+        return `${pad}  ${formatTsPropertyKey(key)}${opt}: ${jsonSchemaToTsType(propSchema, indent + 1, depth + 1, seen)};`;
+      });
+      return `{\n${lines.join('\n')}\n${pad}}`;
+    }
+    if (
+      node.type === 'object' &&
+      node.additionalProperties &&
+      typeof node.additionalProperties === 'object' &&
+      !Array.isArray(node.additionalProperties)
+    ) {
+      return `Record<string, ${jsonSchemaToTsType(node.additionalProperties, indent, depth + 1, seen)}>`;
+    }
+    if (!node.type) return 'unknown';
+    return 'Record<string, unknown>';
+  } finally {
+    seen.delete(node);
   }
-  if (extended.anyOf && extended.anyOf.length > 0) {
-    return extended.anyOf.map((variant) => jsonSchemaToTsType(variant, indent)).join(' | ');
-  }
-  if (extended.allOf && extended.allOf.length > 0) {
-    return extended.allOf
-      .map((variant) => {
-        const rendered = jsonSchemaToTsType(variant, indent);
-        const needsParens =
-          Boolean(variant.oneOf?.length) ||
-          Boolean((variant as { anyOf?: JsonSchemaNode[] }).anyOf?.length) ||
-          Array.isArray(variant.type) ||
-          (Array.isArray(variant.enum) && variant.enum.length > 1);
-        return needsParens ? `(${rendered})` : rendered;
-      })
-      .join(' & ');
-  }
-  if (node.const !== undefined) return JSON.stringify(node.const);
-  if (node.enum) {
-    return node.enum.length > 0 ? node.enum.map((v) => JSON.stringify(v)).join(' | ') : 'never';
-  }
-  if (Array.isArray(node.type)) {
-    return node.type.length > 0
-      ? node.type.map((t) => jsonSchemaToTsType({ ...node, type: t as JsonSchemaNode['type'] }, indent)).join(' | ')
-      : 'never';
-  }
-  if ((node.type as string) === 'null') return 'null';
-  if (node.type === 'string') return 'string';
-  if (node.type === 'number' || node.type === 'integer') return 'number';
-  if (node.type === 'boolean') return 'boolean';
-  if (node.type === 'array') {
-    const inner = node.items ? jsonSchemaToTsType(node.items, indent) : 'unknown';
-    return `Array<${inner}>`;
-  }
-  if (node.type === 'object' && node.properties) {
-    const requiredSet = new Set(node.required ?? []);
-    const entries = Object.entries(node.properties).filter(([key]) => !UNSAFE_OPENAPI_KEYS.has(key));
-    if (entries.length === 0) return 'Record<string, unknown>';
-    const lines = entries.map(([key, propSchema]) => {
-      const opt = requiredSet.has(key) ? '' : '?';
-      return `${pad}  ${formatTsPropertyKey(key)}${opt}: ${jsonSchemaToTsType(propSchema, indent + 1)};`;
-    });
-    return `{\n${lines.join('\n')}\n${pad}}`;
-  }
-  if (
-    node.type === 'object' &&
-    node.additionalProperties &&
-    typeof node.additionalProperties === 'object'
-  ) {
-    return `Record<string, ${jsonSchemaToTsType(node.additionalProperties, indent)}>`;
-  }
-  if (!node.type) return 'unknown';
-  return 'Record<string, unknown>';
 }
 
 function escapeJsDoc(text: string): string {
@@ -334,9 +380,18 @@ export function generateTypeScriptClient(
   spec: OpenApiSpec,
   endpoints: EndpointDefinition<any, any, any, any>[]
 ): string {
+  if (!isPlainObject(spec) || !isPlainObject(spec.info)) {
+    throw new TypeError('generateTypeScriptClient requires a valid OpenApiSpec object');
+  }
   const seenMethods = new Set<string>();
-  const methodBlocks = endpoints.map((ep, idx) => {
-    const safeMethodName = toSafeClientMethodName(ep.id || `endpoint${idx}`, seenMethods, idx);
+  const safeEndpoints = Array.isArray(endpoints)
+    ? endpoints.filter(
+        (ep) => isPlainObject(ep) && typeof ep.path === 'string' && typeof ep.method === 'string'
+      )
+    : [];
+  const methodBlocks = safeEndpoints.map((ep, idx) => {
+    const rawId = typeof ep.id === 'string' && ep.id.trim() ? ep.id : `endpoint${idx}`;
+    const safeMethodName = toSafeClientMethodName(rawId, seenMethods, idx);
     const paramNames = Array.from(
       new Set(Array.from(ep.path.matchAll(/:([a-zA-Z0-9_]+)/g)).map((m) => m[1]))
     );
@@ -373,7 +428,7 @@ export function generateTypeScriptClient(
     ];
     args.push(`options?: { ${optionFields.join('; ')} }`);
 
-    const isNoContent = ep.statusCode === 204;
+    const isNoContent = ep.statusCode === 204 || ep.statusCode === 205 || String(ep.method).toUpperCase() === 'HEAD';
     const resType = isNoContent
       ? 'void'
       : ep.responseSchema
@@ -407,7 +462,7 @@ export function generateTypeScriptClient(
     ${
       isNoContent
         ? 'return;'
-        : `if (res.status === 204) return undefined as ${resType};
+        : `if (res.status === 204 || res.status === 205) return undefined as ${resType};
     const ct = (res.headers.get('content-type') ?? '').toLowerCase();
     if (ct.includes('application/json') || ct.includes('+json')) return this.sanitizeJson<${resType}>(await res.json());
     return res.text() as unknown as Promise<${resType}>;`
@@ -438,7 +493,7 @@ export class ValdevraApiClient {
   private readonly normalizedBaseUrl: string;
 
   constructor(
-    private readonly baseUrl = ${JSON.stringify(spec.servers[0]?.url ?? '')},
+    private readonly baseUrl = ${JSON.stringify((Array.isArray(spec.servers) ? spec.servers[0]?.url : undefined) ?? '')},
     private readonly token?: string
   ) {
     const rawBase = String(this.baseUrl ?? '');
@@ -448,22 +503,28 @@ export class ValdevraApiClient {
     this.normalizedBaseUrl = rawBase.replace(/\\/+$/, '');
   }
 
+  private setOwn(target: Record<string, unknown>, key: string, value: unknown): void {
+    Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+  }
+
   private headers(extra: Record<string, string> = {}): Record<string, string> {
     const out: Record<string, string> = {};
     if (this.token) {
       if (/[\\u0000-\\u001f\\u007f]/.test(this.token)) throw new Error('Invalid authorization token');
       out.authorization = \`Bearer \${this.token}\`;
     }
+    if (!extra || typeof extra !== 'object' || Array.isArray(extra)) return out;
     for (const [k, v] of Object.entries(extra)) {
       if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-      if (/[\\u0000-\\u001f\\u007f]/.test(k) || /[\\u0000-\\u001f\\u007f]/.test(String(v))) continue;
-      Object.defineProperty(out, k, { value: String(v), enumerable: true, writable: true, configurable: true });
+      if (!/^[!#$%&'*+\\-.^_\`|~0-9A-Za-z]+$/.test(k)) continue;
+      if (/[\\u0000-\\u001f\\u007f]/.test(String(v))) continue;
+      this.setOwn(out, k, String(v));
     }
     return out;
   }
 
   private serializeQuery(query?: Record<string, unknown>): string {
-    if (!query) return '';
+    if (!query || typeof query !== 'object' || Array.isArray(query)) return '';
     const sp = new URLSearchParams();
     for (const [k, v] of Object.entries(query)) {
       if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
@@ -474,16 +535,29 @@ export class ValdevraApiClient {
     return encoded ? \`?\${encoded}\` : '';
   }
 
-  private sanitizeJson<T>(value: unknown, depth = 0): T {
+  private sanitizeJson<T>(value: unknown, depth = 0, seen = new WeakSet<object>()): T {
     if (depth > 32) throw new Error('JSON response exceeded maximum nesting depth (32)');
     if (value === null || typeof value !== 'object') return value as T;
-    if (Array.isArray(value)) return value.map((item) => this.sanitizeJson(item, depth + 1)) as unknown as T;
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-      Object.defineProperty(out, k, { value: this.sanitizeJson(v, depth + 1), enumerable: true, writable: true, configurable: true });
+    if (seen.has(value)) throw new Error('JSON response contains circular reference');
+    if (Array.isArray(value)) {
+      seen.add(value);
+      try {
+        return value.map((item) => this.sanitizeJson(item, depth + 1, seen)) as unknown as T;
+      } finally {
+        seen.delete(value);
+      }
     }
-    return out as T;
+    seen.add(value);
+    try {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        this.setOwn(out, k, this.sanitizeJson(v, depth + 1, seen));
+      }
+      return out as T;
+    } finally {
+      seen.delete(value);
+    }
   }
 
 ${methodBlocks.join('\n\n')}

@@ -1136,6 +1136,689 @@ test('@valdevra/ai-agents ADR-198: llmAgent rejects structured JSON output neste
   );
 });
 
+test('ADR-261: createRunner skips timeout timer on pre-aborted signal and clamps oversized timeoutMs', async () => {
+  const seenAborted: boolean[] = [];
+  const runner = createRunner({
+    appName: 'adr261-app',
+    agent: createSimpleTextAgent({
+      name: 'echo_adr261',
+      handler(ctx) {
+        seenAborted.push(ctx.signal.aborted);
+        return 'ok';
+      },
+    }),
+    sessionService: createMemorySessionService(),
+  });
+  const origSetTimeout = globalThis.setTimeout;
+  const delays: number[] = [];
+  globalThis.setTimeout = ((fn: Parameters<typeof setTimeout>[0], delay?: number, ...args: unknown[]) => {
+    delays.push(delay ?? 0);
+    return origSetTimeout(fn, delay, ...(args as []));
+  }) as typeof setTimeout;
+
+  try {
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('already-aborted'));
+    await assert.rejects(
+      () =>
+        runner.run({
+          userId: 'u1',
+          sessionId: 's_adr261_preaborted',
+          message: 'hello',
+          runConfig: {
+            signal: preAborted.signal,
+            timeoutMs: 60_000,
+          },
+        }),
+      /cancelled/i
+    );
+    assert.equal(delays.length, 0);
+
+    const out = await runner.run({
+      userId: 'u1',
+      sessionId: 's_adr261_clamped',
+      message: 'hello',
+      runConfig: {
+        timeoutMs: 9_999_999_999.8,
+      },
+    });
+    assert.equal(out.finalText, 'ok');
+    assert.deepEqual(seenAborted, [true, false]);
+    assert.deepEqual(delays, [2_147_483_647]);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+  }
+});
+
+test('ADR-285: getSession with fractional maxEvents (0.5) returns empty array instead of all events', async () => {
+  const sessions = createMemorySessionService();
+  await sessions.createSession({ appName: 'adr285-app', userId: 'u1', sessionId: 's1' });
+  for (let i = 1; i <= 2; i++) {
+    await sessions.appendEvent({
+      appName: 'adr285-app',
+      userId: 'u1',
+      sessionId: 's1',
+      event: createAiEvent({
+        invocationId: `inv_${i}`,
+        sessionId: 's1',
+        author: 'user',
+        kind: 'user_message',
+        content: createTextMessage('user', `msg ${i}`),
+      }),
+    });
+  }
+  const empty = await sessions.getSession({ appName: 'adr285-app', userId: 'u1', sessionId: 's1', maxEvents: 0.5 });
+  assert.ok(empty);
+  assert.equal(empty.events.length, 0);
+  const one = await sessions.getSession({ appName: 'adr285-app', userId: 'u1', sessionId: 's1', maxEvents: 1.9 });
+  assert.ok(one);
+  assert.equal(one.events.length, 1);
+});
+
+test('@valdevra/ai-agents ADR-286: createLlmAgent falls back cleanly when maxSteps is non-finite', async () => {
+  const { createMockModel } = await import('../../ai-core/src/index.ts');
+  const agent = createLlmAgent({
+    name: 'adr286_agent',
+    model: createMockModel({ id: 'adr286-nan-steps', responses: ['step-ok'] }),
+    instruction: 'Reply briefly.',
+    maxSteps: Number.NaN,
+  });
+  const runner = createRunner({ appName: 'adr286-app', agent });
+  const out = await runner.run({ userId: 'u1', sessionId: 's1', message: 'hi' });
+  assert.equal(out.finalText, 'step-ok');
+});
+
+test('@valdevra/ai-agents ADR-288: session and runner reuse shared sanitizeFiniteInt from runtimeInternals', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { resolve } = await import('node:path');
+  const { createMemoryRunnerCheckpointStore } = await import('./index.ts');
+
+  for (const file of ['session.ts', 'runner.ts']) {
+    const src = readFileSync(resolve(process.cwd(), 'src/valdevra/ai/agents', file), 'utf8');
+    assert.equal(/function\s+sanitizeFiniteInt\b/.test(src), false, `Duplicate sanitizeFiniteInt in ${file}`);
+  }
+
+  const store = createMemoryRunnerCheckpointStore({ maxCheckpoints: Number.NaN });
+  await store.save({
+    ticketId: 't1',
+    appName: 'adr288',
+    userId: 'u1',
+    sessionId: 's1',
+    status: 'paused',
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    events: [],
+  } as never);
+  assert.ok(await store.get('t1'));
+});
+
+test('@valdevra/ai-agents ADR-298: entire src/valdevra/ai tree has zero raw Object.defineProperty and llmAgent detects JSON cycles', async () => {
+  const { readdirSync, readFileSync, statSync } = await import('node:fs');
+  const { join, resolve } = await import('node:path');
+  const walk = (dir: string): string[] => {
+    const out: string[] = [];
+    for (const entry of readdirSync(dir)) {
+      const full = join(dir, entry);
+      if (statSync(full).isDirectory()) {
+        out.push(...walk(full));
+      } else if (/\.(ts|tsx)$/.test(entry) && !entry.includes('.test.')) {
+        out.push(full);
+      }
+    }
+    return out;
+  };
+  const aiRoot = resolve(process.cwd(), 'src/valdevra/ai');
+  const files = walk(aiRoot);
+  assert.ok(files.length > 20, `Expected AI module files under ${aiRoot}`);
+  for (const file of files) {
+    const src = readFileSync(file, 'utf8');
+    assert.equal(
+      src.includes('Object.defineProperty('),
+      false,
+      `Expected no raw Object.defineProperty( in ${file}`
+    );
+  }
+  const llmSrc = readFileSync(resolve(aiRoot, 'agents/llmAgent.ts'), 'utf8');
+  assert.ok(llmSrc.includes('Circular reference detected in agent JSON'));
+});
+
+test('@valdevra/ai-agents ADR-301: hitl.ts reuses shared toSafeIso and clamps extreme finite ttlMs', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { resolve } = await import('node:path');
+  const hitlSrc = readFileSync(resolve(process.cwd(), 'src/valdevra/ai/hitl.ts'), 'utf8');
+  assert.ok(hitlSrc.includes('toSafeIso'));
+  assert.equal(hitlSrc.includes('MAX_HITL_DATE_MS'), false);
+
+  const approvals = createApprovalManager();
+  const ticket = approvals.request({
+    toolName: 'danger',
+    callId: 'c1',
+    invocationId: 'inv1',
+    args: { ok: true },
+    ttlMs: 1e16,
+  });
+  assert.ok(ticket.expiresAt !== null);
+  assert.ok(Number.isFinite(Date.parse(ticket.expiresAt)));
+});
+
+test('@valdevra/ai-agents ADR-314: session estimators, eventsToMessages, and LlmAgent guard malformed parts', async () => {
+  const { estimatePartTokens, estimateMessageTokens, eventsToMessages } = await import(
+    '../../../src/valdevra/ai/agents/session.ts'
+  );
+  const { createAiEvent } = await import('../../../src/valdevra/ai/events.ts');
+  const { createLlmAgent } = await import('../../../src/valdevra/ai/agents/llmAgent.ts');
+  const { createRunner } = await import('../../../src/valdevra/ai/agents/runner.ts');
+
+  assert.equal(estimatePartTokens(null as never), 0);
+  assert.equal(estimatePartTokens({ type: 'text', text: 123 } as never), 1);
+  assert.equal(estimatePartTokens({ type: 'inlineData', dataBase64: null } as never), 85);
+  assert.equal(estimatePartTokens({ type: 'toolCall', name: 42, args: {} } as never), 4);
+  assert.equal(estimateMessageTokens({ role: 'user', parts: 'bad' as never }), 4);
+
+  const badEvent = createAiEvent({
+    invocationId: 'inv-314',
+    sessionId: 'sess-314',
+    author: 'user',
+    kind: 'user_message',
+    content: { role: 'user', parts: 'not-an-array' as never },
+  });
+  const goodEvent = createAiEvent({
+    invocationId: 'inv-314',
+    sessionId: 'sess-314',
+    author: 'user',
+    kind: 'user_message',
+    content: { role: 'user', parts: [{ type: 'text', text: 'valid' }] },
+  });
+  const msgs = eventsToMessages([badEvent, goodEvent]);
+  assert.equal(msgs.length, 1);
+
+  const agent = createLlmAgent({
+    name: 'malformed-parts-agent',
+    model: {
+      id: 'mock:malformed-parts',
+      provider: 'mock',
+      capabilities: {
+        streaming: false,
+        toolCalling: true,
+        structuredOutput: false,
+        vision: false,
+        audio: false,
+        reasoning: false,
+      },
+      async generate() {
+        return {
+          provider: 'mock',
+          model: 'mock:malformed-parts',
+          finishReason: 'stop',
+          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+          message: { role: 'assistant', parts: [null, { type: 'text', text: 'recovered' }] as never },
+        };
+      },
+    },
+  });
+  const runner = createRunner({ agent });
+  const run = await runner.run({ userId: 'u-314', message: 'hi' });
+  assert.equal(run.finalText, 'recovered');
+});
+
+test('@valdevra/ai-agents ADR-315: PlanReAct planner guards malformed parts and non-string text', async () => {
+  const { createPlanReActPlanner } = await import('../../../src/valdevra/ai/agents/planner.ts');
+  const planner = createPlanReActPlanner();
+  const baseResponse = {
+    provider: 'mock',
+    model: 'mock:plan',
+    finishReason: 'stop' as const,
+    usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+  };
+
+  const nonArray = await planner.processResponse!({} as never, {
+    ...baseResponse,
+    message: { role: 'assistant', parts: 'bad' as never },
+  }, 0);
+  assert.equal(nonArray.response.message.parts, 'bad' as never);
+
+  const mixed = await planner.processResponse!({} as never, {
+    ...baseResponse,
+    message: {
+      role: 'assistant',
+      parts: [null, { type: 'text', text: 42 }, { type: 'text', text: '/*FINAL_ANSWER*/\ndone' }] as never,
+    },
+  }, 0);
+  assert.ok(Array.isArray(mixed.response.message.parts));
+  assert.equal(mixed.response.message.parts.length, 1);
+});
+
+test('@valdevra/ai-agents ADR-325: LlmAgent guards approvalTicketsByCallId prototype lookups and array outputs', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { resolve } = await import('node:path');
+  const src = readFileSync(resolve(process.cwd(), 'src/valdevra/ai/agents/llmAgent.ts'), 'utf8');
+  assert.ok(src.includes('!UNSAFE_AGENT_JSON_KEYS.has(tc.callId)'));
+  assert.ok(src.includes('own.call(ticketByCallId, tc.callId)'));
+  assert.ok(src.includes('!Array.isArray(execResult.output)'));
+});
+
+test('@valdevra/ai-agents ADR-326: agentAsTool guards state seeding against arrays and unsafe keys', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { resolve } = await import('node:path');
+  const src = readFileSync(resolve(process.cwd(), 'src/valdevra/ai/toolExecutor.ts'), 'utf8');
+  assert.ok(src.includes('maybeState && typeof maybeState === \'object\' && !Array.isArray(maybeState)'));
+  assert.ok(src.includes('if (UNSAFE_DELTA_KEYS.has(k)) continue;'));
+});
+
+test('@valdevra/ai-agents ADR-330: session service prevents :: key collisions, ignores array stateDelta, and honors maxEvents: 0', async () => {
+  const { createMemorySessionService } = await import('../../../src/valdevra/ai/agents/session.ts');
+  const { createAiEvent } = await import('../../../src/valdevra/ai/events.ts');
+  const sessions = createMemorySessionService();
+
+  // 1. Delimiter collision must not alias two distinct (appName, userId, sessionId) tuples
+  await sessions.createSession({ appName: 'a::b', userId: 'c', sessionId: 's1' });
+  await sessions.createSession({ appName: 'a', userId: 'b::c', sessionId: 's1' });
+
+  // 2. Array initialState and array event stateDelta must be ignored
+  const created = await sessions.createSession({
+    appName: 'app',
+    userId: 'u1',
+    sessionId: 'sess-330',
+    initialState: ['bad'] as unknown as Record<string, unknown>,
+  });
+  assert.deepEqual(created.state, {});
+
+  await sessions.appendEvent({
+    appName: 'app',
+    userId: 'u1',
+    sessionId: 'sess-330',
+    event: createAiEvent({
+      invocationId: 'inv-330',
+      sessionId: 'sess-330',
+      author: 'agent',
+      kind: 'model_response',
+      actions: { stateDelta: ['also-bad'] as unknown as Record<string, unknown> },
+    }),
+  });
+  const afterDelta = await sessions.getSession({ appName: 'app', userId: 'u1', sessionId: 'sess-330' });
+  assert.deepEqual(afterDelta?.state, {});
+  assert.equal(afterDelta?.events.length, 1);
+
+  // 3. maxEvents: 0 returns an empty event slice instead of all events
+  const emptyEvents = await sessions.getSession({
+    appName: 'app',
+    userId: 'u1',
+    sessionId: 'sess-330',
+    maxEvents: 0,
+  });
+  assert.deepEqual(emptyEvents?.events, []);
+});
+
+test('@valdevra/ai-agents ADR-358: session service and compaction guard malformed inputs and non-cloneable metadata', async () => {
+  const {
+    createMemorySessionService: createSess,
+    eventsToMessages,
+    compactSessionMessages,
+  } = await import('../../../src/valdevra/ai/agents/session.ts');
+
+  assert.throws(() => createSess(null as never), /plain object/);
+  const sessions = createSess({ maxSessions: 1 });
+  await assert.rejects(() => sessions.createSession(null as never), /plain object/);
+  await assert.rejects(
+    () => sessions.createSession({ appName: 'app', userId: 'u1', metadata: [] as never }),
+    /metadata must be a plain object/
+  );
+  await assert.rejects(
+    () =>
+      sessions.createSession({
+        appName: 'app',
+        userId: 'u1',
+        metadata: { fn: () => 'bad' } as never,
+      }),
+    /structured-cloneable/i
+  );
+
+  // Valid session must exist and not be evicted by invalid createSession call
+  await sessions.createSession({ appName: 'app', userId: 'u1', sessionId: 'keep-me' });
+  await assert.rejects(
+    () => sessions.createSession({ appName: 'app', userId: 'u1', metadata: [] as never }),
+    /metadata must be a plain object/
+  );
+  assert.ok(await sessions.getSession({ appName: 'app', userId: 'u1', sessionId: 'keep-me' }));
+
+  assert.equal(await sessions.getSession(null as never), null);
+  assert.deepEqual(await sessions.listSessions(null as never), []);
+  assert.equal(await sessions.deleteSession(null as never), false);
+  await assert.rejects(() => sessions.appendEvent(null as never), /plain input and event/);
+  await assert.rejects(
+    () =>
+      sessions.appendEvent({
+        appName: 'app',
+        userId: 'u1',
+        sessionId: 'keep-me',
+        event: { fn: () => 'bad' } as never,
+      }),
+    /structured-cloneable/i
+  );
+
+  assert.deepEqual(eventsToMessages('bad' as never), []);
+  const emptyCompact = await compactSessionMessages(null as never);
+  assert.deepEqual(emptyCompact.messages, []);
+  const compactRes = await compactSessionMessages({
+    events: [
+      null as never,
+      {
+        id: 'e1',
+        invocationId: 'i1',
+        timestamp: new Date().toISOString(),
+        author: 'user',
+        kind: 'user_message',
+        actions: { stateDelta: {} },
+        content: { role: 'user', parts: [{ type: 'text', text: 'first' }] },
+      },
+      {
+        id: 'e2',
+        invocationId: 'i2',
+        timestamp: new Date().toISOString(),
+        author: 'user',
+        kind: 'user_message',
+        actions: { stateDelta: {} },
+        content: { role: 'user', parts: [{ type: 'text', text: 'second' }] },
+      },
+    ],
+    maxHistoryMessages: 1,
+    summarizer: 'not-a-fn' as never,
+  });
+  assert.equal(compactRes.compactedCount, 1);
+  assert.equal(compactRes.summaryApplied, false);
+  assert.equal(compactRes.messages.length, 1);
+});
+
+test('@valdevra/ai-agents ADR-359: LlmAgent and planners guard malformed inputs, hook returns, and circular skipSummarization output', async () => {
+  const { createLlmAgent } = await import('../../../src/valdevra/ai/agents/llmAgent.ts');
+  const { createBuiltInPlanner, createPlanReActPlanner } = await import(
+    '../../../src/valdevra/ai/agents/planner.ts'
+  );
+  const { createInvocationContext } = await import('../../../src/valdevra/ai/context.ts');
+  const { defineTool } = await import('../../../src/valdevra/ai/tools.ts');
+  const { createTextMessage } = await import('../../../src/valdevra/ai/types.ts');
+  const { v } = await import('../../../src/valdevra/validator.ts');
+
+  assert.throws(() => createLlmAgent(null as never), /plain object/);
+  assert.throws(() => createBuiltInPlanner(null as never), /plain object/);
+  assert.throws(() => createPlanReActPlanner(null as never), /plain object/);
+
+  const builtIn = createBuiltInPlanner({ reasoningEffort: 'high', instruction: 'Think first.' });
+  const req = { model: 'm', messages: [], config: null as never };
+  assert.equal((await builtIn.prepareRequest?.({} as never, req, 0))?.config?.reasoningEffort, 'high');
+  assert.equal(await builtIn.prepareRequest?.({} as never, null as never, 0), null);
+
+  const reactPlanner = createPlanReActPlanner({ id: '   ' });
+  assert.equal(reactPlanner.id, 'valdevra:plan-react-planner');
+  assert.deepEqual(reactPlanner.processResponse?.({} as never, null as never, 0), { response: null });
+  assert.deepEqual(
+    reactPlanner.processResponse?.({} as never, { message: 'bad' } as never, 0),
+    { response: { message: 'bad' } }
+  );
+
+  // Invalid model adapter missing generate()
+  const badModelAgent = createLlmAgent({ name: 'bad-model', model: {} as never });
+  await assert.rejects(async () => {
+    for await (const _e of badModelAgent.runAsync(
+      createInvocationContext({ agentName: 'bad-model' }),
+      createTextMessage('user', 'hi')
+    )) {
+      // consume
+    }
+  }, /missing generate/);
+
+  // Non-cloneable input message fails cleanly with INVALID_CONFIG
+  const simpleAgent = createLlmAgent({
+    name: 'simple',
+    model: {
+      id: 'mock',
+      provider: 'custom',
+      capabilities: {
+        streaming: false,
+        toolCalling: true,
+        vision: false,
+        audio: false,
+        structuredOutput: true,
+        reasoning: false,
+      },
+      async generate() {
+        return {
+          model: 'mock',
+          provider: 'custom',
+          message: createTextMessage('assistant', 'ok'),
+          finishReason: 'stop',
+          usage: null as never,
+        };
+      },
+    },
+  });
+  await assert.rejects(async () => {
+    for await (const _e of simpleAgent.runAsync(
+      createInvocationContext({ agentName: 'simple' }),
+      { role: 'user', parts: [{ type: 'text', text: 'x' }], bad: () => 1 } as never
+    )) {
+      // consume
+    }
+  }, /structured-cloneable/i);
+
+  // Null input guardrail verdict fails closed with GUARDRAIL_BLOCKED
+  const failClosedAgent = createLlmAgent({
+    name: 'guarded',
+    model: {
+      id: 'mock',
+      provider: 'custom',
+      capabilities: {
+        streaming: false,
+        toolCalling: false,
+        vision: false,
+        audio: false,
+        structuredOutput: false,
+        reasoning: false,
+      },
+      async generate() {
+        return {
+          model: 'mock',
+          provider: 'custom',
+          message: createTextMessage('assistant', 'nope'),
+          finishReason: 'stop',
+          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+        };
+      },
+    },
+    guardrails: [
+      {
+        id: 'null-guard',
+        evaluateInput: async () => null as never,
+      },
+    ],
+  });
+  await assert.rejects(async () => {
+    for await (const _e of failClosedAgent.runAsync(
+      createInvocationContext({ agentName: 'guarded' }),
+      createTextMessage('user', 'hi')
+    )) {
+      // consume
+    }
+  }, /blocked by guardrail/i);
+
+  // Circular skipSummarization tool output + non-object planner/plugin returns + missing usage/capabilities
+  const circTool = defineTool({
+    name: 'make_circ',
+    description: 'Returns circular object with skipSummarization',
+    parameters: v.object({}),
+    skipSummarization: true,
+    execute() {
+      const obj: Record<string, unknown> = { ok: true };
+      obj.self = obj;
+      return obj;
+    },
+  });
+  const circAgent = createLlmAgent({
+    name: 'circ',
+    instruction: (() => 123) as never,
+    globalInstruction: (() => null) as never,
+    historyEvents: 'not-an-array' as never,
+    tools: [circTool],
+    planner: {
+      id: 'bad-planner',
+      buildPlanningInstruction: () => 42 as never,
+      prepareRequest: () => null as never,
+      processResponse: () => null as never,
+    },
+    plugins: [
+      {
+        id: 'bad-plugin',
+        beforeModel: () => 'ignored-string' as never,
+        afterModel: () => null as never,
+      },
+    ],
+    model: {
+      id: 'mock-circ',
+      provider: 'custom',
+      capabilities: undefined as never,
+      async generate() {
+        return {
+          model: 'mock-circ',
+          provider: 'custom',
+          message: {
+            role: 'assistant',
+            parts: [{ type: 'toolCall', callId: 'c1', name: 'make_circ', args: {} }],
+          },
+          finishReason: 'tool_calls',
+          usage: undefined as never,
+        };
+      },
+    },
+  });
+  const events: Array<{ kind: string; content?: { parts?: Array<{ type: string; text?: string }> } }> = [];
+  for await (const ev of circAgent.runAsync(
+    createInvocationContext({
+      agentName: 'circ',
+      metadata: { historyEvents: 'bad-meta-history', pendingResumeToolCall: 'bad-resume' },
+    }),
+    createTextMessage('user', 'run')
+  )) {
+    events.push(ev);
+  }
+  const finalEv = events.at(-1);
+  assert.equal(finalEv?.kind, 'model_response');
+  assert.match(finalEv?.content?.parts?.[0]?.text ?? '', /\[Circular\]/);
+});
+
+test('@valdevra/ai-agents ADR-360: runner and orchestration agents guard malformed configs, checkpoints, and event shapes', async () => {
+  const { createMemoryRunnerCheckpointStore, createRunner } = await import(
+    '../../../src/valdevra/ai/agents/runner.ts'
+  );
+  const {
+    createSequentialAgent,
+    createParallelAgent,
+    createLoopAgent,
+    createBranchAgent,
+    createGraphAgent,
+  } = await import('../../../src/valdevra/ai/agents/orchestration.ts');
+  const { BaseAgent } = await import('../../../src/valdevra/ai/agents.ts');
+  const { createInvocationContext } = await import('../../../src/valdevra/ai/context.ts');
+
+  assert.throws(() => createMemoryRunnerCheckpointStore(null as never), /plain object/);
+  const store = createMemoryRunnerCheckpointStore({ maxCheckpoints: 1 });
+  assert.equal(store.get(123 as never), null);
+  assert.equal(store.delete(null as never), false);
+  store.save({
+    ticketId: 'keep-cp',
+    appName: 'app',
+    userId: 'u1',
+    sessionId: 's1',
+    invocationId: 'i1',
+    agentName: 'a1',
+    pendingCall: { callId: 'c1', toolName: 't1', args: {} },
+    createdAt: new Date().toISOString(),
+  });
+  assert.throws(
+    () =>
+      store.save({
+        ticketId: 'bad-cp',
+        appName: 'app',
+        userId: 'u1',
+        sessionId: 's1',
+        invocationId: 'i2',
+        agentName: 'a1',
+        pendingCall: { callId: 'c2', toolName: 't2', args: { fn: () => 1 } },
+        createdAt: new Date().toISOString(),
+      }),
+    /structured-cloneable/i
+  );
+  // Existing valid checkpoint must not be evicted by invalid save
+  assert.ok(store.get('keep-cp'));
+
+  assert.throws(() => createRunner(null as never), /plain object/);
+  assert.throws(() => createRunner({ agent: {} as never }), /valid root agent/);
+
+  // Custom agent that yields an event without `actions` plus a null item
+  class MinimalAgent extends BaseAgent {
+    protected async *runInternal() {
+      yield null as never;
+      yield {
+        id: 'ev-min',
+        invocationId: 'inv-min',
+        timestamp: new Date().toISOString(),
+        author: this.name,
+        kind: 'model_response',
+        content: { role: 'assistant', parts: [{ type: 'text', text: 'done' }] },
+      } as never;
+    }
+  }
+  const minAgent = new MinimalAgent({ name: 'min-agent' });
+  const runner = createRunner({ appName: '   ', agent: minAgent });
+  assert.equal(runner.appName, 'valdevra-ai');
+  assert.throws(() => runner.runAsync(null as never), /plain input with userId/);
+  await assert.rejects(
+    async () => {
+      for await (const _ev of runner.resumeAsync({
+        ticketId: 't1',
+        sessionId: 's1',
+        userId: 'u1',
+        reviewerId: 'rev',
+        approved: 'yes' as never,
+      })) {
+        // consume
+      }
+    },
+    /approved flag must be a boolean/
+  );
+  const runRes = await runner.run({ userId: 'u1', message: 'go' });
+  assert.equal(runRes.finalText, 'done');
+
+  // Orchestration constructor guards
+  assert.throws(() => createSequentialAgent(null as never), /plain object/);
+  assert.throws(() => createSequentialAgent({ name: 's', subAgents: 'bad' as never }), /at least one subAgent/);
+  assert.throws(() => createParallelAgent(null as never), /plain object/);
+  assert.throws(() => createLoopAgent(null as never), /plain object/);
+  assert.throws(() => createBranchAgent(null as never), /plain object/);
+  assert.throws(
+    () => createBranchAgent({ name: 'b', branches: [null as never] }),
+    /invalid branch definition/
+  );
+  assert.throws(() => createGraphAgent(null as never), /plain object/);
+  assert.throws(
+    () => createGraphAgent({ name: 'g', nodes: [null as never] }),
+    /node id must be non-empty/
+  );
+
+  // SequentialAgent & LoopAgent tolerate missing ev.actions and null yielded entries
+  const seq = createSequentialAgent({ name: 'seq', subAgents: [minAgent] });
+  const seqEvents = [];
+  for await (const ev of seq.runAsync(createInvocationContext({ agentName: 'seq' }))) {
+    seqEvents.push(ev);
+  }
+  assert.equal(seqEvents.length, 1);
+
+  const loop = createLoopAgent({ name: 'loop', subAgents: [minAgent], maxIterations: 1 });
+  const loopEvents = [];
+  for await (const ev of loop.runAsync(createInvocationContext({ agentName: 'loop' }))) {
+    loopEvents.push(ev);
+  }
+  assert.equal(loopEvents.length, 1);
+});
 
 
 

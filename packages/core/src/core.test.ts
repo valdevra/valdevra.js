@@ -559,8 +559,9 @@ test('@valdevra/core Pro SDK v2 guarantees: Symbol DI tokens, scoped asyncDispos
   assert.equal(d2.phase, 'ready');
   assert.equal(initCalls, 1);
 
-  assert.equal(detectRuntimeEnvironment(), 'node');
-  assert.equal(app.context.runtime, 'node');
+  const expectedRuntime = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined' ? 'bun' : 'node';
+  assert.equal(detectRuntimeEnvironment(), expectedRuntime);
+  assert.equal(app.context.runtime, expectedRuntime);
   const TenantKey = createContextKey<{ id: string; tier: 'free' | 'pro' }>('tenant', {
     id: 'default',
     tier: 'free',
@@ -19643,4 +19644,781 @@ test('@valdevra/core ADR-248: compiler skips unsafe define/alias entries & CSRF/
   assert.equal(pngValid.valid, true);
 });
 
+test('@valdevra/core ADR-258: unwrapped Suspense timeout renders alert instead of uncaught async throw', async () => {
+  const dom = createTestDom();
+  let resolveLate!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    resolveLate = resolve;
+  });
+  let ready = false;
+  const PendingChild = defineComponent(() => {
+    if (!ready) throw gate;
+    return h('span', null, 'late-resolved');
+  });
+
+  const uncaught: unknown[] = [];
+  const onUncaught = (err: unknown) => {
+    uncaught.push(err);
+  };
+  process.on('uncaughtException', onUncaught);
+
+  const handle = mountView(
+    dom.root,
+    h(Suspense, {
+      timeoutMs: 15,
+      fallback: h('span', null, 'loading'),
+      children: h(PendingChild, null),
+    }),
+    { document: dom.document }
+  );
+
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const alertEl = dom.root.querySelector('[data-vwf-suspense-timeout="true"]');
+    assert.equal(uncaught.length, 0);
+    assert.ok(alertEl, `Expected alert element, got text: ${dom.root.textContent}`);
+    assert.equal(alertEl.getAttribute?.('role'), 'alert');
+    assert.ok(
+      alertEl.textContent.includes('Suspense boundary timed out after 15ms'),
+      alertEl.textContent
+    );
+
+    // Late promise settlement after timeout must not overwrite the alert state.
+    ready = true;
+    resolveLate();
+    await gate;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(dom.root.textContent.includes('late-resolved'), false);
+    assert.ok(dom.root.querySelector('[data-vwf-suspense-timeout="true"]'));
+  } finally {
+    process.removeListener('uncaughtException', onUncaught);
+    handle.unmount();
+  }
+});
+
+test('@valdevra/core ADR-258: renderViewToStream cancel() wakes pending boundary timers immediately', async () => {
+  const never = new Promise<void>(() => {});
+  const NeverChild = defineComponent(() => {
+    throw never;
+  });
+  const errors: unknown[] = [];
+  const stream = renderViewToStream(
+    h(Suspense, {
+      fallback: h('span', null, 'pending'),
+      children: h(NeverChild, null),
+    }),
+    {
+      timeoutMs: 60_000,
+      onError: (err) => errors.push(err),
+    }
+  );
+  const reader = stream.getReader();
+  const firstChunk = await reader.read();
+  assert.equal(firstChunk.done, false);
+  const initialHtml = new TextDecoder().decode(firstChunk.value);
+  assert.ok(initialHtml.includes('pending'), initialHtml);
+
+  const startedAt = Date.now();
+  await reader.cancel('consumer-gone');
+  const elapsedMs = Date.now() - startedAt;
+  assert.ok(elapsedMs < 1000, `Expected immediate cancel, took ${elapsedMs}ms`);
+  assert.equal(errors.length, 0);
+
+  // Confirm reader is terminated after cancel
+  const afterCancel = await reader.read();
+  assert.equal(afterCancel.done, true);
+});
+
+test('@valdevra/core ADR-259: createTestSuite floors fractional timeoutMs and clamps oversized timeouts', async () => {
+  const suite = createTestSuite('ADR-259 Timeout Suite');
+  suite.test(
+    'fractional timeout floors to integer ms',
+    async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    },
+    { timeoutMs: 15.9 }
+  );
+  const report = await suite.run();
+  assert.equal(report.failed, 1);
+  const errMsg = report.cases[0]?.error ?? '';
+  assert.ok(errMsg.includes('Test timed out after 15ms'), errMsg);
+
+  const origSetTimeout = globalThis.setTimeout;
+  const delays: number[] = [];
+  globalThis.setTimeout = ((fn: Parameters<typeof setTimeout>[0], delay?: number, ...args: unknown[]) => {
+    delays.push(delay ?? 0);
+    return origSetTimeout(fn, delay, ...(args as []));
+  }) as typeof setTimeout;
+  try {
+    const bigSuite = createTestSuite('ADR-259 Clamp Suite');
+    bigSuite.test('oversized timeout clamps', () => {}, { timeoutMs: 9_999_999_999.4 });
+    const bigReport = await bigSuite.run();
+    assert.equal(bigReport.passed, 1);
+    assert.deepEqual(delays, [2_147_483_647]);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+  }
+});
+
+test('@valdevra/core ADR-262: htmlInternals.ts owns the sole 3-key UNSAFE_KEYS Set across src/valdevra/', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const { UNSAFE_KEYS } = await import('../../../src/valdevra/htmlInternals.ts');
+
+  assert.deepEqual([...UNSAFE_KEYS], ['__proto__', 'constructor', 'prototype']);
+  assert.equal(UNSAFE_KEYS.has('__proto__'), true);
+  assert.equal(UNSAFE_KEYS.has('constructor'), true);
+  assert.equal(UNSAFE_KEYS.has('prototype'), true);
+  assert.equal(UNSAFE_KEYS.has('host'), false);
+
+  const rootDir = fileURLToPath(new URL('../../../src/valdevra', import.meta.url));
+  const exactThreeKeyMatches: string[] = [];
+  const allMatches: string[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+      } else if (/\.(ts|tsx)$/.test(entry.name) && !/\.test\.(ts|tsx)$/.test(entry.name)) {
+        const text = fs.readFileSync(fullPath, 'utf8');
+        const rel = path.relative(rootDir, fullPath).replace(/\\/g, '/');
+        if (/new\s+Set\(\s*\[[^\]]*['"]__proto__['"][^\]]*\]\s*\)/.test(text)) {
+          allMatches.push(rel);
+        }
+        if (
+          /new\s+Set\(\s*\[\s*['"]__proto__['"]\s*,\s*['"]constructor['"]\s*,\s*['"]prototype['"]\s*,?\s*\]\s*\)/.test(
+            text
+          )
+        ) {
+          exactThreeKeyMatches.push(rel);
+        }
+      }
+    }
+  };
+  walk(rootDir);
+  allMatches.sort();
+  exactThreeKeyMatches.sort();
+  assert.deepEqual(exactThreeKeyMatches, ['htmlInternals.ts']);
+  assert.deepEqual(allMatches, ['codegen.ts', 'htmlInternals.ts', 'openapi.ts']);
+});
+
+test('@valdevra/core ADR-263: registerHealthCheck rejects untrimmed control chars and htmlInternals owns shared RFC/CSS regexes', async () => {
+  const app = createValdevraApp({ config: { appName: 'adr-263-health-guard' } });
+  for (const badName of ['db\n', '\rdb', '\tdb', 'db\u0000', '  ', '__proto__', 'constructor', 'prototype']) {
+    assert.throws(
+      () => app.registerHealthCheck(badName, () => true),
+      (err: unknown) => err instanceof VwfLifecycleError && err.code === 'INVALID_HEALTH_CHECK',
+      `Expected registerHealthCheck to reject ${JSON.stringify(badName)}`
+    );
+  }
+  app.registerHealthCheck('  db-ready  ', () => true);
+
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const { HTTP_HEADER_TOKEN_RE, CSS_PROP_NAME_RE, UNSAFE_CSS_RE, CONTROL_CHAR_RE } = await import(
+    '../../../src/valdevra/htmlInternals.ts'
+  );
+  assert.equal(HTTP_HEADER_TOKEN_RE.test('x-valdevra-key'), true);
+  assert.equal(HTTP_HEADER_TOKEN_RE.test('bad header'), false);
+  assert.equal(CSS_PROP_NAME_RE.test('--accent-1'), true);
+  assert.equal(CSS_PROP_NAME_RE.test('color;bad'), false);
+  assert.equal(UNSAFE_CSS_RE.test('expression(alert(1))'), true);
+  assert.equal(UNSAFE_CSS_RE.test('#fff'), false);
+  assert.equal(CONTROL_CHAR_RE.test('ok'), false);
+  assert.equal(CONTROL_CHAR_RE.test('bad\n'), true);
+
+  const rootDir = fileURLToPath(new URL('../../../src/valdevra', import.meta.url));
+  const reOwners: string[] = [];
+  const inlineProtoChecks: string[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+      } else if (/\.(ts|tsx)$/.test(entry.name) && !/\.test\.(ts|tsx)$/.test(entry.name)) {
+        const text = fs.readFileSync(fullPath, 'utf8');
+        const rel = path.relative(rootDir, fullPath).replace(/\\/g, '/');
+        if (
+          /const\s+[A-Z0-9_]*(?:HTTP_HEADER_TOKEN|UNSAFE_[A-Z_]*CSS|CSS_PROP_NAME|CONTROL_CHAR)[A-Z0-9_]*_RE\s*=/.test(
+            text
+          )
+        ) {
+          reOwners.push(rel);
+        }
+        if (/===\s*['"]__proto__['"]/.test(text)) {
+          inlineProtoChecks.push(rel);
+        }
+      }
+    }
+  };
+  walk(rootDir);
+  reOwners.sort();
+  inlineProtoChecks.sort();
+  assert.deepEqual(reOwners, ['codegen.ts', 'htmlInternals.ts']);
+  assert.deepEqual(inlineProtoChecks, ['codegen.ts', 'config.ts', 'openapi.ts']);
+});
+
+test('ADR-264: SafeWire deserializeWireData validates scalar tags strictly and blocks untrimmed URL control chars & oversized BigInt/RegExp', () => {
+  // Valid roundtrip still works
+  const encoded = serializeWireData({
+    big: 12345678901234567890n,
+    when: new Date('2026-12-26T00:00:00.000Z'),
+    url: new URL('https://valdevra.dev/docs'),
+    re: /^valdevra$/i,
+    bytes: new Uint8Array([1, 2, 3]),
+  });
+  const decoded = deserializeWireData<{
+    big: bigint;
+    when: Date;
+    url: URL;
+    re: RegExp;
+    bytes: Uint8Array;
+  }>(encoded);
+  assert.equal(decoded.big, 12345678901234567890n);
+  assert.equal(decoded.url.href, 'https://valdevra.dev/docs');
+  assert.equal(decoded.re.test('VALDEVRA'), true);
+  assert.deepEqual(Array.from(decoded.bytes), [1, 2, 3]);
+
+  const expectDecodeError = (pool: unknown[]) => {
+    assert.throws(
+      () => deserializeWireData({ $vwf: 1, pool }),
+      (err: unknown) => err instanceof ValdevraDataError && err.code === 'WIRE_DECODE_ERROR'
+    );
+  };
+
+  // Untrimmed control chars in $URL and non-string $URL
+  expectDecodeError([['$URL', 'https://valdevra.dev/\n']]);
+  expectDecodeError([['$URL', '\thttps://valdevra.dev/']]);
+  expectDecodeError([['$URL', 12345]]);
+  // Oversized or non-string $BigInt
+  expectDecodeError([['$BigInt', '9'.repeat(1025)]]);
+  expectDecodeError([['$BigInt', 42]]);
+  // Non-string $Date and $Bytes
+  expectDecodeError([['$Date', 1700000000]]);
+  expectDecodeError([['$Bytes', 1234]]);
+  // Oversized, non-string, or bad-flags $RegExp
+  expectDecodeError([['$RegExp', 'a'.repeat(2049), '']]);
+  expectDecodeError([['$RegExp', 123, '']]);
+  expectDecodeError([['$RegExp', 'abc', 'zz']]);
+  expectDecodeError([['$RegExp', 'abc', 123]]);
+});
+
+test('ADR-265: createLiveReloadScript closes EventSource on pagehide and extractSeoMetadataFromHtml sanitizes JSON-LD', async () => {
+  const hmrScript = createLiveReloadScript({ ssePath: '/__valdevra/hmr' });
+  assert.ok(hmrScript.includes('window.addEventListener("pagehide",function(){es.close();});'));
+
+  const { extractSeoMetadataFromHtml } = await import('../../../src/valdevra/seoA11y.ts');
+  const htmlWithUnsafeJsonLd = [
+    '<!doctype html><html><head>',
+    '<script type="application/ld+json">{"@context":"https://schema.org","@type":"Article","headline":"Safe","__proto__":{"polluted":true},"nested":{"constructor":{"prototype":{"x":1}}}}</script>',
+    `<script type="application/ld+json">${'{"a":'.repeat(35)}1${'}'.repeat(35)}</script>`,
+    '</head><body></body></html>',
+  ].join('');
+  const extracted = extractSeoMetadataFromHtml(htmlWithUnsafeJsonLd);
+  assert.equal(extracted.jsonLd?.length, 1);
+  const entry = extracted.jsonLd![0] as Record<string, unknown>;
+  assert.equal(entry.headline, 'Safe');
+  assert.equal(Object.prototype.hasOwnProperty.call(entry, '__proto__'), false);
+  assert.equal(({} as Record<string, unknown>).polluted, undefined);
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(entry.nested as Record<string, unknown>, 'constructor'),
+    false
+  );
+});
+
+test('ADR-269: parseTracestate and formatTracestate reject untrimmed control characters before trim()', () => {
+  assert.deepEqual(parseTracestate('vendor=ok\r\n'), []);
+  assert.deepEqual(parseTracestate('\tvendor=ok,bad=\x0bval,bad2=v\n,good=v2'), [
+    { key: 'good', value: 'v2' },
+  ]);
+  assert.equal(
+    formatTracestate([
+      { key: 'vendor\r\n', value: '1' },
+      { key: 'ok', value: 'v\n' },
+      { key: '\ttab', value: '1' },
+      { key: ' bad ', value: '1\x0b' },
+      { key: ' good ', value: ' 2 ' },
+    ]),
+    'good=2'
+  );
+});
+
+test('ADR-270: parseTraceparentDetailed, createRequestSigner.verify, and router CSRF reject untrimmed control chars', async () => {
+  const validTp = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
+  assert.ok(parseTraceparentDetailed(validTp));
+  assert.equal(parseTraceparentDetailed(`${validTp}\r\n`), null);
+  assert.equal(parseTraceparentDetailed(`\t${validTp}`), null);
+
+  const signer = createRequestSigner({ secret: 'adr270-signing-secret-at-least-32!!', toleranceMs: 60_000 });
+  const nowMs = Date.now();
+  const signed = await signer.sign('hello', nowMs);
+  assert.equal((await signer.verify({ payload: 'hello', headerValue: signed.headerValue, nowMs })).valid, true);
+  const badSig = await signer.verify({
+    payload: 'hello',
+    headerValue: `${signed.headerValue}\r\n`,
+    nowMs,
+  });
+  assert.equal(badSig.valid, false);
+  assert.match(badSig.reason ?? '', /invalid signature header/i);
+
+  const csrfRouter = createRouter([{ path: '/act', action: async () => ({ ok: true }) }]);
+  const handler = createRouteRequestHandler(csrfRouter, { trustProxy: true });
+  const fakeReq = {
+    url: 'https://app.example/act',
+    method: 'POST',
+    headers: {
+      get: (k: string) => {
+        const lower = k.toLowerCase();
+        if (lower === 'origin') return 'https://app.example';
+        if (lower === 'x-forwarded-host') return 'app.example\r\n';
+        if (lower === 'accept') return 'application/json';
+        return null;
+      },
+    },
+  } as unknown as Request;
+  const blocked = await handler(fakeReq);
+  assert.equal(blocked.status, 403);
+});
+
+test('ADR-273: isSafeRedirectTarget ignores allowedOrigins entries containing control chars', () => {
+  assert.equal(
+    isSafeRedirectTarget('https://trusted.valdevra.dev/cb', {
+      allowedOrigins: ['https://trusted.valdevra.dev\r\n'],
+    }),
+    false
+  );
+  assert.equal(
+    isSafeRedirectTarget('https://trusted.valdevra.dev/cb', {
+      allowedOrigins: ['\thttps://trusted.valdevra.dev'],
+    }),
+    false
+  );
+  assert.equal(
+    isSafeRedirectTarget('https://trusted.valdevra.dev/cb', {
+      allowedOrigins: [' https://trusted.valdevra.dev/ '],
+    }),
+    true
+  );
+});
+
+test('ADR-276: createActionHandler emits Allow on 405 and ignores control-char allowedOrigins', async () => {
+  const act = defineAction({
+    id: 'updateItem',
+    method: 'PUT',
+    handler: async () => ({ updated: true }),
+  });
+  const registry = createActionRegistry({
+    actions: [act],
+  });
+  const handler = createActionHandler(registry, {
+    allowedOrigins: ['https://trusted.valdevra.dev\r\n', ' https://ok.valdevra.dev/ '],
+  });
+
+  const methodMismatch = await handler(
+    new Request('https://app.valdevra.dev/_valdevra/actions', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-valdevra-action': 'updateItem',
+        origin: 'https://app.valdevra.dev',
+      },
+      body: '{}',
+    })
+  );
+  assert.equal(methodMismatch.status, 405);
+  assert.equal(methodMismatch.headers.get('allow'), 'PUT');
+
+  const blockedOrigin = await handler(
+    new Request('https://app.valdevra.dev/_valdevra/actions', {
+      method: 'PUT',
+      headers: {
+        'content-type': 'application/json',
+        'x-valdevra-action': 'updateItem',
+        origin: 'https://trusted.valdevra.dev',
+      },
+      body: '{}',
+    })
+  );
+  assert.equal(blockedOrigin.status, 403);
+
+  const allowedOrigin = await handler(
+    new Request('https://app.valdevra.dev/_valdevra/actions', {
+      method: 'PUT',
+      headers: {
+        accept: 'application/json',
+        'content-type': 'application/json',
+        'x-valdevra-action': 'updateItem',
+        origin: 'https://ok.valdevra.dev',
+      },
+      body: '{}',
+    })
+  );
+  assert.equal(allowedOrigin.status, 200);
+});
+
+test('ADR-287: createRouteRequestHandler emits Allow: GET, HEAD on 405 when route lacks action', async () => {
+  const r = createRouter([
+    defineTypedRoute({
+      path: '/read-only',
+      loader: async () => ({ ok: true }),
+      renderPage: () => '<p>Read only</p>',
+    }),
+  ]);
+  const handler = createRouteRequestHandler(r);
+  const res = await handler(
+    new Request('https://valdevra.test/read-only', {
+      method: 'POST',
+      headers: {
+        origin: 'https://valdevra.test',
+        host: 'valdevra.test',
+        'content-type': 'application/json',
+      },
+      body: '{}',
+    })
+  );
+  assert.equal(res.status, 405);
+  assert.equal(res.headers.get('allow'), 'GET, HEAD');
+});
+
+test('ADR-288: createActionHandler serves HEAD on manifest route and includes HEAD in 405 Allow', async () => {
+  const registry = createActionRegistry({
+    actions: [
+      defineAction({
+        id: 'ping',
+        handler: async () => ({ ok: true }),
+      }),
+    ],
+  });
+  const handler = createActionHandler(registry);
+
+  const headRes = await handler(
+    new Request('https://app.valdevra.dev/_valdevra/actions', { method: 'HEAD' })
+  );
+  assert.equal(headRes.status, 200);
+  assert.equal(await headRes.text(), '');
+  assert.equal(headRes.headers.get('cache-control'), 'no-store');
+  assert.match(headRes.headers.get('content-type') ?? '', /application\/json/i);
+
+  const optRes = await handler(
+    new Request('https://app.valdevra.dev/_valdevra/actions', { method: 'OPTIONS' })
+  );
+  assert.equal(optRes.status, 405);
+  assert.equal(optRes.headers.get('allow'), 'GET, HEAD, POST, PUT, PATCH, DELETE');
+});
+
+test('ADR-289: tracingMiddleware normalizes lowercase HTTP method casing', async () => {
+  const { tracingMiddleware } = await import('../../../src/valdevra/telemetry.ts');
+  const tracer = createTracer();
+  const metrics = createMetricsRegistry();
+  const mw = tracingMiddleware(tracer, metrics);
+  const ctx = {
+    req: { method: 'get', path: '/items', headers: {} },
+    res: { status: 200, headers: {}, body: undefined },
+    state: {} as Record<string, unknown>,
+  };
+  await mw.handler(ctx as never, async () => {});
+  const recent = tracer.getTraces().find((r) => r.traceId === ctx.state.traceId)!;
+  assert.ok(recent);
+  assert.equal(recent.spans[0].name, 'GET /items');
+  assert.equal(recent.spans[0].attributes['http.method'], 'GET');
+  assert.ok(metrics.getHistogram('GET /items').count >= 1);
+});
+
+test('ADR-293: request signer headers, SRI integrity, and currency codes reject untrimmed control chars and smuggling', async () => {
+  const signer = createRequestSigner({ secret: 'adr-293-signing-secret', toleranceMs: 60_000 });
+  const now = 1_700_000_000_000;
+  const payload = '{"event":"ok"}';
+  const signed = await signer.sign(payload, now);
+
+  assert.equal((await signer.verify({ payload, headerValue: signed.headerValue, nowMs: now })).valid, true);
+
+  const badHeaders = [
+    `${signed.headerValue}\n`,
+    `\r${signed.headerValue}`,
+    `t=${now}\0,v1=${signed.signature}`,
+    `t=,v1=${signed.signature}`,
+    `t=0x${now.toString(16)},v1=${signed.signature}`,
+    `t=1e12,v1=${signed.signature}`,
+    `t=${now},t=${now},v1=${signed.signature}`,
+    `t=${now},v1=${signed.signature},v1=${signed.signature}`,
+    `t=${now},v1=`,
+    `t=9999999999999999999999,v1=${signed.signature}`,
+  ];
+  for (const headerValue of badHeaders) {
+    const res = await signer.verify({ payload, headerValue, nowMs: now });
+    assert.equal(res.valid, false, `Expected invalid for header: ${JSON.stringify(headerValue)}`);
+    assert.equal(res.reason, 'Invalid signature header');
+  }
+  const nonStringHeader = await signer.verify({
+    payload,
+    headerValue: 123 as unknown as string,
+    nowMs: now,
+  });
+  assert.equal(nonStringHeader.valid, false);
+  assert.equal(nonStringHeader.reason, 'Invalid signature header');
+
+  const validSri = 'sha384-oqVuAfXRKap7fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQho1wx4JwY8wC';
+  const hintTags = renderResourceHintTags([
+    { rel: 'preload', href: '/app.js', as: 'script', integrity: validSri },
+    { rel: 'preload', href: '/bad1.js', as: 'script', integrity: `${validSri}\n` },
+    { rel: 'preload', href: '/bad2.js', as: 'script', integrity: `\r${validSri}` },
+  ]);
+  const tagLines = hintTags.split('\n').map((l) => l.trim());
+  assert.ok(tagLines[0].includes(`integrity="${validSri}"`));
+  assert.ok(tagLines[1].includes('href="/bad1.js"') && !tagLines[1].includes('integrity='));
+  assert.ok(tagLines[2].includes('href="/bad2.js"') && !tagLines[2].includes('integrity='));
+
+  const i18n = createI18n({ defaultLocale: 'en', messages: { en: { hello: 'Hello' } } });
+  assert.ok(i18n.formatCurrency(10, 'USD', 'en-US').includes('10'));
+  assert.throws(() => i18n.formatCurrency(10, 'USD\n', 'en-US'), RangeError);
+  assert.throws(() => i18n.formatCurrency(10, '\rEUR', 'en-US'), RangeError);
+  assert.throws(() => i18n.formatCurrency(10, 123 as unknown as string, 'en-US'), RangeError);
+});
+
+test('ADR-294: shared FNV-1a helpers, preload SRI validation, and normalizeLocale control-char hardening', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fnv1a, fnv1aHex } = await import('../../../src/valdevra/runtimeInternals.ts');
+  const { buildAssetManifest, renderAssetPreloadTags } = await import('../../../src/valdevra/styles.ts');
+  const { normalizeLocale } = await import('../../../src/valdevra/i18n.ts');
+  const { computeWeakEtag } = await import('../../../src/valdevra/edgeHttp.ts');
+
+  // fnv1a / fnv1aHex match exact known test vectors for both string and Uint8Array
+  assert.equal(fnv1aHex(''), '811c9dc5');
+  assert.equal(fnv1aHex('foobar'), 'bf9cf968');
+  assert.equal(fnv1aHex(new TextEncoder().encode('foobar')), 'bf9cf968');
+  assert.equal(fnv1a('foobar'), 0xbf9cf968);
+  assert.equal(computeWeakEtag('foobar'), 'W/"6-bf9cf968"');
+
+  // renderAssetPreloadTags omits invalid or control-char integrity attributes and trims valid SRI
+  const validSri = 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=';
+  const manifest = buildAssetManifest([
+    { path: 'ok.css', content: 'a{}', preload: true, integrity: ` ${validSri} ` },
+    { path: 'bad-ctrl.css', content: 'b{}', preload: true, integrity: `${validSri}\n` },
+    { path: 'bad-algo.css', content: 'c{}', preload: true, integrity: 'fnv1a-12345678' },
+  ]);
+  const preloadLines = renderAssetPreloadTags(manifest).split('\n');
+  assert.equal(preloadLines.length, 3);
+  assert.ok(preloadLines[0].includes(`integrity="${validSri}"`));
+  assert.ok(!preloadLines[1].includes('integrity='));
+  assert.ok(!preloadLines[2].includes('integrity='));
+
+  // normalizeLocale rejects non-string and embedded ASCII control characters
+  assert.equal(normalizeLocale('pt_br'), 'pt-BR');
+  assert.equal(normalizeLocale('en\x00-US'), 'en');
+  assert.equal(normalizeLocale('fr\r\nX-Inject: 1'), 'en');
+  assert.equal(normalizeLocale(123 as unknown as string), 'en');
+
+  // Single-source invariants: no duplicate inline FNV-1a loops outside runtimeInternals.ts
+  const root = process.cwd();
+  const dedupedFiles = [
+    'src/valdevra/styles.ts',
+    'src/valdevra/ssr.ts',
+    'src/valdevra/edgeHttp.ts',
+    'src/valdevra/rsc.ts',
+    'src/valdevra/store.ts',
+    'src/valdevra/staticRender.ts',
+  ];
+  for (const rel of dedupedFiles) {
+    const src = fs.readFileSync(path.resolve(root, rel), 'utf8');
+    assert.ok(!/2166136261|0x811c9dc5|16777619|0x01000193/.test(src), `Found inline FNV-1a constant in ${rel}`);
+  }
+  const rscSrc = fs.readFileSync(path.resolve(root, 'src/valdevra/rsc.ts'), 'utf8');
+  assert.ok(!/function setProp\(/.test(rscSrc), 'rsc.ts should reuse setOwn from runtimeInternals.ts');
+});
+
+test('ADR-295: shared setSafeOwn consolidation, strict action CSRF base64url decoding, and cloudArtifacts base64 reuse', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { setSafeOwn } = await import('../../../src/valdevra/runtimeInternals.ts');
+  const { createActionCsrfManager } = await import('../../../src/valdevra/data.ts');
+
+  // setSafeOwn ignores empty and prototype-polluting keys while defining safe own keys
+  const target: Record<string, unknown> = {};
+  setSafeOwn(target, '', 'empty');
+  setSafeOwn(target, '__proto__', { polluted: true });
+  setSafeOwn(target, 'constructor', 'bad');
+  setSafeOwn(target, 'prototype', 'bad');
+  setSafeOwn(target, 'ok', 'value');
+  assert.deepEqual(Object.keys(target), ['ok']);
+  assert.equal(target.ok, 'value');
+  assert.equal(({} as Record<string, unknown>).polluted, undefined);
+
+  // createActionCsrfManager rejects malleated base64url tokens containing standard base64 chars or whitespace
+  const csrf = createActionCsrfManager({ secret: 'adr-295-csrf-secret', ttlSec: 300 });
+  let tokenUserId = 'user-1';
+  let token = await csrf.issueToken(tokenUserId);
+  assert.equal(await csrf.verifyToken(token, tokenUserId), true);
+  let [body, sig] = token.split('.');
+  for (let i = 0; i < 64 && !/[-_]/.test(sig); i++) {
+    tokenUserId = `user-${i + 2}`;
+    token = await csrf.issueToken(tokenUserId);
+    [body, sig] = token.split('.');
+  }
+  assert.equal(await csrf.verifyToken(token, tokenUserId), true);
+  assert.equal(await csrf.verifyToken(`${body}.${sig}=`, tokenUserId), false);
+  assert.equal(await csrf.verifyToken(`${body}.${sig} `, tokenUserId), false);
+  assert.ok(/[-_]/.test(sig), 'Expected at least one URL-safe signature containing - or _');
+  assert.equal(await csrf.verifyToken(`${body}.${sig.replace(/-/g, '+').replace(/_/g, '/')}`, tokenUserId), false);
+  assert.equal(await csrf.verifyToken(`${body} .${sig}`, tokenUserId), false);
+  assert.equal(await csrf.verifyToken(`a.${sig}`, tokenUserId), false);
+  // Guarantee a token with + or / normalization cannot pass even when constructed directly
+  assert.equal(await csrf.verifyToken(`${body}+.${sig}`, tokenUserId), false);
+
+  // Single-source invariants across the 6 refactored modules
+  const root = process.cwd();
+  const dedupedSetSafe = [
+    'src/valdevra/ssr.ts',
+    'src/valdevra/testHttp.ts',
+    'src/valdevra/graphql.ts',
+    'src/valdevra/edgeHttp.ts',
+    'src/valdevra/staticRender.ts',
+    'src/valdevra/cloudArtifacts.ts',
+  ];
+  for (const rel of dedupedSetSafe) {
+    const src = fs.readFileSync(path.resolve(root, rel), 'utf8');
+    assert.ok(
+      !/function (setSafeStringProp|setSafeTestHttpProp|setSafeGraphqlField|setSafeEdgeProperty|setSafeStaticRecord|setSafeCloudHeader)\(/.test(src),
+      `Found duplicate setSafe* helper in ${rel}`
+    );
+  }
+  const cloudSrc = fs.readFileSync(path.resolve(root, 'src/valdevra/cloudArtifacts.ts'), 'utf8');
+  assert.ok(cloudSrc.includes('encodeBytesToBase64(utf8.encode(str))'), 'cloudArtifacts.ts should reuse encodeBytesToBase64');
+});
+
+test('ADR-304: governance createSecretManager redacts sticky (/y and /gy) patterns after index 0', async () => {
+  const { createSecretManager } = await import('../../../src/valdevra/governance.ts');
+  const sticky = /sk_sticky_[a-z0-9]+/y;
+  const stickyGlobal = /sk_gy_[a-z0-9]+/gy;
+  const secrets = createSecretManager({ redactPatterns: [sticky, stickyGlobal] });
+  const redacted = secrets.redactText('prefix sk_sticky_abc123 mid sk_gy_xyz789 end sk_sticky_def456');
+  assert.equal(redacted, 'prefix [REDACTED] mid [REDACTED] end [REDACTED]');
+});
+
+test('ADR-305: router/data reject decoded control characters and compiler strips sticky regex flags', async () => {
+  // 1. router parseSearchParams rejects ASCII control characters in both raw and URLSearchParams inputs
+  const parsedRaw = parseSearchParams('ok=yes&bad%0akey=1&badval=hi%00there&tab=a%09b');
+  assert.deepEqual(parsedRaw, { ok: 'yes' });
+  const parsedObj = parseSearchParams(new URLSearchParams([['ok', '1'], ['bad\n', '2'], ['v', 'x\x00y']]));
+  assert.deepEqual(parsedObj, { ok: '1' });
+
+  // 2. router route matching rejects decoded control characters in :param, :opt?, and *wildcard
+  const r = createRouter([
+    defineTypedRoute({ path: '/users/:id', loader: () => ({ view: 'u' }) }),
+    defineTypedRoute({ path: '/docs/:slug?', loader: () => ({ view: 'd' }) }),
+    defineTypedRoute({ path: '/files/*rest', loader: () => ({ view: 'f' }) }),
+  ]);
+  assert.equal((await r.resolveRequest('/users/alice%00bob')).status, 'not_found');
+  assert.equal((await r.resolveRequest('/docs/page%0aname')).status, 'not_found');
+  assert.equal((await r.resolveRequest('/files/dir/file%0d.txt')).status, 'not_found');
+  assert.equal((await r.resolveRequest('/users/alice')).status, 'matched');
+
+  // 3. data safeDecodeUriSegment rejects decoded control characters in action handler path routing
+  const actReg = createActionRegistry({
+    actions: [defineAction({ id: 'okAct', method: 'POST', handler: async () => ({ ok: true }) })],
+  });
+  const actHandler = createActionHandler(actReg, { requireCsrf: false });
+  const ctrlActRes = await actHandler(
+    new Request('https://app.valdevra.dev/_valdevra/actions/okAct%00evil', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    })
+  );
+  assert.ok(ctrlActRes.status === 400 || ctrlActRes.status === 404);
+
+  // 4. compiler replaceMatchedMaskPositions strips sticky y flag
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const compilerSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/valdevra/compiler.ts'), 'utf8');
+  assert.ok(compilerSrc.includes("pattern.flags.replace(/[gy]/g, '')}g"));
+});
+
+test('ADR-306: createJobQueue clamps huge finite delayMs to ECMAScript max Date range', async () => {
+  const { createJobQueue } = await import('../../../src/valdevra/jobs.ts');
+  const queue = createJobQueue();
+  const job = queue.enqueue('email', { to: 'a@example.com' }, { delayMs: 9_000_000_000_000_000 });
+  assert.equal(job.availableAt, 8_640_000_000_000_000);
+  assert.doesNotThrow(() => new Date(job.availableAt).toISOString());
+  const infJob = queue.enqueue('email', { to: 'b@example.com' }, { delayMs: Number.POSITIVE_INFINITY });
+  assert.ok(Number.isFinite(infJob.availableAt));
+});
+
+test('ADR-308: computeSparklineGeometry handles 150,000 points without RangeError', async () => {
+  const { computeSparklineGeometry } = await import('../../../src/valdevra/viewProComponents.ts');
+  const series = new Array<number>(150_000);
+  for (let i = 0; i < series.length; i++) {
+    series[i] = i === 123_456 ? 999 : i === 42 ? -250 : i % 100;
+  }
+  const geom = computeSparklineGeometry(series, 200, 50, 4);
+  assert.equal(geom.count, 150_000);
+  assert.equal(geom.min, -250);
+  assert.equal(geom.max, 999);
+  assert.equal(geom.latest, 149_999 % 100);
+  assert.ok(geom.points.length > 0);
+});
+
+test('ADR-348: testing matchObjectSubset built-in guards, safe it.each formatting, SnapshotStore/TestSuite guards, and core adapter guards', async () => {
+  // 1. matchObjectSubset must not falsely pass on Set, Map, Error, or TypedArray subsets
+  assert.throws(() => expect({ a: 1 }).toMatchObject(new Set(['missing']) as unknown as Record<string, unknown>));
+  assert.throws(() => expect({ a: 1 }).toMatchObject(new Map([['x', 1]]) as unknown as Record<string, unknown>));
+  assert.throws(() => expect({ a: 1 }).toMatchObject(new Error('boom') as unknown as Record<string, unknown>));
+  assert.throws(() => expect({ a: 1 }).toMatchObject(new Uint8Array([1, 2]) as unknown as Record<string, unknown>));
+  expect(new Set([1, 2, 3])).toMatchObject(new Set([1, 3]) as unknown as Record<string, unknown>);
+  assert.throws(() => expect(new Set([1, 2])).toMatchObject(new Set([1, 4]) as unknown as Record<string, unknown>));
+  expect(new Map([['user', { id: 1, role: 'admin' }], ['extra', { ok: true }]])).toMatchObject(
+    new Map([['user', { id: 1 }]]) as unknown as Record<string, unknown>
+  );
+  assert.throws(() =>
+    expect(new Map([['user', { id: 1 }]])).toMatchObject(
+      new Map([['user', { id: 2 }]]) as unknown as Record<string, unknown>
+    )
+  );
+  expect(new Error('exact')).toMatchObject(new Error('exact') as unknown as Record<string, unknown>);
+  assert.throws(() => expect(new Error('one')).toMatchObject(new Error('two') as unknown as Record<string, unknown>));
+
+  // 2. SnapshotStore guards invalid options and non-string/empty names
+  const snaps = createSnapshotStore(null as unknown as Record<string, unknown>);
+  assert.throws(() => snaps.match(123 as unknown as string, { ok: true }), /Snapshot name/i);
+  assert.throws(() => snaps.set('   ', 'val'), /Snapshot name/i);
+  assert.equal(snaps.match('valid', { ok: true }).created, true);
+
+  // 3. createTestSuite guards null/array options, non-array tags/rows, and null-prototype rows in it.each
+  const suite = createTestSuite('adr-348', null as unknown as Record<string, unknown>);
+  const nullProto = Object.create(null) as Record<string, unknown>;
+  nullProto.label = 'alpha';
+  suite.it.each('bad-rows' as unknown as unknown[])('ignored %s', () => {});
+  suite.it.each([nullProto])('row %s $label', () => {}, { tags: 'not-array' as unknown as string[] });
+  const report = await suite.run(null as unknown as Record<string, unknown>);
+  assert.equal(report.passed, 1);
+  assert.equal(report.failed, 0);
+
+  // 4. adapters.ts guards adaptLogger, adaptSchema, createMemoryCacheAdapter, adaptRedisLikeCache
+  assert.throws(() => adaptLogger(null as unknown as Parameters<typeof adaptLogger>[0]), TypeError);
+  assert.throws(() => adaptSchema(null as unknown as Parameters<typeof adaptSchema>[0]), TypeError);
+  assert.throws(() => adaptSchema({} as unknown as Parameters<typeof adaptSchema>[0]), TypeError);
+  const badStd = adaptSchema({
+    '~standard': { version: 1, vendor: 'bad', validate: () => null as unknown as { value: unknown } },
+  });
+  assert.equal((await badStd.safeParseAsync('x')).success, false);
+  const badZod = adaptSchema({ safeParse: () => null as unknown as { success: true; data: unknown } });
+  assert.equal((await badZod.safeParseAsync('x')).success, false);
+
+  const mem = createMemoryCacheAdapter();
+  assert.deepEqual(await mem.mget!('bad' as unknown as string[]), []);
+  await mem.mset!('bad' as unknown as Array<{ key: string; value: unknown }>);
+  assert.equal(await mem.delByPrefix!(123 as unknown as string), 0);
+
+  const redis = adaptRedisLikeCache({
+    get: async () => null,
+    set: async () => 'OK',
+    del: async () => 0,
+    keys: async () => 'not-array' as unknown as string[],
+  });
+  assert.deepEqual(await redis.keys!('*'), []);
+  assert.deepEqual(await redis.mget!('bad' as unknown as string[]), []);
+  await redis.mset!('bad' as unknown as Array<{ key: string; value: unknown }>);
+});
 

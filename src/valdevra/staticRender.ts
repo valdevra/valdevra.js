@@ -1,5 +1,6 @@
 import { computeWeakEtag, matchesIfNoneMatch } from './edgeHttp.ts';
-import { CONTROL_CHAR_RE, HTTP_HIER_RE, UNSAFE_KEYS as UNSAFE_STATIC_KEYS } from './htmlInternals.ts';
+import { CONTROL_CHAR_GLOBAL_RE, CONTROL_CHAR_RE, HTTP_HIER_RE, UNSAFE_KEYS as UNSAFE_STATIC_KEYS } from './htmlInternals.ts';
+import { fnv1aHex as fnvHashHex, own, parseCacheControlDirectives, setSafeOwn as setSafeStaticRecord, toSafeIso, utf8 } from './runtimeInternals.ts';
 import { escapeHtml, renderSsrDocument } from './ssr.ts';
 import { renderViewToString, type ViewChild } from './view.ts';
 
@@ -117,30 +118,16 @@ export function defineStaticRoute<TData = any>(
 }
 
 const MAX_STATIC_DATE_MS = 8_640_000_000_000_000;
-const CACHE_BYPASS_DIRECTIVE_RE = /(?:^|,)\s*(?:no-cache|no-store)\s*(?:=|,|$)/i;
 
 function normalizeStaticTag(raw: unknown): string {
-  // eslint-disable-next-line no-control-regex
-  return String(raw).replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  return typeof raw === 'string' ? raw.replace(CONTROL_CHAR_GLOBAL_RE, '').trim() : '';
 }
 
 function isValidStaticTimestamp(ms: number): boolean {
   return Number.isFinite(ms) && Math.abs(ms) <= MAX_STATIC_DATE_MS;
 }
 
-function setSafeStaticRecord(
-  target: Record<string, string>,
-  key: string,
-  value: string
-): void {
-  if (!key || UNSAFE_STATIC_KEYS.has(key)) return;
-  Object.defineProperty(target, key, {
-    value,
-    writable: true,
-    enumerable: true,
-    configurable: true,
-  });
-}
+
 
 function withSafeStaticParam(
   params: Record<string, string>,
@@ -183,23 +170,21 @@ function normalizeRoutePath(rawUrl: string): { pathname: string; query: Record<s
       const rawKey = eqIdx >= 0 ? pair.slice(0, eqIdx) : pair;
       const rawVal = eqIdx >= 0 ? pair.slice(eqIdx + 1) : '';
       try {
-        setSafeStaticRecord(query, decodeURIComponent(rawKey), decodeURIComponent(rawVal));
+        const key = decodeURIComponent(rawKey);
+        const val = decodeURIComponent(rawVal);
+        if (CONTROL_CHAR_RE.test(key) || CONTROL_CHAR_RE.test(val)) continue;
+        setSafeStaticRecord(query, key, val);
       } catch {
-        setSafeStaticRecord(query, rawKey, rawVal);
+        if (!CONTROL_CHAR_RE.test(rawKey) && !CONTROL_CHAR_RE.test(rawVal)) {
+          setSafeStaticRecord(query, rawKey, rawVal);
+        }
       }
     }
   }
   return { pathname, query };
 }
 
-function fnvHashHex(input: string): string {
-  let hash = 2166136261;
-  for (let i = 0; i < input.length; i++) {
-    hash ^= input.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0).toString(16).padStart(8, '0');
-}
+
 
 function materializePattern(pattern: string, params: Record<string, string | undefined>): string {
   const cleanPattern = stripGroups(pattern);
@@ -210,7 +195,7 @@ function materializePattern(pattern: string, params: Record<string, string | und
   for (const part of parts) {
     if (part.startsWith('*')) {
       const key = part.slice(1) || 'wildcard';
-      const val = Object.prototype.hasOwnProperty.call(params, key) ? params[key] : undefined;
+      const val = own.call(params, key) ? params[key] : undefined;
       if (val) {
         resolved.push(
           ...val
@@ -224,7 +209,7 @@ function materializePattern(pattern: string, params: Record<string, string | und
     }
     if (part.startsWith(':') && part.endsWith('?') && part.length > 2) {
       const key = part.slice(1, -1);
-      const val = Object.prototype.hasOwnProperty.call(params, key) ? params[key] : undefined;
+      const val = own.call(params, key) ? params[key] : undefined;
       if (val !== undefined && val !== '') {
         resolved.push(encodeURIComponent(val));
       }
@@ -232,7 +217,7 @@ function materializePattern(pattern: string, params: Record<string, string | und
     }
     if (part.startsWith(':')) {
       const key = part.slice(1);
-      const val = Object.prototype.hasOwnProperty.call(params, key) ? params[key] : undefined;
+      const val = own.call(params, key) ? params[key] : undefined;
       if (val === undefined) {
         throw new Error(`Missing static path parameter "${key}" for pattern "${pattern}"`);
       }
@@ -268,7 +253,9 @@ function matchStaticRoutePattern(
       const tail: string[] = [];
       for (let i = uIdx; i < uSegs.length; i++) {
         try {
-          tail.push(decodeURIComponent(uSegs[i]));
+          const decoded = decodeURIComponent(uSegs[i]);
+          if (CONTROL_CHAR_RE.test(decoded)) return null;
+          tail.push(decoded);
         } catch {
           return null;
         }
@@ -284,6 +271,7 @@ function matchStaticRoutePattern(
       if (uIdx < uSegs.length) {
         try {
           const val = decodeURIComponent(uSegs[uIdx]);
+          if (CONTROL_CHAR_RE.test(val)) return null;
           const consumed = walk(pIdx + 1, uIdx + 1, withSafeStaticParam(params, name, val), score + 10);
           if (consumed) return consumed;
         } catch {
@@ -298,6 +286,7 @@ function matchStaticRoutePattern(
     if (seg.startsWith(':')) {
       try {
         const val = decodeURIComponent(uSegs[uIdx]);
+        if (CONTROL_CHAR_RE.test(val)) return null;
         return walk(pIdx + 1, uIdx + 1, withSafeStaticParam(params, seg.slice(1), val), score + 25);
       } catch {
         return null;
@@ -365,11 +354,12 @@ async function renderStaticArtifact(
     state: { mode, routePath, params, data },
   });
 
-  const rawTags = Array.isArray(route.tags)
+  const computedTags = Array.isArray(route.tags)
     ? route.tags
     : typeof route.tags === 'function'
     ? route.tags(data, params)
     : [];
+  const rawTags = Array.isArray(computedTags) ? computedTags : [];
   const resolvedTags = Array.from(
     new Set(rawTags.map((t) => normalizeStaticTag(t)).filter(Boolean))
   );
@@ -399,7 +389,7 @@ async function renderStaticArtifact(
     jsonData,
     etag,
     contentHash,
-    byteSize: new TextEncoder().encode(html).byteLength,
+    byteSize: utf8.encode(html).byteLength,
     tags: resolvedTags,
     revalidateSeconds,
     staleWhileRevalidateSeconds,
@@ -414,6 +404,9 @@ export async function buildStaticSite(options: {
   nowMs?: number;
   now?: () => number;
 }): Promise<StaticSiteBuildResult> {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError('buildStaticSite options must be an object');
+  }
   const start = performance.now();
   const artifacts: StaticPageArtifact[] = [];
   const artifactsByPath = new Map<string, StaticPageArtifact>();
@@ -421,8 +414,12 @@ export async function buildStaticSite(options: {
   const rawBaseNow = options.now ? options.now() : options.nowMs;
   const baseNow =
     rawBaseNow !== undefined && isValidStaticTimestamp(rawBaseNow) ? rawBaseNow : Date.now();
+  const safeRoutes = Array.isArray(options.routes) ? options.routes : [];
 
-  for (const route of options.routes) {
+  for (const route of safeRoutes) {
+    if (!route || typeof route !== 'object' || Array.isArray(route) || typeof route.path !== 'string') {
+      continue;
+    }
     const mode: StaticRenderMode = route.mode ?? (route.revalidateSeconds !== undefined ? 'isr' : 'ssg');
     if (mode === 'ssr') continue;
 
@@ -432,11 +429,13 @@ export async function buildStaticSite(options: {
       : hasDynamicSegments(cleanPattern)
       ? []
       : [{}];
+    const safeParamSets = Array.isArray(rawParamSets) ? rawParamSets : [];
 
-    for (const rawParams of rawParamSets) {
+    for (const rawParams of safeParamSets) {
+      if (!rawParams || typeof rawParams !== 'object' || Array.isArray(rawParams)) continue;
       const params: Record<string, string> = {};
       for (const [k, v] of Object.entries(rawParams)) {
-        if (v !== undefined) setSafeStaticRecord(params, k, v);
+        if (typeof v === 'string') setSafeStaticRecord(params, k, v);
       }
       const routePath = materializePattern(cleanPattern, params);
       const artifact = await renderStaticArtifact(route, routePath, params, {}, 0, baseNow);
@@ -464,7 +463,7 @@ export async function buildStaticSite(options: {
     artifactsByPath,
     manifest: {
       version: '1.0',
-      generatedAt: new Date(baseNow).toISOString(),
+      generatedAt: toSafeIso(baseNow) ?? new Date().toISOString(),
       totalPages: artifacts.length,
       totalBytes,
       buildDurationMs: durationMs,
@@ -484,6 +483,12 @@ export interface CreateIsrEngineOptions {
 }
 
 export function createIsrEngine(options: CreateIsrEngineOptions) {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError('createIsrEngine options must be an object');
+  }
+  const safeRoutes = Array.isArray(options.routes)
+    ? options.routes.filter((r) => r && typeof r === 'object' && !Array.isArray(r) && typeof r.path === 'string')
+    : [];
   const getNow = () => {
     const raw = options.now ? options.now() : Date.now();
     return isValidStaticTimestamp(raw) ? raw : Date.now();
@@ -534,9 +539,11 @@ export function createIsrEngine(options: CreateIsrEngineOptions) {
     totalMemoryBytes += artifact.byteSize;
   }
 
-  if (options.initialArtifacts) {
+  if (Array.isArray(options.initialArtifacts)) {
     for (const item of options.initialArtifacts) {
-      storeCachedPage(item.routePath, item);
+      if (item && typeof item === 'object' && !Array.isArray(item) && typeof item.routePath === 'string') {
+        storeCachedPage(item.routePath, item);
+      }
     }
   }
 
@@ -552,7 +559,7 @@ export function createIsrEngine(options: CreateIsrEngineOptions) {
     params: Record<string, string>;
   } | null {
     let best: { route: StaticRouteDefinition<any>; params: Record<string, string>; score: number } | null = null;
-    for (const candidate of options.routes) {
+    for (const candidate of safeRoutes) {
       const matched = matchStaticRoutePattern(candidate.path, pathname);
       if (matched && (!best || matched.score > best.score)) {
         best = { route: candidate, params: matched.params, score: matched.score };
@@ -606,9 +613,12 @@ export function createIsrEngine(options: CreateIsrEngineOptions) {
     reqOptions: { method?: string; headers?: Record<string, string>; nowMs?: number } = {}
   ): Promise<IsrResolveResult> {
     const isWebReq = typeof requestOrPath !== 'string';
-    const rawUrl = isWebReq ? requestOrPath.url : requestOrPath;
+    const rawUrl = isWebReq ? requestOrPath?.url : requestOrPath;
     let urlObj: URL;
     try {
+      if (typeof rawUrl !== 'string') {
+        throw new TypeError('Request URL must be a string');
+      }
       const trimmedUrl = rawUrl.trim();
       if (
         !trimmedUrl ||
@@ -652,16 +662,24 @@ export function createIsrEngine(options: CreateIsrEngineOptions) {
     }
     const { pathname, query } = normalizeRoutePath(`${urlObj.pathname}${urlObj.search}`);
 
-    const method = (reqOptions.method ?? (isWebReq ? requestOrPath.method : 'GET')).toUpperCase();
+    const safeReqOptions =
+      reqOptions && typeof reqOptions === 'object' && !Array.isArray(reqOptions) ? reqOptions : {};
+    const method = (
+      typeof safeReqOptions.method === 'string'
+        ? safeReqOptions.method
+        : isWebReq
+        ? requestOrPath.method
+        : 'GET'
+    ).toUpperCase();
     const hdrs: Record<string, string> = {};
     if (isWebReq) {
       requestOrPath.headers.forEach((v, k) => {
         setSafeStaticRecord(hdrs, k.toLowerCase(), v);
       });
     }
-    if (reqOptions.headers) {
-      for (const [k, v] of Object.entries(reqOptions.headers)) {
-        setSafeStaticRecord(hdrs, k.toLowerCase(), v);
+    if (safeReqOptions.headers && typeof safeReqOptions.headers === 'object' && !Array.isArray(safeReqOptions.headers)) {
+      for (const [k, v] of Object.entries(safeReqOptions.headers)) {
+        if (typeof v === 'string') setSafeStaticRecord(hdrs, k.toLowerCase(), v);
       }
     }
 
@@ -691,11 +709,15 @@ export function createIsrEngine(options: CreateIsrEngineOptions) {
       matched.route.mode ?? (matched.route.revalidateSeconds !== undefined ? 'isr' : 'ssg');
     const isPrivateReq =
       !options.allowAuthorizedCache && Boolean(hdrs['authorization'] || hdrs['cookie']);
+    const reqCacheControl = hdrs['cache-control'];
+    const reqCcHasCtrl = Boolean(reqCacheControl && CONTROL_CHAR_RE.test(reqCacheControl));
+    const reqCcDirectives = reqCcHasCtrl ? null : parseCacheControlDirectives(reqCacheControl);
     const bypassCache =
       mode === 'ssr' ||
       (method !== 'GET' && method !== 'HEAD') ||
       isPrivateReq ||
-      CACHE_BYPASS_DIRECTIVE_RE.test(hdrs['cache-control'] ?? '');
+      reqCcHasCtrl ||
+      Boolean(reqCcDirectives && (reqCcDirectives.has('no-cache') || reqCcDirectives.has('no-store')));
 
     if (bypassCache) {
       bypasses += 1;
@@ -706,7 +728,7 @@ export function createIsrEngine(options: CreateIsrEngineOptions) {
         path: pathname,
         html: fresh.html,
         etag: fresh.etag,
-        tags: fresh.tags,
+        tags: [...fresh.tags],
         ageSeconds: 0,
         generatedAt: fresh.generatedAt,
         generationCount: fresh.generationCount,
@@ -723,8 +745,8 @@ export function createIsrEngine(options: CreateIsrEngineOptions) {
     }
 
     const nowMs =
-      reqOptions.nowMs !== undefined && isValidStaticTimestamp(reqOptions.nowMs)
-        ? reqOptions.nowMs
+      safeReqOptions.nowMs !== undefined && isValidStaticTimestamp(safeReqOptions.nowMs)
+        ? safeReqOptions.nowMs
         : getNow();
     const existing = cache.get(pathname);
 
@@ -756,7 +778,7 @@ export function createIsrEngine(options: CreateIsrEngineOptions) {
             path: pathname,
             html: '',
             etag: existing.etag,
-            tags: existing.tags,
+            tags: [...existing.tags],
             ageSeconds: Number(ageSeconds.toFixed(2)),
             generatedAt: existing.generatedAt,
             generationCount: existing.generationCount,
@@ -770,7 +792,7 @@ export function createIsrEngine(options: CreateIsrEngineOptions) {
           path: pathname,
           html: existing.html,
           etag: existing.etag,
-          tags: existing.tags,
+          tags: [...existing.tags],
           ageSeconds: Number(ageSeconds.toFixed(2)),
           generatedAt: existing.generatedAt,
           generationCount: existing.generationCount,
@@ -795,7 +817,7 @@ export function createIsrEngine(options: CreateIsrEngineOptions) {
           path: pathname,
           html: existing.html,
           etag: existing.etag,
-          tags: existing.tags,
+          tags: [...existing.tags],
           ageSeconds: Number(ageSeconds.toFixed(2)),
           generatedAt: existing.generatedAt,
           generationCount: existing.generationCount,
@@ -870,7 +892,7 @@ export function createIsrEngine(options: CreateIsrEngineOptions) {
         path: pathname,
         html: '',
         etag: regenerated.etag,
-        tags: regenerated.tags,
+        tags: [...regenerated.tags],
         ageSeconds: 0,
         generatedAt: regenerated.generatedAt,
         generationCount: regenerated.generationCount,
@@ -885,7 +907,7 @@ export function createIsrEngine(options: CreateIsrEngineOptions) {
       path: pathname,
       html: regenerated.html,
       etag: regenerated.etag,
-      tags: regenerated.tags,
+      tags: [...regenerated.tags],
       ageSeconds: 0,
       generatedAt: regenerated.generatedAt,
       generationCount: regenerated.generationCount,
@@ -903,6 +925,9 @@ export function createIsrEngine(options: CreateIsrEngineOptions) {
     rawPath: string,
     opts: { immediate?: boolean } = {}
   ): Promise<{ invalidated: boolean; rebuilt: boolean; path: string }> {
+    if (typeof rawPath !== 'string') {
+      return { invalidated: false, rebuilt: false, path: '/' };
+    }
     const { pathname } = normalizeRoutePath(rawPath);
     const existed = cache.get(pathname);
     deleteCachedPage(pathname);
@@ -926,7 +951,7 @@ export function createIsrEngine(options: CreateIsrEngineOptions) {
     const normalizedTag = normalizeStaticTag(tag);
     const targetPaths: Array<{ path: string; prevCount: number }> = [];
     for (const [p, entry] of cache.entries()) {
-      if (normalizedTag && entry.tags.includes(normalizedTag)) {
+      if (normalizedTag && Array.isArray(entry.tags) && entry.tags.includes(normalizedTag)) {
         targetPaths.push({ path: p, prevCount: entry.generationCount });
       }
     }
@@ -976,8 +1001,9 @@ export function createIsrEngine(options: CreateIsrEngineOptions) {
   }
 
   function toFetchResponse(res: IsrResolveResult, options: { method?: string } = {}): Response {
+    const safeOptions = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
     const headers = { ...res.headers };
-    const isHead = options.method?.toUpperCase() === 'HEAD';
+    const isHead = typeof safeOptions.method === 'string' && safeOptions.method.toUpperCase() === 'HEAD';
     if (res.status === 101 || res.status === 204 || res.status === 205 || res.status === 304 || isHead) {
       delete headers['content-length'];
       delete headers['transfer-encoding'];
@@ -1003,10 +1029,9 @@ export function createIsrEngine(options: CreateIsrEngineOptions) {
       path: entry.routePath,
       mode: entry.mode,
       etag: entry.etag,
-      tags: entry.tags,
-      generatedAt: isValidStaticTimestamp(entry.generatedAt)
-        ? new Date(entry.generatedAt).toISOString()
-        : new Date(isValidStaticTimestamp(nowMs) ? nowMs : Date.now()).toISOString(),
+      tags: Array.isArray(entry.tags) ? [...entry.tags] : [],
+      generatedAt:
+        toSafeIso(entry.generatedAt) ?? toSafeIso(nowMs) ?? new Date().toISOString(),
       generationCount: entry.generationCount,
       ageSeconds: Number(Math.max(0, (nowMs - entry.generatedAt) / 1000).toFixed(2)),
       revalidateSeconds: entry.revalidateSeconds,

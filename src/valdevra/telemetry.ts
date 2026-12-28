@@ -1,34 +1,22 @@
-import { UNSAFE_KEYS as UNSAFE_TELEMETRY_KEYS } from './htmlInternals.ts';
 import {
+  CONTROL_CHAR_RE,
+  UNSAFE_KEYS as UNSAFE_TELEMETRY_KEYS,
+} from './htmlInternals.ts';
+import {
+  randomHex,
   readHeaderCI,
   sanitizeFiniteInt,
   sanitizeSafeTimeoutMs,
+  sanitizeShallowRecord,
   setOwn,
 } from './runtimeInternals.ts';
 import type { NamedMiddleware } from './middleware.ts';
 import { ValdevraValidationError } from './validator.ts';
 
-function sanitizeAttributes(
+const sanitizeAttributes = (
   attrs?: Record<string, TraceAttributeValue>
-): Record<string, TraceAttributeValue> {
-  const out: Record<string, TraceAttributeValue> = {};
-  if (!attrs) return out;
-  for (const [k, v] of Object.entries(attrs)) {
-    if (UNSAFE_TELEMETRY_KEYS.has(k)) continue;
-    setOwn(out, k, v);
-  }
-  return out;
-}
-
-function randomHex(byteLength: number): string {
-  const bytes = new Uint8Array(byteLength);
-  globalThis.crypto.getRandomValues(bytes);
-  let out = '';
-  for (let i = 0; i < bytes.length; i++) {
-    out += bytes[i].toString(16).padStart(2, '0');
-  }
-  return out;
-}
+): Record<string, TraceAttributeValue> =>
+  sanitizeShallowRecord(attrs) as Record<string, TraceAttributeValue>;
 
 function toUnixNanoString(epochMs: number): string {
   const safeMs = Number.isFinite(epochMs) ? epochMs : Date.now();
@@ -48,7 +36,7 @@ export interface ParsedTraceparentDetailed {
 export function parseTraceparentDetailed(
   header: string | null | undefined
 ): ParsedTraceparentDetailed | null {
-  if (!header) return null;
+  if (!header || CONTROL_CHAR_RE.test(header)) return null;
   const parts = header.trim().split('-');
   if (parts.length !== 4) return null;
   const [version, traceId, parentSpanId, traceFlags] = parts;
@@ -108,6 +96,7 @@ export function parseTracestate(
   const out: TracestateEntry[] = [];
   const seen = new Set<string>();
   for (const rawItem of header.split(',')) {
+    if (CONTROL_CHAR_RE.test(rawItem)) continue;
     const item = rawItem.trim();
     if (!item) continue;
     const eqIdx = item.indexOf('=');
@@ -115,8 +104,7 @@ export function parseTracestate(
     const key = item.slice(0, eqIdx).trim();
     const value = item.slice(eqIdx + 1).trim();
     if (!/^[a-z0-9_*/-]{1,256}(@[a-z0-9_*/-]{1,14})?$/.test(key)) continue;
-    if (/[\x00-\x1f\x7f,=]/.test(value)) continue;
-    if (seen.has(key)) continue;
+    if (/[,=]/.test(value) || seen.has(key)) continue;
     seen.add(key);
     out.push({ key, value });
     if (out.length >= 32) break;
@@ -130,18 +118,23 @@ export function formatTracestate(
   const list: TracestateEntry[] = Array.isArray(entries)
     ? entries
     : Object.entries(entries).map(([key, value]) => ({ key, value }));
-  return list
-    .map((entry) => ({ key: entry.key.trim(), value: entry.value.trim() }))
-    .filter(
-      (entry) =>
-        entry.key.length > 0 &&
-        entry.value.length > 0 &&
-        !/[\x00-\x1f\x7f,=]/.test(entry.key) &&
-        !/[\x00-\x1f\x7f,=]/.test(entry.value)
-    )
-    .slice(0, 32)
-    .map((entry) => `${entry.key}=${entry.value}`)
-    .join(',');
+  const out: string[] = [];
+  for (const { key: rawKey, value: rawValue } of list) {
+    if (
+      typeof rawKey !== 'string' ||
+      typeof rawValue !== 'string' ||
+      CONTROL_CHAR_RE.test(rawKey) ||
+      CONTROL_CHAR_RE.test(rawValue)
+    ) {
+      continue;
+    }
+    const key = rawKey.trim();
+    const value = rawValue.trim();
+    if (!key || !value || /[,=]/.test(key) || /[,=]/.test(value)) continue;
+    out.push(`${key}=${value}`);
+    if (out.length >= 32) break;
+  }
+  return out.join(',');
 }
 
 export type TraceAttributeValue = string | number | boolean;
@@ -1124,14 +1117,15 @@ export function tracingMiddleware(
         return;
       }
 
+      const method = ctx.req.method.toUpperCase();
       const incoming = readHeaderCI(ctx.req.headers, 'traceparent');
       const incomingState = readHeaderCI(ctx.req.headers, 'tracestate');
       const trace = tracer.startTrace(
-        `${ctx.req.method} ${ctx.req.path}`,
+        `${method} ${ctx.req.path}`,
         incoming,
         incomingState
       );
-      trace.setAttribute('http.method', ctx.req.method);
+      trace.setAttribute('http.method', method);
       trace.setAttribute('http.route', ctx.req.path);
       ctx.state.trace = trace;
       ctx.state.traceId = trace.traceId;
@@ -1163,7 +1157,7 @@ export function tracingMiddleware(
         trace.end(failed ? 'error' : 'ok', errMsg);
         metrics?.increment(`http.requests`);
         metrics?.increment(`http.status.${Math.floor(effectiveStatus / 100)}xx`);
-        metrics?.observeLatency(`${ctx.req.method} ${ctx.req.path}`, elapsed);
+        metrics?.observeLatency(`${method} ${ctx.req.path}`, elapsed);
       }
     },
   };

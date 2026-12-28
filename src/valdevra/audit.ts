@@ -1,4 +1,5 @@
 import { getValdevraDefaultBundleReport } from './analyzer.ts';
+import { own } from './runtimeInternals.ts';
 import { buildZipArchive, defineConfig, generateProjectFiles } from './config.ts';
 import { createContainer, createToken, ValdevraDIError } from './di.ts';
 import {
@@ -826,7 +827,11 @@ export async function runUniversalCoreAudit(runtime: 'browser' | 'node'): Promis
           }
           streamedHtml += decoder.decode();
         } finally {
-          await reader.cancel().catch(() => undefined);
+          try {
+            await reader.cancel().catch(() => undefined);
+          } finally {
+            reader.releaseLock?.();
+          }
         }
         if (!streamedHtml.includes('<em>Ok</em>') || streamedHtml.includes('onerror')) {
           throw new Error('renderViewToStream sanitizedHtml parity check failed');
@@ -967,7 +972,7 @@ export async function runUniversalCoreAudit(runtime: 'browser' | 'node'): Promis
           throw new Error('Allowlist HTML/URL sanitizer failed entity or mXSS defense');
         }
         const safeObj = safeJsonParse<{ ok: number }>('{"__proto__":{"polluted":true},"ok":1}');
-        if (Object.prototype.hasOwnProperty.call(safeObj, '__proto__') || safeObj.ok !== 1) {
+        if (own.call(safeObj, '__proto__') || safeObj.ok !== 1) {
           throw new Error('safeJsonParse failed prototype pollution guard');
         }
         const secHdrs = buildSecurityHeaders({ crossOriginOpenerPolicy: 'same-origin' });

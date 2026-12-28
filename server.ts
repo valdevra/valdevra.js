@@ -130,7 +130,9 @@ import {
   type IntegrationEnvironment,
 } from './src/valdevra/integrations.ts';
 import { createAnalyticsDashboardService } from './src/valdevra/analytics/index.ts';
-import { CONTROL_CHAR_RE, hasHttpUserinfo } from './src/valdevra/htmlInternals.ts';
+import { parseGraphqlDocument } from './src/valdevra/graphql.ts';
+import { CONTROL_CHAR_RE, hasHttpUserinfo, UNSAFE_KEYS } from './src/valdevra/htmlInternals.ts';
+import { setOwn } from './src/valdevra/runtimeInternals.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const env = defineEnv({
@@ -146,11 +148,47 @@ const logger = createLogger({ service: 'valdevra-pro-server', minLevel: 'info' }
 
 function resolveSafeOrigin(req: express.Request, fallbackPort: number): string {
   const rawHost = (req.get('host') ?? '').trim();
-  const safeHost = /^(?:[a-zA-Z0-9.-]+|\[[0-9a-fA-F:]+\])(?::\d{1,5})?$/.test(rawHost)
-    ? rawHost
-    : `localhost:${fallbackPort}`;
+  const hostMatch = /^((?:[a-zA-Z0-9.-]+|\[[0-9a-fA-F:]+\]))(?::(\d{1,5}))?$/.exec(rawHost);
+  const rawPort = hostMatch?.[2];
+  const portNum = rawPort !== undefined ? Number(rawPort) : undefined;
+  const isPortValid =
+    portNum === undefined || (portNum >= 1 && portNum <= 65535 && !rawPort!.startsWith('0'));
+  const safeHost = hostMatch && isPortValid ? rawHost : `localhost:${fallbackPort}`;
   const protocol = req.protocol === 'https' ? 'https' : 'http';
   return `${protocol}://${safeHost}`;
+}
+
+function formatErrorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'string') return err;
+  if (typeof err === 'symbol') return err.toString();
+  try {
+    return String(err);
+  } catch {
+    return 'Unknown error';
+  }
+}
+
+function sanitizeIncomingHeaders(rawHeaders: http.IncomingHttpHeaders): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const [k, val] of Object.entries(rawHeaders)) {
+    const lower = k.toLowerCase();
+    if (UNSAFE_KEYS.has(lower) || CONTROL_CHAR_RE.test(k)) continue;
+    const joined = typeof val === 'string' ? val : Array.isArray(val) ? val.join(', ') : '';
+    if (!joined || CONTROL_CHAR_RE.test(joined)) continue;
+    setOwn(headers, lower, joined);
+  }
+  return headers;
+}
+
+function sanitizeRequestPathForLog(rawUrl: unknown, maxLen = 256): string {
+  if (typeof rawUrl !== 'string') return '/';
+  return rawUrl.replace(/[\x00-\x1f\x7f]/g, '').slice(0, maxLen) || '/';
+}
+
+function sanitizeTraceLabel(method: string, originalUrl: unknown): string {
+  const safeMethod = method.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 16) || 'REQUEST';
+  return `${safeMethod} ${sanitizeRequestPathForLog(originalUrl)}`;
 }
 
 function isValidHttpUrl(raw: string): boolean {
@@ -198,6 +236,11 @@ function hasControlCharsInStringFields(
 function hasControlCharsInRecordKeys(value: unknown): boolean {
   if (!isPlainRecord(value)) return false;
   return Object.keys(value).some((key) => CONTROL_CHAR_RE.test(key));
+}
+
+function hasControlCharsInRecordValues(value: unknown): boolean {
+  if (!isPlainRecord(value)) return false;
+  return Object.values(value).some((val) => typeof val === 'string' && CONTROL_CHAR_RE.test(val));
 }
 
 function asyncRoute(
@@ -1065,7 +1108,7 @@ async function startServer() {
   app.use('/api/valdevra', (req, res, next) => {
     container.resolve(TelemetryToken).incrementRequests();
     const trace = serverTracer.startTrace(
-      `${req.method} ${req.originalUrl}`,
+      sanitizeTraceLabel(req.method, req.originalUrl),
       typeof req.headers['traceparent'] === 'string' ? req.headers['traceparent'] : null
     );
     const reqStart = performance.now();
@@ -1076,7 +1119,7 @@ async function startServer() {
     const rawReqId = req.headers['x-request-id'];
     const rawReqIdStr = Array.isArray(rawReqId) ? rawReqId[0] : rawReqId;
     if (typeof rawReqIdStr === 'string') {
-      const safeReqId = rawReqIdStr.replace(/[\r\n\0]/g, '').slice(0, 128);
+      const safeReqId = rawReqIdStr.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 128);
       if (safeReqId) {
         res.setHeader('x-request-id', safeReqId);
       }
@@ -1178,11 +1221,7 @@ async function startServer() {
     const sub = await realtimeHub.createSseSubscription(roomName, {
       signal: ac.signal,
       heartbeatMs: 15_000,
-      headers: Object.fromEntries(
-        Object.entries(req.headers).flatMap(([k, val]) =>
-          typeof val === 'string' ? [[k, val]] : []
-        )
-      ),
+      headers: sanitizeIncomingHeaders(req.headers),
       url: req.originalUrl,
     });
     if (!sub.ok) {
@@ -1378,6 +1417,11 @@ async function startServer() {
       res.status(400).json({ errors: [{ message: 'Missing GraphQL query parameter' }] });
       return;
     }
+    const rawOpName = req.query.operationName;
+    if (rawOpName !== undefined && (typeof rawOpName !== 'string' || CONTROL_CHAR_RE.test(rawOpName))) {
+      res.status(400).json({ errors: [{ message: 'Invalid GraphQL operationName parameter' }] });
+      return;
+    }
     let variables: Record<string, unknown> | undefined;
     if (typeof req.query.variables === 'string' && req.query.variables.trim()) {
       try {
@@ -1401,13 +1445,41 @@ async function startServer() {
         return;
       }
     }
-    const opName = typeof req.query.operationName === 'string' ? req.query.operationName : undefined;
+    const opName = typeof rawOpName === 'string' ? rawOpName : undefined;
+    try {
+      const parsedDoc = parseGraphqlDocument(query);
+      const targetOp = opName
+        ? parsedDoc.operations.find((op) => op.name === opName)
+        : parsedDoc.operations.length === 1
+          ? parsedDoc.operations[0]
+          : undefined;
+      if (targetOp?.operation === 'mutation') {
+        res.setHeader('allow', 'POST');
+        res.setHeader('cache-control', 'no-store');
+        res.status(405).json({
+          errors: [
+            {
+              message: 'GraphQL mutations are not allowed over HTTP GET',
+              extensions: { code: 'METHOD_NOT_ALLOWED' },
+            },
+          ],
+        });
+        return;
+      }
+    } catch {
+      // Syntax errors handled consistently by executeGraphql below
+    }
     const out = await handleServerGraphql(query, variables, opName);
+    res.setHeader('cache-control', 'no-store');
     res.status(200).json(out);
   }));
 
   app.post('/api/graphql', asyncRoute(async (req, res) => {
-    const body = (isPlainRecord(req.body) ? req.body : {}) as {
+    if (!isPlainRecord(req.body)) {
+      res.status(400).json({ errors: [{ message: 'GraphQL JSON body must be an object' }] });
+      return;
+    }
+    const body = req.body as {
       query?: unknown;
       variables?: unknown;
       operationName?: unknown;
@@ -1415,6 +1487,14 @@ async function startServer() {
     const query = typeof body.query === 'string' ? body.query : '';
     if (!query.trim()) {
       res.status(400).json({ errors: [{ message: 'Missing GraphQL query string' }] });
+      return;
+    }
+    if (
+      body.operationName !== undefined &&
+      body.operationName !== null &&
+      (typeof body.operationName !== 'string' || CONTROL_CHAR_RE.test(body.operationName))
+    ) {
+      res.status(400).json({ errors: [{ message: 'Invalid GraphQL operationName' }] });
       return;
     }
     let variables: Record<string, unknown> | undefined;
@@ -1523,8 +1603,18 @@ async function startServer() {
 
   app.post('/api/valdevra/rsc/action', asyncRoute(async (req, res) => {
     const headerAction = req.get('x-valdevra-action');
+    if (typeof headerAction === 'string' && CONTROL_CHAR_RE.test(headerAction)) {
+      res.status(400).json({ ok: false, error: 'Invalid RSC action identifier' });
+      return;
+    }
+    const trimmedHeader = typeof headerAction === 'string' ? headerAction.trim() : '';
     const body = (isPlainRecord(req.body) ? req.body : {}) as { actionId?: string; args?: unknown };
-    const actionId = typeof headerAction === 'string' && headerAction ? headerAction : typeof body.actionId === 'string' ? body.actionId : '';
+    const bodyAction = typeof body.actionId === 'string' ? body.actionId : '';
+    if (bodyAction && CONTROL_CHAR_RE.test(bodyAction)) {
+      res.status(400).json({ ok: false, error: 'Invalid RSC action identifier' });
+      return;
+    }
+    const actionId = trimmedHeader || bodyAction.trim();
     if (!actionId || actionId.length > 128 || CONTROL_CHAR_RE.test(actionId)) {
       res.status(400).json({ ok: false, error: 'Invalid RSC action identifier' });
       return;
@@ -1939,18 +2029,22 @@ async function startServer() {
 
   app.post('/api/valdevra/compiler/compile', (req, res) => {
     const rawBody = req.body ?? {};
+    if (!isPlainRecord(rawBody)) {
+      res.status(400).json({ ok: false, error: 'Invalid compiler request or control characters detected' });
+      return;
+    }
     const hasBadModuleFile =
-      Array.isArray(rawBody?.modules) &&
+      Array.isArray(rawBody.modules) &&
       rawBody.modules.some(
         (m: unknown) => isPlainRecord(m) && typeof m.file === 'string' && CONTROL_CHAR_RE.test(m.file)
       );
     const hasBadAliasValue =
-      isPlainRecord(rawBody?.aliases) &&
+      isPlainRecord(rawBody.aliases) &&
       Object.values(rawBody.aliases).some((val) => typeof val === 'string' && CONTROL_CHAR_RE.test(val));
     if (
-      !isPlainRecord(rawBody) ||
       hasControlCharsInStringFields(rawBody, ['file', 'entry']) ||
       hasControlCharsInRecordKeys(rawBody.define) ||
+      hasControlCharsInRecordValues(rawBody.define) ||
       hasControlCharsInRecordKeys(rawBody.aliases) ||
       hasBadModuleFile ||
       hasBadAliasValue
@@ -2037,18 +2131,22 @@ async function startServer() {
 
   app.post('/api/valdevra/compiler/bundle', (req, res) => {
     const rawBody = req.body ?? {};
+    if (!isPlainRecord(rawBody)) {
+      res.status(400).json({ ok: false, error: 'Invalid bundle request or control characters detected' });
+      return;
+    }
     const hasBadModuleFile =
-      Array.isArray(rawBody?.modules) &&
+      Array.isArray(rawBody.modules) &&
       rawBody.modules.some(
         (m: unknown) => isPlainRecord(m) && typeof m.file === 'string' && CONTROL_CHAR_RE.test(m.file)
       );
     const hasBadAliasValue =
-      isPlainRecord(rawBody?.aliases) &&
+      isPlainRecord(rawBody.aliases) &&
       Object.values(rawBody.aliases).some((val) => typeof val === 'string' && CONTROL_CHAR_RE.test(val));
     if (
-      !isPlainRecord(rawBody) ||
       hasControlCharsInStringFields(rawBody, ['entry']) ||
       hasControlCharsInRecordKeys(rawBody.define) ||
+      hasControlCharsInRecordValues(rawBody.define) ||
       hasControlCharsInRecordKeys(rawBody.aliases) ||
       hasBadModuleFile ||
       hasBadAliasValue
@@ -2474,10 +2572,15 @@ async function startServer() {
   });
 
   app.post('/api/valdevra/a11y/audit', (req, res) => {
+    const rawBody = req.body ?? {};
+    if (!isPlainRecord(rawBody)) {
+      res.status(400).json({ ok: false, error: 'Invalid accessibility audit payload' });
+      return;
+    }
     const schema = v.object({
       html: v.string().min(1).max(200_000),
     });
-    const parsed = schema.safeParse(req.body ?? {});
+    const parsed = schema.safeParse(rawBody);
     if (!parsed.success) {
       res.status(400).json({ ok: false, error: 'Missing HTML payload for accessibility audit' });
       return;
@@ -2559,12 +2662,17 @@ async function startServer() {
   });
 
   app.post('/api/valdevra/security/sanitize', (req, res) => {
+    const rawBody = req.body ?? {};
+    if (!isPlainRecord(rawBody)) {
+      res.status(400).json({ ok: false, error: 'Invalid sanitize payload' });
+      return;
+    }
     const schema = v.object({
       html: v.string().max(50_000).default(''),
       url: v.string().max(2_048).default('https://valdevra.dev'),
       json: v.string().max(50_000).optional(),
     });
-    const parsed = schema.safeParse(req.body ?? {});
+    const parsed = schema.safeParse(rawBody);
     if (!parsed.success) {
       res.status(400).json({ ok: false, error: 'Invalid sanitize payload', issues: parsed.errors });
       return;
@@ -2804,6 +2912,11 @@ async function startServer() {
 
   app.get('/api/valdevra/integrations', (req, res) => {
     try {
+      if (req.query.environment !== undefined && typeof req.query.environment !== 'string') {
+        res.setHeader('cache-control', 'no-store');
+        res.status(400).json({ ok: false, error: 'Invalid environment parameter' });
+        return;
+      }
       const envParam = typeof req.query.environment === 'string' ? req.query.environment : 'development';
       const parsedEnv = IntegrationEnvSchema.safeParse(envParam);
       if (!parsedEnv.success) {
@@ -2811,7 +2924,10 @@ async function startServer() {
         res.status(400).json({ ok: false, error: 'Invalid environment parameter' });
         return;
       }
-      if (typeof req.query.projectId === 'string' && CONTROL_CHAR_RE.test(req.query.projectId)) {
+      if (
+        req.query.projectId !== undefined &&
+        (typeof req.query.projectId !== 'string' || CONTROL_CHAR_RE.test(req.query.projectId))
+      ) {
         res.setHeader('cache-control', 'no-store');
         res.status(400).json({ ok: false, error: 'Invalid projectId parameter' });
         return;
@@ -2822,8 +2938,8 @@ async function startServer() {
           : 'valdevra-studio';
 
       let categoryFilter: IntegrationCategory | undefined;
-      if (typeof req.query.category === 'string') {
-        if (CONTROL_CHAR_RE.test(req.query.category)) {
+      if (req.query.category !== undefined) {
+        if (typeof req.query.category !== 'string' || CONTROL_CHAR_RE.test(req.query.category)) {
           res.setHeader('cache-control', 'no-store');
           res.status(400).json({ ok: false, error: 'Invalid category parameter' });
           return;
@@ -2865,6 +2981,7 @@ async function startServer() {
       !isPlainRecord(rawBody) ||
       hasControlCharsInStringFields(rawBody, ['integrationId', 'projectId', 'permissions', 'endpoint']) ||
       hasControlCharsInRecordKeys(rawBody.credentials) ||
+      hasControlCharsInRecordValues(rawBody.credentials) ||
       hasControlCharsInRecordKeys(rawBody.options)
     ) {
       res.setHeader('cache-control', 'no-store');
@@ -2911,7 +3028,8 @@ async function startServer() {
     if (
       !isPlainRecord(rawBody) ||
       hasControlCharsInStringFields(rawBody, ['integrationId', 'projectId']) ||
-      hasControlCharsInRecordKeys(rawBody.credentials)
+      hasControlCharsInRecordKeys(rawBody.credentials) ||
+      hasControlCharsInRecordValues(rawBody.credentials)
     ) {
       res.setHeader('cache-control', 'no-store');
       res.status(400).json({ ok: false, error: 'Invalid credential rotation payload' });
@@ -3069,7 +3187,8 @@ async function startServer() {
         'authHeaderName',
         'allowedHosts',
       ]) ||
-      hasControlCharsInRecordKeys(rawBody.headers)
+      hasControlCharsInRecordKeys(rawBody.headers) ||
+      hasControlCharsInRecordValues(rawBody.headers)
     ) {
       res.setHeader('cache-control', 'no-store');
       res.status(400).json({ ok: false, error: 'Invalid external API proxy payload' });
@@ -3467,7 +3586,7 @@ async function startServer() {
     app.all('/api/*', (req, res) => {
       res.status(404).json({
         error: 'Not Found',
-        path: req.originalUrl,
+        path: sanitizeRequestPathForLog(req.originalUrl),
       });
     });
     app.get('*', (_req, res) => {
@@ -3498,7 +3617,8 @@ async function startServer() {
           : typeof errObj?.status === 'number'
           ? errObj.status
           : 500;
-      const status = rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
+      const status =
+        Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
 
       if (errType === 'entity.parse.failed' || (err instanceof SyntaxError && status === 400)) {
         res.status(400).json({ ok: false, error: 'Malformed JSON request body' });
@@ -3521,7 +3641,7 @@ async function startServer() {
       if (status >= 500) {
         logger.error('Unhandled Express server error', {
           status,
-          message: err instanceof Error ? err.message : String(err),
+          message: formatErrorMessage(err),
         });
       }
       res.status(status).json({ ok: false, error: message });
@@ -3533,10 +3653,7 @@ async function startServer() {
   // 5. Mount Real-Time WebSocket Server on same HTTP port 3000 via createRealtimeHub()
   const wss = new WebSocketServer({ server, path: '/ws/channels' });
   wss.on('connection', (sock, req) => {
-    const headers: Record<string, string> = {};
-    for (const [k, val] of Object.entries(req.headers)) {
-      if (typeof val === 'string') headers[k] = val;
-    }
+    const headers = sanitizeIncomingHeaders(req.headers);
     const conn = realtimeHub.attachConnection(sock, {
       headers,
       url: req.url,
@@ -3584,7 +3701,7 @@ async function startServer() {
 
 startServer().catch((err) => {
   logger.error('Fatal server startup error', {
-    message: err instanceof Error ? err.message : String(err),
+    message: formatErrorMessage(err),
   });
   process.exitCode = 1;
 });

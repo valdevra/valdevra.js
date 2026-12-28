@@ -1,12 +1,14 @@
 import type { CacheAdapter } from './adapters.ts';
 import { UNSAFE_KEYS as UNSAFE_STORE_KEYS } from './htmlInternals.ts';
 import {
+  fnv1a,
   own as hasOwn,
   sanitizeFiniteInt,
   sanitizeFiniteNumber,
   sanitizeSafeTimeoutMs as sanitizeSafeTimerDelay,
   sanitizeShallowRecord,
   setOwn,
+  setSafeOwn as safeDefineStoreProp,
   toSafeIso,
 } from './runtimeInternals.ts';
 import { signal, type Signal } from './signals.ts';
@@ -46,12 +48,11 @@ const addFinite = (a: number, b: number): number | null => {
 const safeClockMs = (v: unknown): number =>
   typeof v === 'number' && Number.isFinite(v) ? v : Date.now();
 
-function safeDefineStoreProp(target: Record<string, unknown>, key: string, value: unknown): void {
-  if (!UNSAFE_STORE_KEYS.has(key)) setOwn(target, key, value);
-}
+
 
 const sanitizeStorePatch = <T extends Record<string, unknown>>(raw: unknown): Partial<T> =>
   sanitizeShallowRecord(raw) as Partial<T>;
+const cacheMiss = (): TagCacheGetResult<never> => ({ hit: false, stale: false, tags: [] });
 
 function createEpochFence(inflight: Map<string, Promise<unknown>>) {
   let g = 0;
@@ -434,12 +435,7 @@ function canonicalSerializePart(part: unknown, seen = new WeakSet<object>(), dep
     return `Date(${Number.isFinite(part.getTime()) ? part.toISOString() : 'invalid'})`;
   }
   if (part instanceof Uint8Array) {
-    let h = 2166136261;
-    for (let i = 0; i < part.byteLength; i++) {
-      h ^= part[i];
-      h = Math.imul(h, 16777619);
-    }
-    return `Bytes(${part.byteLength}:${(h >>> 0).toString(16)})`;
+    return `Bytes(${part.byteLength}:${fnv1a(part).toString(16)})`;
   }
   if (Array.isArray(part)) {
     if (seen.has(part)) return '[Circular]';
@@ -776,21 +772,19 @@ export function createTagCache(options: TagCacheOptions = {}) {
     const rec = entries.get(fullKey) as TagCacheRecord<T> | undefined;
     if (!rec) {
       misses += 1;
-      return { hit: false, stale: false, tags: [] };
+      return cacheMiss();
     }
 
-    const rawNow =
-      typeof getOpts.nowMs === 'number' && Number.isFinite(getOpts.nowMs)
-        ? getOpts.nowMs
-        : getNow();
-    const now = typeof rawNow === 'number' && Number.isFinite(rawNow) ? rawNow : Date.now();
+    const now = safeClockMs(
+      typeof getOpts.nowMs === 'number' && Number.isFinite(getOpts.nowMs) ? getOpts.nowMs : getNow()
+    );
     const expired = rec.expiresAt !== null && now >= rec.expiresAt;
     if (expired) {
       const withinSwr = Boolean(getOpts.allowStale && rec.swrUntil !== null && now < rec.swrUntil);
       if (!withinSwr) {
         deleteInternal(fullKey, 'expired');
         misses += 1;
-        return { hit: false, stale: false, tags: [] };
+        return cacheMiss();
       }
       // LRU promote on read
       entries.delete(fullKey);
@@ -1186,7 +1180,7 @@ export function createDistributedCache(options: DistributedCacheOptions) {
     const env = await adapter.get<DistributedCacheEnvelope<T>>(fullKey);
     if (!env || env.__vwfCache !== 1 || !Array.isArray(env.tags)) {
       misses += 1;
-      return { hit: false, stale: false, tags: [] };
+      return cacheMiss();
     }
 
     const verKeys = [nsVerKey(namespace), ...env.tags.map(tagVerKey)];
@@ -1195,7 +1189,7 @@ export function createDistributedCache(options: DistributedCacheOptions) {
     if (currentNsVer !== env.nsVersion) {
       await adapter.del(fullKey);
       misses += 1;
-      return { hit: false, stale: false, tags: [] };
+      return cacheMiss();
     }
     for (let i = 0; i < env.tags.length; i++) {
       const tag = env.tags[i];
@@ -1208,7 +1202,7 @@ export function createDistributedCache(options: DistributedCacheOptions) {
       if ((currentVersions[i + 1] ?? 0) !== (storedVer ?? 0)) {
         await adapter.del(fullKey);
         misses += 1;
-        return { hit: false, stale: false, tags: [] };
+        return cacheMiss();
       }
     }
 
@@ -1221,7 +1215,7 @@ export function createDistributedCache(options: DistributedCacheOptions) {
       if (!withinSwr) {
         await adapter.del(fullKey);
         misses += 1;
-        return { hit: false, stale: false, tags: [] };
+        return cacheMiss();
       }
       hits += 1;
       staleHits += 1;
@@ -1525,7 +1519,7 @@ export function createTieredCache(options: TieredCacheOptions) {
     }
 
     misses += 1;
-    return { hit: false, stale: false, tags: [] };
+    return cacheMiss();
   }
 
   async function getOrSet<T>(

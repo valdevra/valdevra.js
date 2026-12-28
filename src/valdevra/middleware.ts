@@ -5,7 +5,15 @@ import {
   type ZodLikeSchema,
 } from './adapters.ts';
 import { CONTROL_CHAR_RE, UNSAFE_KEYS as UNSAFE_QUERY_KEYS } from './htmlInternals.ts';
-import { readHeaderCI as readHeader, setOwn } from './runtimeInternals.ts';
+import {
+  appendVaryHeader,
+  parseCacheControlDirectives,
+  readHeaderCI as readHeader,
+  sanitizeSafeTimeoutMs,
+  sanitizeShallowRecord,
+  setOwn,
+  utf8,
+} from './runtimeInternals.ts';
 import {
   buildSecurityHeaders,
   createRateLimiter,
@@ -80,7 +88,10 @@ export function createPipeline() {
       req: {
         ...req,
         headers: Object.fromEntries(
-          Object.entries(req.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v])
+          Object.entries(sanitizeShallowRecord(req.headers)).map(([k, v]) => [
+            k.toLowerCase(),
+            v as string,
+          ])
         ),
       },
       res: {
@@ -229,7 +240,7 @@ export function cors(options: CorsOptions = {}): NamedMiddleware {
         ctx.res.headers['access-control-max-age'] = String(Math.max(0, Math.floor(options.maxAge)));
       }
 
-      if (ctx.req.method === 'OPTIONS') {
+      if (ctx.req.method.toUpperCase() === 'OPTIONS') {
         ctx.res.status = 204;
         return;
       }
@@ -330,7 +341,7 @@ export function validateQuery<T>(schema: AnyValidationSchema<T>): NamedMiddlewar
     handler: async (ctx, next) => {
       let queryObj: Record<string, string> = ctx.req.query ?? {};
       if (!ctx.req.query && ctx.req.path.includes('?')) {
-        const rawQuery = ctx.req.path.slice(ctx.req.path.indexOf('?') + 1);
+        const rawQuery = ctx.req.path.slice(ctx.req.path.indexOf('?') + 1).split('#', 1)[0];
         const parsedQuery: Record<string, string> = {};
         new URLSearchParams(rawQuery).forEach((v, k) => {
           if (UNSAFE_QUERY_KEYS.has(k)) return;
@@ -411,7 +422,7 @@ export function timeout(options: number | TimeoutOptions): NamedMiddleware {
   if (!Number.isFinite(cfg.ms) || cfg.ms <= 0) {
     throw new Error('timeout() requires a positive finite ms duration');
   }
-  const timeoutMs = Math.min(2_147_483_647, Math.max(1, Math.floor(cfg.ms)));
+  const timeoutMs = sanitizeSafeTimeoutMs(cfg.ms, 1, 1);
   const statusCode = cfg.statusCode ?? 504;
   const message = cfg.message ?? `Request timed out after ${timeoutMs}ms`;
   const exposeAbortSignal = cfg.exposeAbortSignal ?? true;
@@ -475,23 +486,11 @@ const DEFAULT_COMPRESSIBLE_PREFIXES = [
   'image/svg+xml',
 ];
 
-function appendVaryHeader(existing: string | undefined, value: string): string {
-  if (!existing || !existing.trim()) return value;
-  const parts = existing
-    .split(',')
-    .map((p) => p.trim())
-    .filter(Boolean);
-  if (parts.some((p) => p.toLowerCase() === value.toLowerCase())) {
-    return parts.join(', ');
-  }
-  return [...parts, value].join(', ');
-}
-
 function selectPreferredEncoding(
   acceptEncoding: string | undefined,
   supported: readonly SupportedCompressionEncoding[]
 ): SupportedCompressionEncoding | null {
-  if (!acceptEncoding || !acceptEncoding.trim()) return null;
+  if (!acceptEncoding || CONTROL_CHAR_RE.test(acceptEncoding) || !acceptEncoding.trim()) return null;
   const specs = new Map<string, number>();
   for (const rawPart of acceptEncoding.split(',')) {
     const trimmed = rawPart.trim();
@@ -551,6 +550,9 @@ async function compressBufferWithWebStream(
         total += value.byteLength;
       }
     }
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
   } finally {
     reader.releaseLock();
   }
@@ -571,7 +573,6 @@ export function compress(options: CompressOptions = {}): NamedMiddleware {
       : 1024;
   const supported = options.encodings?.length ? options.encodings : (['gzip', 'deflate'] as const);
   const compressibleTypes = options.compressibleTypes ?? DEFAULT_COMPRESSIBLE_PREFIXES;
-  const encoder = new TextEncoder();
 
   return {
     name: 'compress',
@@ -581,8 +582,10 @@ export function compress(options: CompressOptions = {}): NamedMiddleware {
       ctx.res.headers['vary'] = appendVaryHeader(ctx.res.headers['vary'], 'Accept-Encoding');
 
       if (
-        ctx.req.method === 'HEAD' ||
+        ctx.req.method.toUpperCase() === 'HEAD' ||
+        ctx.res.status === 101 ||
         ctx.res.status === 204 ||
+        ctx.res.status === 205 ||
         ctx.res.status === 304 ||
         ctx.res.status < 200 ||
         ctx.res.body === null ||
@@ -592,9 +595,17 @@ export function compress(options: CompressOptions = {}): NamedMiddleware {
         return;
       }
 
-      const reqCc = (readHeader(ctx.req.headers, 'cache-control') ?? '').toLowerCase();
-      const resCc = (ctx.res.headers['cache-control'] ?? '').toLowerCase();
-      if (reqCc.includes('no-transform') || resCc.includes('no-transform')) {
+      const rawReqCc = readHeader(ctx.req.headers, 'cache-control');
+      const rawResCc = ctx.res.headers['cache-control'];
+      if (
+        (rawReqCc && CONTROL_CHAR_RE.test(rawReqCc)) ||
+        (rawResCc && CONTROL_CHAR_RE.test(rawResCc))
+      ) {
+        return;
+      }
+      const reqCc = parseCacheControlDirectives(rawReqCc);
+      const resCc = parseCacheControlDirectives(rawResCc);
+      if (reqCc.has('no-transform') || resCc.has('no-transform')) {
         return;
       }
 
@@ -610,7 +621,7 @@ export function compress(options: CompressOptions = {}): NamedMiddleware {
       if (ctx.res.body instanceof Uint8Array) {
         rawBytes = ctx.res.body;
       } else if (typeof ctx.res.body === 'string') {
-        rawBytes = encoder.encode(ctx.res.body);
+        rawBytes = utf8.encode(ctx.res.body);
       } else {
         let json: string | undefined;
         try {
@@ -622,7 +633,7 @@ export function compress(options: CompressOptions = {}): NamedMiddleware {
         if (!ctx.res.headers['content-type']) {
           ctx.res.headers['content-type'] = 'application/json; charset=utf-8';
         }
-        rawBytes = encoder.encode(json);
+        rawBytes = utf8.encode(json);
       }
 
       if (rawBytes.byteLength < thresholdBytes) {

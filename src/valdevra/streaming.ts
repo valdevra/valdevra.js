@@ -4,11 +4,13 @@ import {
   escapeJsonForScript,
   hasHttpUserinfo,
   HTML_COMMENT_RE,
+  HTTP_HEADER_TOKEN_RE,
   HTTP_HIER_RE,
   safeNonceAttr,
   scanTagEnd,
   UNSAFE_KEYS as UNSAFE_SSE_HEADER_KEYS,
 } from './htmlInternals.ts';
+import { MAX_SAFE_TIMER_MS, utf8 } from './runtimeInternals.ts';
 
 
 export interface PreloadAsset {
@@ -36,10 +38,13 @@ export function buildPreloadLinks(
   linkHeader: string;
   headTagsHtml: string;
 } {
-  const safeAssets = assets
+  const safeInput = Array.isArray(assets) ? assets : [];
+  const safeOptions =
+    options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+  const safeAssets = safeInput
     .filter((a) => typeof a?.href === 'string' && ALLOWED_PRELOAD_AS.has(a.as) && isSafeAssetHref(a.href))
     .map((a) => ({ ...a, href: a.href.trim() }));
-  const nonceAttr = safeNonceAttr(options.nonce);
+  const nonceAttr = safeNonceAttr(safeOptions.nonce);
   const linkHeader = safeAssets
     .map((a) => {
       const rel = a.as === 'script' ? 'modulepreload' : 'preload';
@@ -275,18 +280,18 @@ export interface RenderStreamingSsrOptions {
   maxChunkTraces?: number;
 }
 
-const MAX_STREAM_TIMEOUT_MS = 2_147_483_647;
+
 
 export function renderStreamingSsr(options: RenderStreamingSsrOptions) {
-  const encoder = new TextEncoder();
-  const islands = options.islands ?? [];
-  const { linkHeader, headTagsHtml } = buildPreloadLinks(options.preload ?? [], {
-    nonce: options.nonce,
-  });
+  const islands = Array.isArray(options.islands) ? options.islands : [];
+  const { linkHeader, headTagsHtml } = buildPreloadLinks(
+    Array.isArray(options.preload) ? options.preload : [],
+    { nonce: options.nonce }
+  );
   const maxChunkTraces = normalizePositiveStreamInt(options.maxChunkTraces, 512);
   const timeoutMs =
     options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
-      ? Math.min(MAX_STREAM_TIMEOUT_MS, Math.max(1, Math.floor(options.timeoutMs)))
+      ? Math.min(MAX_SAFE_TIMER_MS, Math.max(1, Math.floor(options.timeoutMs)))
       : undefined;
   const chunkTraces: StreamChunkTrace[] = [];
   const startMs = performance.now();
@@ -309,7 +314,7 @@ export function renderStreamingSsr(options: RenderStreamingSsrOptions) {
     async start(controller) {
       const pushChunk = (phase: string, text: string): boolean => {
         if (cancelled || closed) return false;
-        const bytes = encoder.encode(text);
+        const bytes = utf8.encode(text);
         if (chunkTraces.length >= maxChunkTraces) {
           chunkTraces.shift();
         }
@@ -368,7 +373,7 @@ export function renderStreamingSsr(options: RenderStreamingSsrOptions) {
         }
       }
 
-      const rawLang = options.lang ?? '';
+      const rawLang = typeof options.lang === 'string' ? options.lang : '';
       const safeLang = escapeHtml((!CONTROL_CHAR_RE.test(rawLang) && rawLang.trim()) || 'en');
       const shellDoc = `<!doctype html>
 <html lang="${safeLang}">
@@ -516,24 +521,30 @@ export interface CreateSseStreamOptions {
 }
 
 function sanitizeSseField(value: string): string {
-  return value.replace(/[\r\n\0]/g, '');
+  return typeof value === 'string' ? value.replace(/[\r\n\0]/g, '') : '';
 }
 
 function assertSafeHttpHeaderEntry(name: string, value: string): void {
-  if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) {
+  if (!HTTP_HEADER_TOKEN_RE.test(name)) {
     throw new Error(`Invalid SSE response header name "${name}"`);
   }
-  if (CONTROL_CHAR_RE.test(value)) {
+  if (typeof value !== 'string' || CONTROL_CHAR_RE.test(value)) {
     throw new Error(`Invalid SSE response header value for "${name}": forbidden control characters`);
   }
 }
 
 export function formatSseFrame(payload: SseEventPayload): string {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new TypeError('formatSseFrame: payload must be a plain object');
+  }
   const lines: string[] = [];
-  if (payload.id !== undefined) lines.push(`id: ${sanitizeSseField(payload.id)}`);
-  if (payload.event !== undefined) lines.push(`event: ${sanitizeSseField(payload.event)}`);
+  if (typeof payload.id === 'string') lines.push(`id: ${sanitizeSseField(payload.id)}`);
+  if (typeof payload.event === 'string') lines.push(`event: ${sanitizeSseField(payload.event)}`);
   if (payload.retry !== undefined && Number.isFinite(payload.retry) && payload.retry >= 0) {
-    lines.push(`retry: ${Math.floor(payload.retry)}`);
+    const retryInt = Math.floor(payload.retry);
+    if (Number.isSafeInteger(retryInt)) {
+      lines.push(`retry: ${retryInt}`);
+    }
   }
   let serialized: string;
   if (typeof payload.data === 'string') {
@@ -558,15 +569,17 @@ export function formatSseFrame(payload: SseEventPayload): string {
 }
 
 export function createSseStream(options: CreateSseStreamOptions = {}) {
-  const encoder = new TextEncoder();
   const maxQueueSize = normalizePositiveStreamInt(options.maxQueueSize, 1024);
   const retryMs =
     options.retryMs !== undefined && Number.isFinite(options.retryMs) && options.retryMs >= 0
-      ? Math.floor(options.retryMs)
+      ? (() => {
+          const n = Math.floor(options.retryMs);
+          return Number.isSafeInteger(n) ? n : undefined;
+        })()
       : undefined;
   const heartbeatMs =
     options.heartbeatMs !== undefined && Number.isFinite(options.heartbeatMs) && options.heartbeatMs > 0
-      ? Math.min(MAX_STREAM_TIMEOUT_MS, Math.max(1, Math.floor(options.heartbeatMs)))
+      ? Math.min(MAX_SAFE_TIMER_MS, Math.max(1, Math.floor(options.heartbeatMs)))
       : undefined;
 
   let controllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
@@ -661,7 +674,7 @@ export function createSseStream(options: CreateSseStreamOptions = {}) {
         }
         if (retryMs !== undefined) {
           try {
-            controller.enqueue(encoder.encode(`retry: ${retryMs}\n\n`));
+            controller.enqueue(utf8.encode(`retry: ${retryMs}\n\n`));
           } catch {
             closed = true;
             queue.length = 0;
@@ -672,7 +685,7 @@ export function createSseStream(options: CreateSseStreamOptions = {}) {
         if (heartbeatMs !== undefined) {
           heartbeatTimer = setInterval(() => {
             if (queue.length > 0) return;
-            enqueueBytes(encoder.encode(': heartbeat\n\n'));
+            enqueueBytes(utf8.encode(': heartbeat\n\n'));
           }, heartbeatMs);
         }
       },
@@ -722,20 +735,25 @@ export function createSseStream(options: CreateSseStreamOptions = {}) {
     headers,
     isClosed: () => closed,
     send(payload: SseEventPayload): boolean {
-      return enqueueBytes(encoder.encode(formatSseFrame(payload)));
+      return enqueueBytes(utf8.encode(formatSseFrame(payload)));
     },
     comment(text: string): boolean {
-      return enqueueBytes(encoder.encode(`: ${sanitizeSseField(text)}\n\n`));
+      return enqueueBytes(utf8.encode(`: ${sanitizeSseField(text)}\n\n`));
     },
     close,
     toResponse(init: { status?: number; headers?: Record<string, string> } = {}): Response {
+      const safeInit = init && typeof init === 'object' && !Array.isArray(init) ? init : {};
+      const safeHeaders =
+        safeInit.headers && typeof safeInit.headers === 'object' && !Array.isArray(safeInit.headers)
+          ? safeInit.headers
+          : {};
       const mergedHeaders = new Headers(headers);
-      for (const [k, v] of Object.entries(init.headers ?? {})) {
+      for (const [k, v] of Object.entries(safeHeaders)) {
         if (UNSAFE_SSE_HEADER_KEYS.has(k.toLowerCase())) continue;
         assertSafeHttpHeaderEntry(k, v);
         mergedHeaders.set(k, v);
       }
-      const status = init.status ?? 200;
+      const status = safeInit.status ?? 200;
       if (status === 101 || status === 204 || status === 205 || status === 304) {
         abortClose();
         mergedHeaders.delete('content-length');

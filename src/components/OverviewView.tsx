@@ -227,7 +227,7 @@ const CAPABILITIES: CapabilityItem[] = [
     layer: 'rendering',
     title: 'Independent Component & Rendering Engine',
     summary: 'Zero-React signal DOM mounting, partial islands, Suspense & native SSR.',
-    detail: 'Compiles defineComponent(), Show, For, ErrorBoundary, context, and O(1) DOM updates natively inside @valdevra/core.',
+    detail: 'Compiles defineComponent(), Show, For, ErrorBoundary, context, and O(1) DOM updates natively inside @valdevra/valdevra.',
     featuredSpan: 'lg:col-span-1',
   },
   {
@@ -285,7 +285,7 @@ const CODE_EXAMPLES: Array<{
     id: 'config',
     filename: 'valdevra.config.ts',
     label: 'Minimal Full-Stack Config',
-    code: `import { defineConfig } from '@valdevra/core';
+    code: `import { defineConfig } from '@valdevra/valdevra';
 
 export default defineConfig({
   appName: 'edge-commerce',
@@ -303,8 +303,8 @@ export default defineConfig({
     id: 'endpoint',
     filename: 'src/routes/orders.ts',
     label: 'Typed Endpoint & Schema',
-    code: `import { v } from '@valdevra/core';
-import { defineEndpoint } from '@valdevra/server';
+    code: `import { v } from '@valdevra/valdevra';
+import { defineEndpoint } from '@valdevra/valdevra/server';
 
 export const createOrder = defineEndpoint({
   id: 'createOrder',
@@ -325,7 +325,7 @@ export const createOrder = defineEndpoint({
     id: 'view',
     filename: 'src/views/counter.view.ts',
     label: 'Native Signal Component',
-    code: `import { computed, defineComponent, h, signal } from '@valdevra/core';
+    code: `import { computed, defineComponent, h, signal } from '@valdevra/valdevra';
 
 export const ClusterMeter = defineComponent(() => {
   const nodes = signal(4);
@@ -362,7 +362,7 @@ export function OverviewView({
     };
   }, []);
 
-  const cliSnippet = 'npx @valdevra/cli create my-pro-app --target node';
+  const cliSnippet = 'npx @valdevra/valdevra create my-pro-app --target node';
 
   const handleCopyCli = async () => {
     try {
@@ -405,7 +405,7 @@ export function OverviewView({
       <section className="grid grid-cols-1 items-stretch gap-8 lg:grid-cols-12 lg:gap-12">
         <div className="flex flex-col justify-between lg:col-span-6">
           <div>
-            <p className="text-[13px] font-medium tracking-tight text-slate-500 dark:text-slate-400">
+            <p className="text-[13px] font-medium tracking-normal text-slate-500 dark:text-slate-400">
               Full-Stack TypeScript Framework · Edge, Node.js &amp; Browser · Zero Runtime Dependencies
             </p>
             <h1 className="mt-3 max-w-2xl text-balance font-display text-[clamp(2rem,3.8vw,3.35rem)] font-bold leading-[1.08] tracking-[-0.025em] text-slate-950 sm:mt-4 dark:text-slate-50">
@@ -511,12 +511,12 @@ export function OverviewView({
         className="mt-8 grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-slate-200/90 bg-slate-200/90 sm:mt-12 lg:grid-cols-4 dark:border-slate-800/90 dark:bg-slate-800/90"
       >
         <div className="min-w-0 bg-white p-4 sm:p-6 dark:bg-[#101520]">
-          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Workspace Packages</p>
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Package Distribution</p>
           <p className="mt-1.5 font-display text-lg font-semibold tracking-tight text-slate-950 tabular-nums sm:mt-2 sm:text-2xl dark:text-slate-50">
-            11 Packages
+            1 Unified Package
           </p>
           <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
-            0 external runtime dependencies
+            11 internal workspaces · 0 runtime deps
           </p>
         </div>
         <div className="min-w-0 bg-white p-4 sm:p-6 dark:bg-[#101520]">

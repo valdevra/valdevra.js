@@ -1,4 +1,12 @@
 import React, { createElement, Fragment } from 'react';
+import {
+  CONTROL_CHAR_RE,
+  CSS_PROP_NAME_RE as FLIGHT_CSS_PROP_RE,
+  HTTP_HEADER_TOKEN_RE,
+  UNSAFE_CSS_RE as UNSAFE_FLIGHT_CSS_RE,
+  UNSAFE_KEYS as UNSAFE_FLIGHT_KEYS,
+} from './htmlInternals.ts';
+import { isPlainObject as isPlainRecord, own, setOwn, utf8 } from './runtimeInternals.ts';
 
 // ---------------------------------------------------------------------------
 // Valdevra React Server Components — Browser-Safe Flight Wire Client
@@ -30,7 +38,6 @@ export interface DecodedRscPayload {
   frames: RscFlightFrame[];
 }
 
-const UNSAFE_FLIGHT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const UNSAFE_INTRINSIC_PROPS = new Set([
   'dangerouslysetinnerhtml',
   'srcdoc',
@@ -51,12 +58,7 @@ const URL_BEARING_PROPS = new Set([
 ]);
 const SRCSET_PROPS = new Set(['srcset', 'imagesrcset']);
 const NON_NEGATIVE_INT_RE = /^\d+$/;
-const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const MAX_FLIGHT_RECONSTRUCT_DEPTH = 64;
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
 
 function sanitizeFlightJson<T = unknown>(
   value: T,
@@ -77,12 +79,7 @@ function sanitizeFlightJson<T = unknown>(
     const clean: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       if (UNSAFE_FLIGHT_KEYS.has(k)) continue;
-      Object.defineProperty(clean, k, {
-        value: sanitizeFlightJson(v, depth + 1, ancestors),
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
+      setOwn(clean, k, sanitizeFlightJson(v, depth + 1, ancestors));
     }
     return clean as T;
   } finally {
@@ -116,12 +113,7 @@ function unescapeFlightPropValue(
     const clean: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       if (UNSAFE_FLIGHT_KEYS.has(k)) continue;
-      Object.defineProperty(clean, k, {
-        value: unescapeFlightPropValue(v, depth + 1, ancestors),
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
+      setOwn(clean, k, unescapeFlightPropValue(v, depth + 1, ancestors));
     }
     return clean;
   } finally {
@@ -161,9 +153,6 @@ function isSafeFlightUrl(rawUrl: string): boolean {
   return true;
 }
 
-const FLIGHT_CSS_PROP_RE = /^(?:--[\w-]+|[a-zA-Z][\w-]*)$/;
-// eslint-disable-next-line no-control-regex
-const UNSAFE_FLIGHT_CSS_RE = /[\u0000-\u001f\u007f{}]|<\/?style|expression\s*\(|(?:^|[\s;])(?:behavior|-moz-binding)\s*:|javascript:|vbscript:/i;
 const FLIGHT_CSS_URL_RE = /url\(\s*(?:'([^']*)'|"([^"]*)"|([^)]*))\s*\)/gi;
 
 function sanitizeFlightStyle(raw: Record<string, unknown>): Record<string, string | number> | null {
@@ -214,8 +203,12 @@ function isSafeFlightSrcSet(raw: string): boolean {
   return true;
 }
 
-function hasOwn(obj: object, key: string | number): boolean {
-  return Object.prototype.hasOwnProperty.call(obj, key);
+const hasOwn = (obj: object, key: string | number): boolean => own.call(obj, key);
+
+function parseSafeFlightId(raw: string): number | null {
+  if (!NON_NEGATIVE_INT_RE.test(raw)) return null;
+  const n = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
 }
 
 export function parseRscFlightLine(line: string): RscFlightFrame | null {
@@ -224,10 +217,8 @@ export function parseRscFlightLine(line: string): RscFlightFrame | null {
   const colonIdx = trimmed.indexOf(':');
   if (colonIdx <= 0) return null;
 
-  const idPart = trimmed.slice(0, colonIdx);
-  if (!NON_NEGATIVE_INT_RE.test(idPart)) return null;
-  const chunkId = Number.parseInt(idPart, 10);
-  if (!Number.isSafeInteger(chunkId) || chunkId < 0) return null;
+  const chunkId = parseSafeFlightId(trimmed.slice(0, colonIdx));
+  if (chunkId === null) return null;
 
   const body = trimmed.slice(colonIdx + 1);
   if (!body) return null;
@@ -348,7 +339,6 @@ export async function consumeRscFlightStream(
       : 50_000;
   const reader = stream.getReader();
   const decoder = new TextDecoder();
-  const encoder = new TextEncoder();
   let buffer = '';
   let state = createEmptyDecodedRscPayload();
   let frameCount = 0;
@@ -361,7 +351,7 @@ export async function consumeRscFlightStream(
 
   const exceedsBufferLimit = (text: string): boolean =>
     text.length > maxBufferBytes ||
-    (text.length * 3 > maxBufferBytes && encoder.encode(text).byteLength > maxBufferBytes);
+    (text.length * 3 > maxBufferBytes && utf8.encode(text).byteLength > maxBufferBytes);
 
   try {
     if (aborted) {
@@ -462,6 +452,13 @@ export async function callRscAction<TArgs = unknown, TResult = unknown>(options:
       }
       const cleanKey = rawKey.trim();
       if (!cleanKey || UNSAFE_FLIGHT_KEYS.has(cleanKey.toLowerCase())) continue;
+      if (!HTTP_HEADER_TOKEN_RE.test(cleanKey)) {
+        return {
+          ok: false,
+          actionId,
+          error: `Invalid RSC action header name "${cleanKey}"`,
+        };
+      }
       headers.set(cleanKey, rawVal);
     }
   }
@@ -541,9 +538,8 @@ function reconstructFlightNode(
       return node.slice(1);
     }
     if (node.startsWith('$@')) {
-      const idStr = node.slice(2);
-      if (!NON_NEGATIVE_INT_RE.test(idStr)) return null;
-      const targetChunk = Number.parseInt(idStr, 10);
+      const targetChunk = parseSafeFlightId(node.slice(2));
+      if (targetChunk === null) return null;
       if (hasOwn(payload.errors, targetChunk)) {
         const errInfo = payload.errors[targetChunk];
         return createElement(
@@ -590,15 +586,17 @@ function reconstructFlightNode(
 
       // Resolve Suspense symbol ($<chunkId>)
       if (/^\$\d+$/.test(rawType)) {
-        const symId = Number.parseInt(rawType.slice(1), 10);
-        if (hasOwn(payload.symbols, symId) && payload.symbols[symId] === 'react.suspense') {
+        const symId = parseSafeFlightId(rawType.slice(1));
+        if (
+          symId !== null &&
+          hasOwn(payload.symbols, symId) &&
+          payload.symbols[symId] === 'react.suspense'
+        ) {
           const children = rawProps.children;
           const fallback = rawProps.fallback;
           const childChunkId =
-            typeof children === 'string' &&
-            children.startsWith('$@') &&
-            NON_NEGATIVE_INT_RE.test(children.slice(2))
-              ? Number.parseInt(children.slice(2), 10)
+            typeof children === 'string' && children.startsWith('$@')
+              ? parseSafeFlightId(children.slice(2))
               : null;
           const isPending =
             childChunkId !== null &&
@@ -694,21 +692,14 @@ function reconstructFlightNode(
             continue;
           }
         }
-        Object.defineProperty(cleanProps, k, {
-          value: propValue,
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        });
+        setOwn(cleanProps, k, propValue);
       }
 
       // Client Reference ($L<chunkId>)
       if (isClientRef) {
-        const modIdStr = rawType.slice(2);
+        const modId = parseSafeFlightId(rawType.slice(2));
         const modInfo =
-          NON_NEGATIVE_INT_RE.test(modIdStr) && hasOwn(payload.modules, Number.parseInt(modIdStr, 10))
-            ? payload.modules[Number.parseInt(modIdStr, 10)]
-            : undefined;
+          modId !== null && hasOwn(payload.modules, modId) ? payload.modules[modId] : undefined;
         const Comp = modInfo
           ? (hasOwn(clientRegistry, modInfo.id) ? clientRegistry[modInfo.id] : undefined) ??
             (hasOwn(clientRegistry, modInfo.name) ? clientRegistry[modInfo.name] : undefined)

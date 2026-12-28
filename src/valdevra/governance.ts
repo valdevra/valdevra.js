@@ -1,11 +1,12 @@
-import { CONTROL_CHAR_RE, UNSAFE_KEYS as UNSAFE_META_KEYS } from './htmlInternals.ts';
-import { fnv1aHex, own, setOwn as setSafeProp, utf8 } from './runtimeInternals.ts';
+import { CONTROL_CHAR_RE } from './htmlInternals.ts';
+import { bytesToHex, fnv1aHex, own, sanitizeFiniteInt, sanitizeSafeTimeoutMs, sanitizeShallowRecord, setOwn as setSafeProp, utf8 } from './runtimeInternals.ts';
 import {
   adaptSchema,
   type StandardSchemaV1,
   type ZodLikeSchema,
 } from './adapters.ts';
 import type { Schema } from './validator.ts';
+import { constantTimeEqual } from './security.ts';
 
 // ---------------------------------------------------------------------------
 // 1. Structured, Tamper-Evident Security Audit Log (FNV-1a + Optional HMAC-SHA256)
@@ -95,15 +96,6 @@ function computeAuditEventHash(
   return `${fnv1aHex(payload)}${fnv1aHex(payload.split('').reverse().join(''))}`;
 }
 
-function timingSafeEqualStr(a: string, b: string): boolean {
-  const len = Math.max(a.length, b.length);
-  let diff = a.length ^ b.length;
-  for (let i = 0; i < len; i++) {
-    diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
-  }
-  return diff === 0;
-}
-
 async function computeHmacSha256Hex(secret: string, payload: string): Promise<string> {
   const keyBytes = utf8.encode(secret);
   let key: CryptoKey;
@@ -119,13 +111,7 @@ async function computeHmacSha256Hex(secret: string, payload: string): Promise<st
     keyBytes.fill(0);
   }
   const sig = await crypto.subtle.sign('HMAC', key, utf8.encode(payload));
-  return Array.from(new Uint8Array(sig))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
-}
-
-function clampMinInt(val: unknown, min: number, fallback: number): number {
-  return typeof val === 'number' && Number.isFinite(val) ? Math.max(min, Math.floor(val)) : fallback;
+  return bytesToHex(new Uint8Array(sig));
 }
 
 function formatSchemaIssues(errors: Array<{ path: string; message: string }>): string[] {
@@ -153,15 +139,10 @@ function emitGovAudit(
   });
 }
 
-function cloneAuditMeta(
+const cloneAuditMeta = (
   meta: Record<string, string | number | boolean>
-): Record<string, string | number | boolean> {
-  const out: Record<string, string | number | boolean> = {};
-  for (const [k, v] of Object.entries(meta)) {
-    if (!UNSAFE_META_KEYS.has(k)) setSafeProp(out, k, v);
-  }
-  return out;
-}
+): Record<string, string | number | boolean> =>
+  sanitizeShallowRecord(meta) as Record<string, string | number | boolean>;
 
 function sanitizeEventInput(input: AuditEventInput): AuditEventInput {
   return {
@@ -183,7 +164,7 @@ function cloneAuditRecord(e: AuditEventRecord): AuditEventRecord {
 }
 
 export function createAuditLog(options: { maxEvents?: number; signingSecret?: string } = {}) {
-  const maxEvents = clampMinInt(options.maxEvents, 10, 500);
+  const maxEvents = sanitizeFiniteInt(options.maxEvents, 500, 10);
   const signingSecret = options.signingSecret;
   const events: AuditEventRecord[] = [];
   const listeners = new Set<(event: AuditEventRecord) => void>();
@@ -289,7 +270,8 @@ export function createAuditLog(options: { maxEvents?: number; signingSecret?: st
       return true;
     });
     if (filter.limit !== undefined && Number.isFinite(filter.limit) && filter.limit > 0) {
-      matched = matched.slice(-Math.floor(filter.limit));
+      const lim = Math.floor(filter.limit);
+      matched = lim > 0 ? matched.slice(-lim) : [];
     }
     return matched.map(cloneAuditRecord);
   }
@@ -357,7 +339,7 @@ export function createAuditLog(options: { maxEvents?: number; signingSecret?: st
         secret,
         `${ev.seq}:${ev.timestamp}:${ev.previousHash}:${ev.hash}`
       );
-      if (!timingSafeEqualStr(ev.hmac, expectedSig)) return failCrypto(i, ev.seq, 'invalid_hmac');
+      if (!constantTimeEqual(ev.hmac, expectedSig)) return failCrypto(i, ev.seq, 'invalid_hmac');
       signedCount += 1;
     }
 
@@ -519,11 +501,11 @@ export function createSecretManager(options: {
     typeof options.defaultTtlSeconds === 'number' && Number.isFinite(options.defaultTtlSeconds)
       ? Math.max(0, options.defaultTtlSeconds)
       : 300;
-  const redactPatterns = [...(options.redactPatterns ?? [])];
+  const redactPatterns = (options.redactPatterns ?? []).map(
+    (p) => new RegExp(p.source, `${p.flags.replace(/[gy]/g, '')}g`)
+  );
   const sensitiveKeySet = new Set(
-    options.sensitiveKeys
-      ? options.sensitiveKeys.map((k) => k.trim().toLowerCase()).filter(Boolean)
-      : Array.from(DEFAULT_SENSITIVE_KEYS)
+    options.sensitiveKeys?.map((k) => k.trim().toLowerCase()).filter(Boolean) ?? DEFAULT_SENSITIVE_KEYS
   );
   const cache = new Map<string, { value: string; provider: string; expiresAt: number | null }>();
   const knownSecrets = new Set<string>();
@@ -541,12 +523,9 @@ export function createSecretManager(options: {
   }
 
   function requireSecretKey(key: string): string {
-    if (typeof key !== 'string' || CONTROL_CHAR_RE.test(key)) {
-      throw new ValdevraSecretError('INVALID_SECRET_KEY', 'Secret key contains illegal control characters');
-    }
-    const cleanKey = key.trim();
+    const cleanKey = typeof key === 'string' && !CONTROL_CHAR_RE.test(key) ? key.trim() : '';
     if (!cleanKey) {
-      throw new ValdevraSecretError('INVALID_SECRET_KEY', 'Secret key must be non-empty');
+      throw new ValdevraSecretError('INVALID_SECRET_KEY', 'Secret key contains illegal control characters');
     }
     return cleanKey;
   }
@@ -654,8 +633,7 @@ export function createSecretManager(options: {
       }
     }
     for (const pattern of redactPatterns) {
-      const re = pattern.global ? pattern : new RegExp(pattern.source, `${pattern.flags}g`);
-      out = out.replace(re, '[REDACTED]');
+      out = out.replace(pattern, '[REDACTED]');
     }
     return out;
   }
@@ -851,7 +829,7 @@ export function createCapabilityRegistry(options: {
   maxConcurrentTotal?: number;
   hooks?: CapabilityRegistryHooks;
 } = {}) {
-  const maxConcurrentTotal = clampMinInt(options.maxConcurrentTotal, 1, 64);
+  const maxConcurrentTotal = sanitizeFiniteInt(options.maxConcurrentTotal, 64, 1);
   const entries = new Map<
     string,
     {
@@ -953,7 +931,7 @@ export function createCapabilityRegistry(options: {
 
   function checkRateLimit(cleanId: string, policy: CapabilityRateLimitPolicy, actorId?: string): void {
     const safeWindowMs = Number.isFinite(policy.windowMs) ? Math.max(1, policy.windowMs) : 60_000;
-    const safeMaxCalls = clampMinInt(policy.maxCalls, 1, 1);
+    const safeMaxCalls = sanitizeFiniteInt(policy.maxCalls, 1, 1);
     const key = JSON.stringify([cleanId, actorId ?? 'anonymous']);
     const now = Date.now();
     if (rateBuckets.size > 1024) {
@@ -1004,7 +982,7 @@ export function createCapabilityRegistry(options: {
     }
 
     const capMaxConcurrent =
-      def.maxConcurrent !== undefined ? clampMinInt(def.maxConcurrent, 1, 1) : undefined;
+      def.maxConcurrent !== undefined ? sanitizeFiniteInt(def.maxConcurrent, 1, 1) : undefined;
     if (capMaxConcurrent !== undefined && record.active >= capMaxConcurrent) {
       denyCap(cleanId, 'QUOTA_EXCEEDED', `Capability "${cleanId}" concurrency quota (${capMaxConcurrent}) exceeded`, `Capability concurrency quota (${capMaxConcurrent}) exceeded`, invokeOpts.actorId);
     }
@@ -1073,8 +1051,8 @@ export function createCapabilityRegistry(options: {
 
     const rawTimeout = invokeOpts.timeoutMs ?? def.timeoutMs;
     const effectiveTimeout =
-      rawTimeout !== undefined && Number.isFinite(rawTimeout) && rawTimeout > 0
-        ? Math.min(2_147_483_647, Math.max(1, Math.floor(rawTimeout)))
+      typeof rawTimeout === 'number' && Number.isFinite(rawTimeout) && rawTimeout > 0
+        ? sanitizeSafeTimeoutMs(rawTimeout, 1, 1)
         : undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let timedOut = false;

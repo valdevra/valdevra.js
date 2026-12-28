@@ -1,5 +1,24 @@
-import { CONTROL_CHAR_RE, HTTP_HIER_RE } from './htmlInternals.ts';
-import { isIsoExpired, utf8, utf8Dec } from './runtimeInternals.ts';
+import {
+  fromBase64Url,
+  timingSafeEqualBytes as constantTimeEquals,
+  toBase64Url,
+  toHex,
+} from './cryptoInternals.ts';
+import {
+  CONTROL_CHAR_RE,
+  HTTP_HIER_RE,
+  UNSAFE_KEYS as UNSAFE_STORAGE_META_KEYS,
+} from './htmlInternals.ts';
+import {
+  isContentLengthExceeded,
+  isIsoExpired,
+  isPlainObject as isPlainRecord,
+  MAX_SAFE_TIMER_MS,
+  setOwn as defineSafeProp,
+  toSafeIso,
+  utf8,
+  utf8Dec,
+} from './runtimeInternals.ts';
 import { matchesIfNoneMatch } from './ssr.ts';
 import type {
   ArtifactRecordMetadata,
@@ -502,14 +521,6 @@ function attachAsyncDispose<T extends object>(target: T, disposeFn: () => Promis
   return target;
 }
 
-function toHex(bytes: Uint8Array): string {
-  let hex = '';
-  for (let i = 0; i < bytes.length; i++) {
-    hex += bytes[i].toString(16).padStart(2, '0');
-  }
-  return hex;
-}
-
 async function computeSha256(bytes: Uint8Array): Promise<string> {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
@@ -521,67 +532,47 @@ function formatWeakOrStrongEtag(sha256: string): string {
   return `"${sha256.slice(0, 32)}"`;
 }
 
-function toBase64Url(bytes: Uint8Array): string {
-  let bin = '';
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
-}
-
-function fromBase64Url(input: string): Uint8Array | null {
-  if (typeof input !== 'string' || !/^[A-Za-z0-9_-]*$/.test(input) || input.length % 4 === 1) {
-    return null;
-  }
-  try {
-    const padded = input.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((input.length + 3) % 4);
-    const bin = atob(padded);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
-  } catch {
-    return null;
-  }
-}
-
-function constantTimeEquals(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
-  return diff === 0;
-}
-
 function randomTokenHex(byteCount = 12): string {
   const buf = new Uint8Array(byteCount);
   globalThis.crypto.getRandomValues(buf);
   return toHex(buf);
 }
 
-const UNSAFE_STORAGE_META_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
-function defineSafeProp<T>(target: Record<string, T>, key: string, value: T): void {
-  Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
-}
-
-function sanitizeStorageJson<T>(value: T, depth = 0): T {
+function sanitizeStorageJson<T>(
+  value: T,
+  depth = 0,
+  seen: WeakSet<object> = new WeakSet()
+): T {
   if (depth > 32) {
     throw new RangeError('Storage JSON exceeds maximum nesting depth');
   }
   if (value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) {
-    return value.map((item) => sanitizeStorageJson(item, depth + 1)) as unknown as T;
+  const obj = value as object;
+  if (seen.has(obj)) {
+    throw new RangeError('Circular reference detected in storage JSON');
   }
-  const clean: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (UNSAFE_STORAGE_META_KEYS.has(k)) continue;
-    defineSafeProp(clean, k, sanitizeStorageJson(v, depth + 1));
+  seen.add(obj);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => sanitizeStorageJson(item, depth + 1, seen)) as unknown as T;
+    }
+    const clean: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (UNSAFE_STORAGE_META_KEYS.has(k)) continue;
+      defineSafeProp(clean, k, sanitizeStorageJson(v, depth + 1, seen));
+    }
+    return clean as T;
+  } finally {
+    seen.delete(obj);
   }
-  return clean as T;
 }
 
 function sanitizeCustomMetadata(
   raw?: Record<string, string | number | boolean> | null
 ): Record<string, string | number | boolean> {
   const clean: Record<string, string | number | boolean> = {};
-  if (!raw || typeof raw !== 'object') return clean;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return clean;
   for (const [k, v] of Object.entries(raw)) {
     if (!k || UNSAFE_STORAGE_META_KEYS.has(k)) continue;
     defineSafeProp(clean, k, v);
@@ -649,15 +640,15 @@ function parseRangeHeader(
   let end = totalSize - 1;
   if (!rawStart) {
     const suffixLength = Number(rawEnd);
-    if (!Number.isFinite(suffixLength) || suffixLength <= 0) return 'unsatisfiable';
+    if (!Number.isSafeInteger(suffixLength) || suffixLength <= 0) return 'unsatisfiable';
     start = Math.max(0, totalSize - suffixLength);
     end = totalSize - 1;
   } else {
     start = Number(rawStart);
-    if (!Number.isFinite(start) || start < 0 || start >= totalSize) return 'unsatisfiable';
+    if (!Number.isSafeInteger(start) || start < 0 || start >= totalSize) return 'unsatisfiable';
     if (rawEnd) {
       end = Number(rawEnd);
-      if (!Number.isFinite(end) || end < start) return 'unsatisfiable';
+      if (!Number.isSafeInteger(end) || end < start) return 'unsatisfiable';
       end = Math.min(end, totalSize - 1);
     }
   }
@@ -756,12 +747,15 @@ export function normalizeStorageKey(rawKey: string, options: { allowPrefix?: boo
   if (typeof rawKey !== 'string') {
     throw new ValdevraStorageError('INVALID_KEY', 'Storage key must be a string', 400);
   }
+  if (CONTROL_CHAR_RE.test(rawKey)) {
+    throw new ValdevraStorageError('INVALID_KEY', `Storage key contains forbidden characters: "${rawKey}"`, 400);
+  }
   const trimmed = rawKey.trim();
   if (!trimmed) {
     if (options.allowPrefix) return '';
     throw new ValdevraStorageError('INVALID_KEY', 'Storage key must be non-empty', 400);
   }
-  if (/[\x00-\x1f\x7f\\]/.test(trimmed) || /%00/i.test(trimmed)) {
+  if (trimmed.includes('\\') || /%00/i.test(trimmed)) {
     throw new ValdevraStorageError('INVALID_KEY', `Storage key contains forbidden characters: "${rawKey}"`, 400);
   }
   if (/^[a-zA-Z]:/.test(trimmed)) {
@@ -804,8 +798,9 @@ export function normalizeStorageKey(rawKey: string, options: { allowPrefix?: boo
 }
 
 export function createMemoryStorageAdapter(options: { name?: string; chunkSizeBytes?: number } = {}): ObjectStorageAdapter {
-  const name = options.name?.trim() || 'memory';
-  const chunkSizeBytes = normalizePositiveStorageInt(options.chunkSizeBytes, DEFAULT_CHUNK_SIZE, 256);
+  const safeOptions = isPlainRecord(options) ? options : {};
+  const name = typeof safeOptions.name === 'string' ? safeOptions.name.trim() || 'memory' : 'memory';
+  const chunkSizeBytes = normalizePositiveStorageInt(safeOptions.chunkSizeBytes as number | undefined, DEFAULT_CHUNK_SIZE, 256);
   const store = new Map<string, StorageObject>();
   let closed = false;
 
@@ -820,6 +815,9 @@ export function createMemoryStorageAdapter(options: { name?: string; chunkSizeBy
     kind: 'memory',
     async put(input) {
       ensureOpen();
+      if (!isPlainRecord(input)) {
+        throw new ValdevraStorageError('VALIDATION_FAILED', 'Storage put input must be a plain object', 400);
+      }
       const key = normalizeStorageKey(input.key);
       const now = new Date().toISOString();
       const existing = store.get(key);
@@ -890,11 +888,13 @@ export function createMemoryStorageAdapter(options: { name?: string; chunkSizeBy
     },
     async list(listOptions = {}) {
       ensureOpen();
-      const cleanPrefix = listOptions.prefix
-        ? normalizeStorageKey(listOptions.prefix, { allowPrefix: true })
-        : '';
-      const includeExpired = Boolean(listOptions.includeExpired);
-      const limit = normalizeStorageListLimit(listOptions.limit);
+      const safeOpts = isPlainRecord(listOptions) ? listOptions : {};
+      const cleanPrefix =
+        typeof safeOpts.prefix === 'string' && safeOpts.prefix
+          ? normalizeStorageKey(safeOpts.prefix, { allowPrefix: true })
+          : '';
+      const includeExpired = Boolean(safeOpts.includeExpired);
+      const limit = normalizeStorageListLimit(safeOpts.limit as number | undefined);
       const nowMs = Date.now();
 
       const all = Array.from(store.values())
@@ -906,7 +906,7 @@ export function createMemoryStorageAdapter(options: { name?: string; chunkSizeBy
         .sort((a, b) => a.key.localeCompare(b.key))
         .map(({ data: _d, ...meta }) => cloneMeta(meta));
 
-      const parsedCursor = listOptions.cursor ? Number(listOptions.cursor) : 0;
+      const parsedCursor = typeof safeOpts.cursor === 'string' && safeOpts.cursor ? Number(safeOpts.cursor) : 0;
       const startIdx = Number.isFinite(parsedCursor) && parsedCursor > 0 ? Math.floor(parsedCursor) : 0;
       const page = all.slice(startIdx, startIdx + limit);
       const nextIdx = startIdx + page.length;
@@ -924,6 +924,9 @@ export function createMemoryStorageAdapter(options: { name?: string; chunkSizeBy
     },
     async deleteMany(keys) {
       ensureOpen();
+      if (!Array.isArray(keys)) {
+        throw new ValdevraStorageError('VALIDATION_FAILED', 'deleteMany keys must be an array', 400);
+      }
       let deleted = 0;
       for (const k of keys) {
         if (await this.delete(k)) deleted += 1;
@@ -1021,12 +1024,19 @@ async function resolveNodeFsRuntime(): Promise<{
 }
 
 export function createLocalStorageAdapter(options: LocalStorageAdapterOptions): ObjectStorageAdapter {
-  const rootDirRaw = options.rootDir?.trim();
+  if (!isPlainRecord(options)) {
+    throw new ValdevraStorageError('INVALID_CONFIG', 'Local storage adapter options must be a plain object', 400);
+  }
+  if (typeof options.rootDir !== 'string' || CONTROL_CHAR_RE.test(options.rootDir)) {
+    throw new ValdevraStorageError('INVALID_CONFIG', 'Local storage adapter requires non-empty rootDir without control characters', 400);
+  }
+  const rootDirRaw = options.rootDir.trim();
   if (!rootDirRaw) {
     throw new ValdevraStorageError('INVALID_CONFIG', 'Local storage adapter requires non-empty rootDir', 400);
   }
-  const name = options.name?.trim() || 'local';
-  const metaDirName = options.metaDirName?.trim() || DEFAULT_META_DIR;
+  const name = typeof options.name === 'string' ? options.name.trim() || 'local' : 'local';
+  const metaDirName =
+    typeof options.metaDirName === 'string' ? options.metaDirName.trim() || DEFAULT_META_DIR : DEFAULT_META_DIR;
   const chunkSizeBytes = normalizePositiveStorageInt(options.chunkSizeBytes, DEFAULT_CHUNK_SIZE, 256);
   let closed = false;
 
@@ -1105,7 +1115,7 @@ export function createLocalStorageAdapter(options: LocalStorageAdapterOptions): 
       if (!st.isFile()) return null;
       const bytes = await io.fs.readFile(dataPath);
       const sha256 = await computeSha256(bytes);
-      const iso = new Date(Number.isFinite(st.mtimeMs) ? st.mtimeMs : Date.now()).toISOString();
+      const iso = toSafeIso(st.mtimeMs) ?? new Date().toISOString();
       return {
         key: safeKey,
         sizeBytes: bytes.byteLength,
@@ -1438,6 +1448,9 @@ export function createLocalStorageAdapter(options: LocalStorageAdapterOptions): 
       return removed;
     },
     async deleteMany(keys) {
+      if (!Array.isArray(keys)) {
+        throw new ValdevraStorageError('VALIDATION_FAILED', 'deleteMany keys must be an array', 400);
+      }
       let deleted = 0;
       for (const k of keys) {
         if (await this.delete(k)) deleted += 1;
@@ -1513,9 +1526,10 @@ export function createArtifactStorageAdapter(
   },
   options: { name?: string; kind?: StorageBackendKind; chunkSizeBytes?: number } = {}
 ): ObjectStorageAdapter {
-  const name = options.name?.trim() || 'artifact-bridge';
-  const kind = options.kind ?? 'artifact-bridge';
-  const chunkSizeBytes = normalizePositiveStorageInt(options.chunkSizeBytes, DEFAULT_CHUNK_SIZE, 256);
+  const safeOptions = isPlainRecord(options) ? options : {};
+  const name = typeof safeOptions.name === 'string' ? safeOptions.name.trim() || 'artifact-bridge' : 'artifact-bridge';
+  const kind = (safeOptions.kind as StorageBackendKind | undefined) ?? 'artifact-bridge';
+  const chunkSizeBytes = normalizePositiveStorageInt(safeOptions.chunkSizeBytes as number | undefined, DEFAULT_CHUNK_SIZE, 256);
 
   function toStorageMeta(art: ArtifactRecordMetadata): StorageObjectMetadata {
     const custom: Record<string, string | number | boolean> = {};
@@ -1546,7 +1560,11 @@ export function createArtifactStorageAdapter(
     if (typeof art.metadata?.[META_ACTORS_KEY] === 'string') {
       try {
         const parsed = JSON.parse(String(art.metadata[META_ACTORS_KEY]));
-        if (Array.isArray(parsed)) allowedActors = parsed.map(String);
+        if (Array.isArray(parsed)) {
+          allowedActors = parsed.filter(
+            (actor): actor is string => typeof actor === 'string' && actor.length > 0 && !CONTROL_CHAR_RE.test(actor)
+          );
+        }
       } catch {
         allowedActors = undefined;
       }
@@ -1714,6 +1732,9 @@ export function createArtifactStorageAdapter(
       return count > 0;
     },
     async deleteMany(keys) {
+      if (!Array.isArray(keys)) {
+        throw new ValdevraStorageError('VALIDATION_FAILED', 'deleteMany keys must be an array', 400);
+      }
       let deleted = 0;
       for (const k of keys) {
         if (await this.delete(k)) deleted += 1;
@@ -1810,10 +1831,14 @@ export function createArtifactBackendFromStorage(adapter: ObjectStorageAdapter):
   async function scanAllMetas(): Promise<StorageObjectMetadata[]> {
     const out: StorageObjectMetadata[] = [];
     let cursor: string | undefined;
+    const seenCursors = new Set<string>();
     for (let page = 0; page < 100; page++) {
       const res = await adapter.list({ cursor, limit: 250, includeExpired: true });
-      out.push(...res.objects);
-      if (!res.truncated || !res.cursor) break;
+      for (const obj of res.objects) {
+        out.push(obj);
+      }
+      if (!res.truncated || typeof res.cursor !== 'string' || !res.cursor || seenCursors.has(res.cursor)) break;
+      seenCursors.add(res.cursor);
       cursor = res.cursor;
     }
     return out;
@@ -1884,26 +1909,36 @@ export function createArtifactBackendFromStorage(adapter: ObjectStorageAdapter):
 }
 
 export function createStorageDisk(options: StorageDiskOptions = {}): StorageDisk {
-  const adapter = options.adapter ?? createMemoryStorageAdapter({ name: options.name ?? 'default' });
-  const name = options.name?.trim() || adapter.name || 'default';
-  const defaultAcl: StorageAcl = options.defaultAcl ?? 'private';
-  const validation = options.validation ?? {};
+  const safeOptions = isPlainRecord(options) ? options : {};
+  const adapter =
+    (safeOptions.adapter as ObjectStorageAdapter | undefined) ??
+    createMemoryStorageAdapter({ name: typeof safeOptions.name === 'string' ? safeOptions.name : 'default' });
+  const name = (typeof safeOptions.name === 'string' ? safeOptions.name.trim() : '') || adapter.name || 'default';
+  const defaultAcl: StorageAcl = (safeOptions.defaultAcl as StorageAcl | undefined) ?? 'private';
+  const validation = isPlainRecord(safeOptions.validation) ? (safeOptions.validation as StorageValidationPolicy) : {};
   const maxFileSizeBytes = normalizePositiveStorageInt(validation.maxFileSizeBytes, 25 * 1024 * 1024);
   const maxTotalBytes =
     validation.maxTotalBytes === undefined
       ? undefined
       : normalizePositiveStorageInt(validation.maxTotalBytes, 100 * 1024 * 1024);
-  const allowedMimes = validation.allowedMimeTypes?.map((m) => m.toLowerCase());
-  const blockedMimes = new Set(validation.blockedMimeTypes?.map((m) => m.toLowerCase()) ?? []);
+  const allowedMimes = Array.isArray(validation.allowedMimeTypes)
+    ? validation.allowedMimeTypes.filter((m): m is string => typeof m === 'string').map((m) => m.toLowerCase())
+    : undefined;
+  const blockedMimes = new Set(
+    Array.isArray(validation.blockedMimeTypes)
+      ? validation.blockedMimeTypes.filter((m): m is string => typeof m === 'string').map((m) => m.toLowerCase())
+      : []
+  );
   const blockedExts = new Set(
-    (validation.blockedExtensions ?? Array.from(BLOCKED_DEFAULT_EXTENSIONS)).map((e) =>
-      e.replace(/^\./, '').toLowerCase()
-    )
+    (Array.isArray(validation.blockedExtensions)
+      ? validation.blockedExtensions.filter((e): e is string => typeof e === 'string')
+      : Array.from(BLOCKED_DEFAULT_EXTENSIONS)
+    ).map((e) => e.replace(/^\./, '').toLowerCase())
   );
   const requireMagicByteMatch = validation.requireMagicByteMatch ?? true;
-  const defaultSigningSecret = options.signingSecret?.trim() || '';
-  const defaultSignedUrlTtlSeconds = normalizePositiveStorageInt(options.defaultSignedUrlTtlSeconds, 300);
-  const lifecycleRules = [...(options.lifecycleRules ?? [])];
+  const defaultSigningSecret = typeof safeOptions.signingSecret === 'string' ? safeOptions.signingSecret.trim() : '';
+  const defaultSignedUrlTtlSeconds = normalizePositiveStorageInt(safeOptions.defaultSignedUrlTtlSeconds as number | undefined, 300);
+  const lifecycleRules = Array.isArray(safeOptions.lifecycleRules) ? [...safeOptions.lifecycleRules] : [];
   const consumedTokenIds = new Map<string, number>();
 
   let closed = false;
@@ -1949,10 +1984,14 @@ export function createStorageDisk(options: StorageDiskOptions = {}): StorageDisk
   async function scanAllObjects(includeExpired = true): Promise<StorageObjectMetadata[]> {
     const out: StorageObjectMetadata[] = [];
     let cursor: string | undefined;
+    const seenCursors = new Set<string>();
     for (let page = 0; page < 200; page++) {
       const res = await adapter.list({ cursor, limit: 250, includeExpired });
-      out.push(...res.objects);
-      if (!res.truncated || !res.cursor) break;
+      for (const obj of res.objects) {
+        out.push(obj);
+      }
+      if (!res.truncated || typeof res.cursor !== 'string' || !res.cursor || seenCursors.has(res.cursor)) break;
+      seenCursors.add(res.cursor);
       cursor = res.cursor;
     }
     return out;
@@ -1964,8 +2003,8 @@ export function createStorageDisk(options: StorageDiskOptions = {}): StorageDisk
     target: StorageObjectMetadata | { key: string; ownerId?: string; tenantId?: string; acl?: StorageAcl }
   ): Promise<void> {
     const ctx: StorageAccessContext = { ...(context ?? {}), action };
-    if (options.authorize) {
-      const allowed = await options.authorize(action, ctx, target);
+    if (typeof safeOptions.authorize === 'function') {
+      const allowed = await (safeOptions.authorize as StorageAuthorizeHook)(action, ctx, target);
       if (!allowed) {
         ops.authDenials += 1;
         throw new ValdevraStorageError('FORBIDDEN', `Access denied for "${action}" on "${target.key}"`, 403);
@@ -2121,7 +2160,12 @@ export function createStorageDisk(options: StorageDiskOptions = {}): StorageDisk
 
   function computeExpiresAt(ttlSeconds?: number, explicitExpiresAt?: string | null): string | null {
     if (explicitExpiresAt !== undefined) {
-      if (explicitExpiresAt !== null && !Number.isFinite(Date.parse(explicitExpiresAt))) {
+      if (
+        explicitExpiresAt !== null &&
+        (typeof explicitExpiresAt !== 'string' ||
+          CONTROL_CHAR_RE.test(explicitExpiresAt) ||
+          !Number.isFinite(Date.parse(explicitExpiresAt)))
+      ) {
         throw new ValdevraStorageError('VALIDATION_FAILED', 'expiresAt must be a valid ISO timestamp', 400);
       }
       return explicitExpiresAt;
@@ -2131,11 +2175,11 @@ export function createStorageDisk(options: StorageDiskOptions = {}): StorageDisk
         throw new ValdevraStorageError('VALIDATION_FAILED', 'ttlSeconds must be a finite non-negative number', 400);
       }
       if (ttlSeconds > 0) {
-        const expMs = Date.now() + ttlSeconds * 1000;
-        if (!Number.isFinite(expMs) || expMs > 8_640_000_000_000_000) {
+        const expiresAt = toSafeIso(Date.now() + ttlSeconds * 1000);
+        if (!expiresAt) {
           throw new ValdevraStorageError('VALIDATION_FAILED', 'ttlSeconds exceeds valid date range', 400);
         }
-        return new Date(expMs).toISOString();
+        return expiresAt;
       }
     }
     return null;
@@ -2146,6 +2190,9 @@ export function createStorageDisk(options: StorageDiskOptions = {}): StorageDisk
     ensureOpen();
     ops.puts += 1;
     try {
+      if (!isPlainRecord(input)) {
+        throw new ValdevraStorageError('VALIDATION_FAILED', 'Storage put options must be a plain object', 400);
+      }
       const cleanKey = normalizeStorageKey(input.key);
       const existing = await adapter.head(cleanKey);
       const acl = input.acl ?? existing?.acl ?? defaultAcl;
@@ -2271,6 +2318,10 @@ export function createStorageDisk(options: StorageDiskOptions = {}): StorageDisk
 
   async function uploadFile(input: StorageUploadFileInput): Promise<StorageObjectMetadata> {
     ensureOpen();
+    if (!isPlainRecord(input) || typeof input.filename !== 'string' || !(input.bytes instanceof Uint8Array)) {
+      ops.validationRejections += 1;
+      throw new ValdevraStorageError('VALIDATION_FAILED', 'uploadFile requires a plain object with string filename and Uint8Array bytes', 400);
+    }
     const check = validateUploadFile({
       filename: input.filename,
       bytes: input.bytes,
@@ -2355,7 +2406,7 @@ export function createStorageDisk(options: StorageDiskOptions = {}): StorageDisk
       }
       const full = await adapter.get(cleanKey);
       if (!full) return null;
-      const sliced = sliceToStream(full.data, optionsArg.range, options.chunkSizeBytes);
+      const sliced = sliceToStream(full.data, optionsArg.range, safeOptions.chunkSizeBytes as number | undefined);
       return {
         metadata: meta,
         stream: sliced.stream,
@@ -2400,7 +2451,7 @@ export function createStorageDisk(options: StorageDiskOptions = {}): StorageDisk
     ensureOpen();
     ops.lists += 1;
     try {
-      if (options.authorize && listOptions.context) {
+      if (typeof safeOptions.authorize === 'function' && listOptions.context) {
         const prefixKey = listOptions.prefix ? normalizeStorageKey(listOptions.prefix, { allowPrefix: true }) : '*';
         await checkAccess('list', listOptions.context, { key: prefixKey });
       }
@@ -2447,6 +2498,9 @@ export function createStorageDisk(options: StorageDiskOptions = {}): StorageDisk
   }
 
   async function deleteMany(keys: string[], context?: StorageAccessContext): Promise<number> {
+    if (!Array.isArray(keys)) {
+      throw new ValdevraStorageError('VALIDATION_FAILED', 'deleteMany keys must be an array', 400);
+    }
     let removed = 0;
     for (const key of keys) {
       if (await remove(key, context)) removed += 1;
@@ -2459,12 +2513,14 @@ export function createStorageDisk(options: StorageDiskOptions = {}): StorageDisk
     const cleanPrefix = normalizeStorageKey(prefix, { allowPrefix: true });
     let removed = 0;
     let cursor: string | undefined;
+    const seenCursors = new Set<string>();
     for (let page = 0; page < 200; page++) {
       const res = await adapter.list({ prefix: cleanPrefix, cursor, limit: 200, includeExpired: true });
       for (const obj of res.objects) {
         if (await remove(obj.key, context)) removed += 1;
       }
-      if (!res.truncated || !res.cursor) break;
+      if (!res.truncated || typeof res.cursor !== 'string' || !res.cursor || seenCursors.has(res.cursor)) break;
+      seenCursors.add(res.cursor);
       cursor = res.cursor;
     }
     return removed;
@@ -2594,6 +2650,9 @@ export function createStorageDisk(options: StorageDiskOptions = {}): StorageDisk
 
   async function createSignedUrl(input: StorageSignedUrlOptions): Promise<StorageSignedUrlResult> {
     ensureOpen();
+    if (!isPlainRecord(input)) {
+      throw new ValdevraStorageError('VALIDATION_FAILED', 'createSignedUrl options must be a plain object', 400);
+    }
     const cleanKey = normalizeStorageKey(input.key);
     const action = input.action ?? 'read';
     const rawTtl = input.ttlSeconds ?? defaultSignedUrlTtlSeconds;
@@ -2601,11 +2660,10 @@ export function createStorageDisk(options: StorageDiskOptions = {}): StorageDisk
       throw new ValdevraStorageError('VALIDATION_FAILED', 'Signed URL ttlSeconds must be a finite number', 400);
     }
     const ttlSeconds = Math.max(1, Math.floor(rawTtl));
-    const expiresAtMs = Date.now() + ttlSeconds * 1000;
-    if (!Number.isFinite(expiresAtMs) || expiresAtMs > 8_640_000_000_000_000) {
+    const expiresAt = toSafeIso(Date.now() + ttlSeconds * 1000);
+    if (!expiresAt) {
       throw new ValdevraStorageError('VALIDATION_FAILED', 'Signed URL ttlSeconds exceeds valid date range', 400);
     }
-    const expiresAt = new Date(expiresAtMs).toISOString();
 
     const meta = await adapter.head(cleanKey);
     if (action === 'read' && meta) {
@@ -2722,7 +2780,10 @@ export function createStorageDisk(options: StorageDiskOptions = {}): StorageDisk
       secret?: string;
     } = {}
   ): Promise<SignedStorageClaims | null> {
-    const secret = verifyOptions.secret?.trim() || defaultSigningSecret;
+    const safeVerifyOptions = isPlainRecord(verifyOptions) ? verifyOptions : {};
+    const secret =
+      (typeof safeVerifyOptions.secret === 'string' ? safeVerifyOptions.secret.trim() : '') ||
+      defaultSigningSecret;
     if (!secret || typeof token !== 'string' || !token) return null;
     const dot = token.lastIndexOf('.');
     if (dot <= 0) return null;
@@ -2781,13 +2842,14 @@ export function createStorageDisk(options: StorageDiskOptions = {}): StorageDisk
     }
 
     if (claims.singleUse) {
+      if (typeof claims.jti !== 'string' || !claims.jti) return null;
       for (const [id, exp] of consumedTokenIds.entries()) {
         if (exp <= nowSec) consumedTokenIds.delete(id);
       }
       if (consumedTokenIds.has(claims.jti)) {
         throw new ValdevraStorageError('TOKEN_REPLAYED', 'Single-use signed storage token has already been used', 403);
       }
-      if (verifyOptions.consume !== false) {
+      if (safeVerifyOptions.consume !== false) {
         consumedTokenIds.set(claims.jti, claims.exp);
       }
     }
@@ -2806,10 +2868,14 @@ export function createStorageDisk(options: StorageDiskOptions = {}): StorageDisk
         const trimmed = rawUrl.trim();
         if (!HTTP_HIER_RE.test(trimmed)) return null;
         parsed = new URL(trimmed);
-      } else {
+      } else if (rawUrl && typeof rawUrl === 'object' && 'searchParams' in rawUrl && typeof rawUrl.protocol === 'string') {
         parsed = rawUrl;
+      } else {
+        return null;
       }
-      if (parsed.username || parsed.password) return null;
+      if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
+        return null;
+      }
     } catch {
       return null;
     }
@@ -2915,7 +2981,7 @@ export function createStorageDisk(options: StorageDiskOptions = {}): StorageDisk
       : (async () => {
           const obj = await adapter.get(cleanKey);
           if (!obj) return null;
-          const sliced = sliceToStream(obj.data, byteRange, options.chunkSizeBytes);
+          const sliced = sliceToStream(obj.data, byteRange, safeOptions.chunkSizeBytes as number | undefined);
           return {
             metadata: meta,
             stream: sliced.stream,
@@ -2944,8 +3010,9 @@ export function createStorageDisk(options: StorageDiskOptions = {}): StorageDisk
     ) => Promise<StorageAccessContext | undefined> | StorageAccessContext | undefined;
     allowDirectAuthenticatedRoutes?: boolean;
   } = {}) {
-    const basePath = (handlerOptions.basePath ?? '/storage').replace(/\/+$/, '');
-    const allowDirect = handlerOptions.allowDirectAuthenticatedRoutes ?? true;
+    const safeHandlerOptions = isPlainRecord(handlerOptions) ? handlerOptions : {};
+    const basePath = (typeof safeHandlerOptions.basePath === 'string' ? safeHandlerOptions.basePath : '/storage').replace(/\/+$/, '');
+    const allowDirect = (safeHandlerOptions.allowDirectAuthenticatedRoutes as boolean | undefined) ?? true;
 
     return async function storageHttpHandler(request: Request): Promise<Response> {
       try {
@@ -2984,12 +3051,43 @@ export function createStorageDisk(options: StorageDiskOptions = {}): StorageDisk
                 headers: { 'content-type': 'application/json' },
               });
             }
+            if (CONTROL_CHAR_RE.test(pathTail)) {
+              return new Response(JSON.stringify({ error: 'Object key contains invalid control characters', code: 'INVALID_KEY' }), {
+                status: 400,
+                headers: { 'content-type': 'application/json' },
+              });
+            }
           }
+        }
+        if (keyQuery && CONTROL_CHAR_RE.test(keyQuery)) {
+          return new Response(JSON.stringify({ error: 'Object key contains invalid control characters', code: 'INVALID_KEY' }), {
+            status: 400,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (keyQuery && pathTail && keyQuery !== pathTail) {
+          return new Response(
+            JSON.stringify({
+              error: 'Conflicting storage object key between path and query parameter',
+              code: 'INVALID_KEY',
+            }),
+            { status: 400, headers: { 'content-type': 'application/json' } }
+          );
         }
         const keyFromUrl = keyQuery || pathTail;
 
         if (token) {
-          const expectedAction = method === 'PUT' || method === 'POST' ? 'write' : 'read';
+          let expectedAction: 'read' | 'write';
+          if (method === 'GET' || method === 'HEAD') {
+            expectedAction = 'read';
+          } else if (method === 'PUT' || method === 'POST') {
+            expectedAction = 'write';
+          } else {
+            return new Response('Method Not Allowed', {
+              status: 405,
+              headers: { allow: 'GET, HEAD, PUT, POST' },
+            });
+          }
           const claims = await verifySignedToken(token, {
             expectedAction,
             ...(keyFromUrl ? { expectedKey: keyFromUrl } : {}),
@@ -3011,8 +3109,7 @@ export function createStorageDisk(options: StorageDiskOptions = {}): StorageDisk
 
           const effectiveMaxBytes =
             claims.maxBytes !== undefined ? Math.min(claims.maxBytes, maxFileSizeBytes) : maxFileSizeBytes;
-          const declaredLen = Number(request.headers.get('content-length'));
-          if (Number.isFinite(declaredLen) && declaredLen > effectiveMaxBytes) {
+          if (isContentLengthExceeded(request.headers.get('content-length'), effectiveMaxBytes)) {
             return new Response(
               JSON.stringify({ error: `Payload exceeds signed maxBytes (${effectiveMaxBytes}B)` }),
               { status: 413, headers: { 'content-type': 'application/json' } }
@@ -3038,7 +3135,7 @@ export function createStorageDisk(options: StorageDiskOptions = {}): StorageDisk
           if (
             claims.allowedMimeTypes &&
             claims.allowedMimeTypes.length > 0 &&
-            !claims.allowedMimeTypes.map((m) => m.toLowerCase()).includes(reqMime)
+            !claims.allowedMimeTypes.map((m) => normalizeMime(m)).includes(reqMime)
           ) {
             return new Response(
               JSON.stringify({ error: `Content-type "${reqMime}" is not allowed by signed token` }),
@@ -3068,18 +3165,38 @@ export function createStorageDisk(options: StorageDiskOptions = {}): StorageDisk
           });
         }
 
-        const actor = handlerOptions.resolveActor ? await handlerOptions.resolveActor(request) : undefined;
+        const actor =
+          typeof safeHandlerOptions.resolveActor === 'function'
+            ? await (safeHandlerOptions.resolveActor as (request: Request) => Promise<StorageAccessContext | undefined> | StorageAccessContext | undefined)(request)
+            : undefined;
         if (!keyFromUrl) {
-          if (method === 'GET') {
+          if (method === 'GET' || method === 'HEAD') {
             const prefix = url.searchParams.get('prefix') ?? undefined;
-            const limitParam = url.searchParams.get('limit');
+            const limitParam = url.searchParams.get('limit')?.trim() ?? null;
+            let limit: number | undefined;
+            if (limitParam !== null && limitParam !== '') {
+              if (!/^\d+$/.test(limitParam)) {
+                return new Response(JSON.stringify({ error: 'Invalid limit query parameter' }), {
+                  status: 400,
+                  headers: { 'content-type': 'application/json' },
+                });
+              }
+              const parsedLimit = Number(limitParam);
+              if (!Number.isSafeInteger(parsedLimit) || parsedLimit <= 0) {
+                return new Response(JSON.stringify({ error: 'Invalid limit query parameter' }), {
+                  status: 400,
+                  headers: { 'content-type': 'application/json' },
+                });
+              }
+              limit = Math.min(parsedLimit, 1000);
+            }
             const listed = await list({
               prefix,
               cursor: url.searchParams.get('cursor') ?? undefined,
-              limit: limitParam ? Number(limitParam) : undefined,
+              limit,
               context: actor,
             });
-            return new Response(JSON.stringify(listed), {
+            return new Response(method === 'HEAD' ? null : JSON.stringify(listed), {
               status: 200,
               headers: { 'content-type': 'application/json' },
             });
@@ -3094,8 +3211,7 @@ export function createStorageDisk(options: StorageDiskOptions = {}): StorageDisk
           return serveDownloadResponse(request, keyFromUrl, { actor });
         }
         if (method === 'PUT' || method === 'POST') {
-          const declaredLen = Number(request.headers.get('content-length'));
-          if (Number.isFinite(declaredLen) && declaredLen > maxFileSizeBytes) {
+          if (isContentLengthExceeded(request.headers.get('content-length'), maxFileSizeBytes)) {
             return new Response(
               JSON.stringify({ error: `Payload exceeds maxFileSizeBytes (${maxFileSizeBytes}B)` }),
               { status: 413, headers: { 'content-type': 'application/json' } }
@@ -3131,7 +3247,10 @@ export function createStorageDisk(options: StorageDiskOptions = {}): StorageDisk
           return new Response(null, { status: 204 });
         }
 
-        return new Response('Method Not Allowed', { status: 405 });
+        return new Response('Method Not Allowed', {
+          status: 405,
+          headers: { allow: 'GET, HEAD, PUT, POST, DELETE' },
+        });
       } catch (err) {
         if (err instanceof ValdevraStorageError) {
           return new Response(JSON.stringify({ error: err.message, code: err.code }), {
@@ -3269,12 +3388,13 @@ export async function checkStorageHealth(
   disk: StorageDisk,
   options: StorageHealthOptions = {}
 ): Promise<StorageHealthReport> {
+  const safeOptions = isPlainRecord(options) ? options : {};
   const startedAt = performance.now();
-  const timeoutMs = Math.min(2_147_483_647, normalizePositiveStorageInt(options.timeoutMs, 2000, 10));
+  const timeoutMs = Math.min(MAX_SAFE_TIMER_MS, normalizePositiveStorageInt(safeOptions.timeoutMs as number | undefined, 2000, 10));
   const degradedThreshold =
-    options.degradedUtilizationThreshold !== undefined &&
-    Number.isFinite(options.degradedUtilizationThreshold)
-      ? Math.min(1, Math.max(0.01, options.degradedUtilizationThreshold))
+    typeof safeOptions.degradedUtilizationThreshold === 'number' &&
+    Number.isFinite(safeOptions.degradedUtilizationThreshold)
+      ? Math.min(1, Math.max(0.01, safeOptions.degradedUtilizationThreshold))
       : 0.9;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -3282,7 +3402,7 @@ export async function checkStorageHealth(
     if (typeof disk.adapter.ping === 'function') {
       await disk.adapter.ping();
     }
-    if (options.roundtripTest) {
+    if (safeOptions.roundtripTest) {
       const probeKey = `__health__/${randomTokenHex(8)}.txt`;
       const probeBytes = utf8.encode('ok');
       const sha256 = await computeSha256(probeBytes);
@@ -3386,6 +3506,7 @@ export function createStorageRegistry(): StorageRegistry {
 
   const registry: StorageRegistry = {
     register(name, disk, options = {}) {
+      const safeOpts = isPlainRecord(options) ? options : {};
       const cleanName = typeof name === 'string' ? name.trim() : '';
       if (!cleanName || UNSAFE_STORAGE_META_KEYS.has(cleanName)) {
         throw new ValdevraStorageError(
@@ -3395,17 +3516,17 @@ export function createStorageRegistry(): StorageRegistry {
         );
       }
       disks.set(cleanName, disk);
-      if (options.default || defaultName === null) {
+      if (safeOpts.default || defaultName === null) {
         defaultName = cleanName;
       }
       return registry;
     },
     get(name) {
-      const key = name?.trim() || defaultName;
+      const key = (typeof name === 'string' ? name.trim() : '') || defaultName;
       return key ? disks.get(key) : undefined;
     },
     require(name) {
-      const targetName = name?.trim() || defaultName || '<default>';
+      const targetName = (typeof name === 'string' ? name.trim() : '') || defaultName || '<default>';
       const found = registry.get(name);
       if (!found) {
         throw new ValdevraStorageError('DISK_NOT_FOUND', `Storage disk "${targetName}" is not registered`, 404);
@@ -3413,7 +3534,7 @@ export function createStorageRegistry(): StorageRegistry {
       return found;
     },
     has(name) {
-      return disks.has(name.trim());
+      return typeof name === 'string' && disks.has(name.trim());
     },
     list() {
       return Array.from(disks.entries()).map(([name, disk]) => ({
@@ -3423,14 +3544,15 @@ export function createStorageRegistry(): StorageRegistry {
       }));
     },
     setDefault(name) {
-      const cleanName = name.trim();
-      if (!disks.has(cleanName)) {
-        throw new ValdevraStorageError('DISK_NOT_FOUND', `Storage disk "${cleanName}" is not registered`, 404);
+      const cleanName = typeof name === 'string' ? name.trim() : '';
+      if (!cleanName || !disks.has(cleanName)) {
+        throw new ValdevraStorageError('DISK_NOT_FOUND', `Storage disk "${String(name)}" is not registered`, 404);
       }
       defaultName = cleanName;
       return registry;
     },
     unregister(name) {
+      if (typeof name !== 'string') return false;
       const cleanName = name.trim();
       const deleted = disks.delete(cleanName);
       if (deleted && defaultName === cleanName) {

@@ -78,7 +78,13 @@ function normalizeUniqueFields(
   defaultFields: ScaffoldFieldSpec[],
   fallbackName: string
 ): ScaffoldFieldSpec[] {
-  const source = fields && fields.length > 0 ? fields : defaultFields;
+  const validFields = Array.isArray(fields)
+    ? fields.filter(
+        (f): f is ScaffoldFieldSpec =>
+          Boolean(f) && typeof f === 'object' && !Array.isArray(f) && typeof f.name === 'string'
+      )
+    : [];
+  const source = validFields.length > 0 ? validFields : defaultFields;
   const seen = new Set<string>();
   return source.map((f) => {
     const base = sanitizeIdentifier(f.name, fallbackName);
@@ -153,10 +159,12 @@ function fieldToValidatorExpression(field: ScaffoldFieldSpec): string {
   } else if (field.type === 'boolean') {
     expr = 'v.boolean()';
   } else if (field.type === 'enum') {
-    const vals = (field.enumValues && field.enumValues.length > 0
-      ? field.enumValues
-      : ['active', 'archived']
-    ).map((val) => `'${escapeSingleQuoted(val)}'`);
+    const cleanEnums = Array.isArray(field.enumValues)
+      ? field.enumValues.filter((val): val is string => typeof val === 'string')
+      : [];
+    const vals = (cleanEnums.length > 0 ? cleanEnums : ['active', 'archived']).map(
+      (val) => `'${escapeSingleQuoted(val)}'`
+    );
     expr = `v.enum([${vals.join(', ')}])`;
   }
 
@@ -170,7 +178,9 @@ function sampleValueForField(field: ScaffoldFieldSpec): string {
   if (field.type === 'string') {
     const base = `sample_${sanitizeIdentifier(field.name, 'field')}`;
     const minLen =
-      field.min !== undefined && Number.isFinite(field.min) ? Math.max(0, Math.floor(field.min)) : 0;
+      field.min !== undefined && Number.isFinite(field.min)
+        ? Math.min(1024, Math.max(0, Math.floor(field.min)))
+        : 0;
     const maxLen =
       field.max !== undefined && Number.isFinite(field.max) ? Math.max(0, Math.floor(field.max)) : undefined;
     let out = base.length < minLen ? base.padEnd(minLen, 'x') : base;
@@ -189,7 +199,10 @@ function sampleValueForField(field: ScaffoldFieldSpec): string {
     return String(num);
   }
   if (field.type === 'boolean') return 'true';
-  const firstEnum = field.enumValues?.[0] ?? 'active';
+  const cleanEnums = Array.isArray(field.enumValues)
+    ? field.enumValues.filter((val): val is string => typeof val === 'string')
+    : [];
+  const firstEnum = cleanEnums[0] ?? 'active';
   return `'${escapeSingleQuoted(firstEnum)}'`;
 }
 
@@ -197,7 +210,10 @@ function tsTypeForField(field: ScaffoldFieldSpec): string {
   if (field.type === 'number') return 'number';
   if (field.type === 'boolean') return 'boolean';
   if (field.type === 'enum') {
-    return (field.enumValues?.length ? field.enumValues : ['active', 'archived'])
+    const cleanEnums = Array.isArray(field.enumValues)
+      ? field.enumValues.filter((val): val is string => typeof val === 'string')
+      : [];
+    return (cleanEnums.length ? cleanEnums : ['active', 'archived'])
       .map((x) => `'${escapeSingleQuoted(x)}'`)
       .join(' | ');
   }
@@ -372,7 +388,10 @@ export function generatePluginScaffold(spec: PluginScaffoldSpec): GeneratedScaff
   const sdkVersion = escapeSingleQuoted(spec.sdkVersion ?? '^1.0.0');
   const safeName = escapeSingleQuoted(spec.name);
   const safeAuthor = escapeSingleQuoted(spec.author ?? 'Valdevra SDK Developer');
-  const permissions = spec.permissions && spec.permissions.length > 0 ? spec.permissions : ['telemetry:read'];
+  const rawPermissions = Array.isArray(spec.permissions)
+    ? spec.permissions.filter((p): p is string => typeof p === 'string' && p.length > 0)
+    : [];
+  const permissions = rawPermissions.length > 0 ? rawPermissions : ['telemetry:read'];
   const extensionPointId = escapeSingleQuoted(spec.extensionPointId?.trim() || 'vwf:middleware');
   const permissionsLiteral = permissions.map((p) => `'${escapeSingleQuoted(p)}'`).join(', ');
 
@@ -603,7 +622,8 @@ export function ${pascal}({ title = '${pascal}', initialCount = 0 }: ${pascal}Pr
 }
 `;
 
-  const testFile = `import test from 'node:test';
+  const testFile = `import React from 'react';
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ${pascal} } from '../components/${pascal}.tsx';
@@ -836,12 +856,10 @@ export function generateAgentScaffold(spec: AgentScaffoldSpec): GeneratedScaffol
   const includeTool = spec.withTool !== false;
   const aiAgentsImport = escapeSingleQuoted(spec.aiAgentsImportPath ?? '@valdevra/ai-agents');
   const aiCoreImport = escapeSingleQuoted(spec.aiCoreImportPath ?? '@valdevra/ai-core');
-  const aiModelsImport = escapeSingleQuoted(spec.aiModelsImportPath ?? '@valdevra/ai-models');
   const coreImport = escapeSingleQuoted(spec.coreImportPath ?? '@valdevra/core');
 
   const agentFile = `import { v } from '${coreImport}';
-import { defineTool } from '${aiCoreImport}';
-import { createModelRegistry, type AiModelAdapter } from '${aiModelsImport}';
+import { createModelRegistry, defineTool, type AiModelAdapter } from '${aiCoreImport}';
 import { createLlmAgent, createRunner } from '${aiAgentsImport}';
 
 ${
@@ -893,7 +911,7 @@ export function create${pascal}Runner(adapter?: AiModelAdapter) {
 
   const testFile = `import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createMockModel } from '${aiModelsImport}';
+import { createMockModel } from '${aiCoreImport}';
 import { create${pascal}Runner } from '../agents/${slug}.agent.ts';
 
 test('${pascal} agent executes turn cleanly with mock adapter', async () => {
@@ -973,11 +991,27 @@ export const ${camel}Tool = defineTool({
 
   const testFile = `import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createToolContext } from '${aiCoreImport}';
+import { ValdevraAiError, type AiToolContext } from '${aiCoreImport}';
 import { ${camel}Tool } from '../tools/${slug}.tool.ts';
 
 test('${snake} tool validates input and returns structured output', async () => {
-  const ctx = createToolContext({ agentName: 'test-agent', callId: 'call_1' });
+  const state = new Map<string, unknown>();
+  const ctx: AiToolContext = {
+    invocationId: 'inv_1',
+    callId: 'call_1',
+    agentName: 'test-agent',
+    signal: new AbortController().signal,
+    grantedPermissions: new Set(),
+    assertPermission: () => {},
+    getState: <T = unknown>(key: string) => state.get(key) as T | undefined,
+    setState: (key: string, value: unknown) => {
+      state.set(key, value);
+    },
+    reportProgress: () => {},
+    requestApproval: (reason?: string): never => {
+      throw new ValdevraAiError('APPROVAL_REQUIRED', reason ?? 'Approval required');
+    },
+  };
   const parsed = await ${camel}Tool.validateInput({
 ${sampleArgs}
   });
@@ -996,6 +1030,7 @@ export interface WorkflowScaffoldSpec {
   workflowName: string;
   mode?: 'sequential' | 'parallel' | 'graph';
   aiAgentsImportPath?: string;
+  aiCoreImportPath?: string;
   aiModelsImportPath?: string;
 }
 
@@ -1005,7 +1040,7 @@ export function generateWorkflowScaffold(spec: WorkflowScaffoldSpec): GeneratedS
   const pascal = toPascalCase(slug.replace(/-/g, '_'));
   const mode = spec.mode ?? 'sequential';
   const aiAgentsImport = escapeSingleQuoted(spec.aiAgentsImportPath ?? '@valdevra/ai-agents');
-  const aiModelsImport = escapeSingleQuoted(spec.aiModelsImportPath ?? '@valdevra/ai-models');
+  const aiCoreImport = escapeSingleQuoted(spec.aiCoreImportPath ?? '@valdevra/ai-core');
 
   const body =
     mode === 'parallel'
@@ -1038,14 +1073,9 @@ export function generateWorkflowScaffold(spec: WorkflowScaffoldSpec): GeneratedS
   return createGraphAgent({
     name: '${slug}',
     description: '${pascal} graph workflow',
-    entryNode: 'triage',
     nodes: [
       { id: 'triage', agent: triage },
-      { id: 'resolve', agent: resolve },
-    ],
-    edges: [
-      { from: 'triage', to: 'resolve' },
-      { from: 'resolve', to: 'END' },
+      { id: 'resolve', agent: resolve, dependsOn: ['triage'] },
     ],
   });`
       : `  const planner = createLlmAgent({
@@ -1070,7 +1100,7 @@ export function generateWorkflowScaffold(spec: WorkflowScaffoldSpec): GeneratedS
   createRunner,
   ${mode === 'parallel' ? 'createParallelAgent' : mode === 'graph' ? 'createGraphAgent' : 'createSequentialAgent'},
 } from '${aiAgentsImport}';
-import type { AiModelAdapter } from '${aiModelsImport}';
+import type { AiModelAdapter } from '${aiCoreImport}';
 
 export function create${pascal}Workflow(model: AiModelAdapter | string) {
 ${body}
@@ -1086,7 +1116,7 @@ export function create${pascal}Runner(model: AiModelAdapter) {
 
   const testFile = `import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createMockModel } from '${aiModelsImport}';
+import { createMockModel } from '${aiCoreImport}';
 import { create${pascal}Runner } from '../workflows/${slug}.workflow.ts';
 
 test('${pascal} (${mode}) workflow orchestrates sub-agents deterministically', async () => {
@@ -1112,6 +1142,7 @@ export interface EvalScaffoldSpec {
   evalName: string;
   aiEvalsImportPath?: string;
   aiAgentsImportPath?: string;
+  aiCoreImportPath?: string;
   aiModelsImportPath?: string;
 }
 
@@ -1121,7 +1152,7 @@ export function generateEvalScaffold(spec: EvalScaffoldSpec): GeneratedScaffoldF
   const pascal = toPascalCase(slug.replace(/-/g, '_'));
   const aiEvalsImport = escapeSingleQuoted(spec.aiEvalsImportPath ?? '@valdevra/ai-evals');
   const aiAgentsImport = escapeSingleQuoted(spec.aiAgentsImportPath ?? '@valdevra/ai-agents');
-  const aiModelsImport = escapeSingleQuoted(spec.aiModelsImportPath ?? '@valdevra/ai-models');
+  const aiCoreImport = escapeSingleQuoted(spec.aiCoreImportPath ?? '@valdevra/ai-core');
 
   const evalFile = `import {
   defineEvalDataset,
@@ -1160,7 +1191,7 @@ export async function run${pascal}Evaluation(runner: AiEvalRunnerLike) {
   const testFile = `import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createLlmAgent, createRunner } from '${aiAgentsImport}';
-import { createMockModel } from '${aiModelsImport}';
+import { createMockModel } from '${aiCoreImport}';
 import { run${pascal}Evaluation } from '../evals/${slug}.eval.ts';
 
 test('${pascal} evaluation suite passes offline assertions', async () => {
@@ -1197,7 +1228,7 @@ export function generateMcpServerScaffold(spec: McpServerScaffoldSpec): Generate
 
   const mcpFile = `import { v } from '${coreImport}';
 import { defineTool } from '${aiCoreImport}';
-import { createMcpFetchHandler, createMcpServer } from '${aiProtocolsImport}';
+import { createMcpServer } from '${aiProtocolsImport}';
 
 export const ${camel}HealthTool = defineTool({
   name: '${camel}_ping',
@@ -1214,7 +1245,7 @@ export function create${pascal}McpServer() {
     version: '1.0.0',
     tools: [${camel}HealthTool],
   });
-  const handler = createMcpFetchHandler(server);
+  const handler = server.createFetchHandler();
   return { server, handler };
 }
 `;
@@ -1561,10 +1592,17 @@ export function generateI18nScaffold(spec: I18nScaffoldSpec): GeneratedScaffoldF
   const pascal = toPascalCase(slug.replace(/-/g, '_'));
   const camel = toCamelCase(slug.replace(/-/g, '_'));
   const coreImport = escapeSingleQuoted(spec.coreImportPath ?? '@valdevra/core');
-  const locales =
-    spec.locales && spec.locales.length > 0
-      ? Array.from(new Set(spec.locales.map((l) => l.trim()).filter(Boolean)))
-      : ['en', 'es', 'ar'];
+  const cleanLocales = Array.isArray(spec.locales)
+    ? Array.from(
+        new Set(
+          spec.locales
+            .filter((l): l is string => typeof l === 'string')
+            .map((l) => l.trim())
+            .filter(Boolean)
+        )
+      )
+    : [];
+  const locales = cleanLocales.length > 0 ? cleanLocales : ['en', 'es', 'ar'];
   const defaultLocale = locales[0] ?? 'en';
   const safeDefaultLocale = escapeSingleQuoted(defaultLocale);
 
@@ -1660,9 +1698,12 @@ export function generateModuleScaffold(spec: ModuleScaffoldSpec): GeneratedScaff
   const pascal = toPascalCase(slug.replace(/-/g, '_'));
   const coreImport = escapeSingleQuoted(spec.coreImportPath ?? '@valdevra/core');
   const version = escapeSingleQuoted(spec.version ?? '1.0.0');
-  const dependencies = (spec.dependencies ?? [])
-    .map((d) => d.trim())
-    .filter(Boolean);
+  const dependencies = Array.isArray(spec.dependencies)
+    ? spec.dependencies
+        .filter((d): d is string => typeof d === 'string')
+        .map((d) => d.trim())
+        .filter(Boolean)
+    : [];
   const depsArrayLiteral = dependencies.map((d) => `'${escapeSingleQuoted(d)}'`).join(', ');
 
   const moduleFile = `import { createToken, defineModule } from '${coreImport}';

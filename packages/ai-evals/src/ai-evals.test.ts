@@ -585,4 +585,406 @@ test('@valdevra/ai-evals ADR-247: createLlmJudgeMetric strips prototype keys and
   assert.ok(deepScore.reason.includes('non-JSON output'));
 });
 
+test('@valdevra/ai-evals ADR-265: single-pass PII guardrail records matchedLabels even when replacement equals matched text', () => {
+  const guard = createPiiRedactionGuardrail({
+    mode: 'block',
+    rules: [{ label: 'token', pattern: /TOK_123/g, replacement: 'TOK_123' }],
+  });
+  const verdict = guard.evaluateInput!(createTextMessage('user', 'leak TOK_123 here'), {} as never) as {
+    allowed: boolean;
+    reason?: string;
+  };
+  assert.equal(verdict.allowed, false);
+  assert.ok(verdict.reason?.includes('token'));
+});
 
+test('@valdevra/ai-evals ADR-304: sticky (/y and /gy) PII rules redact occurrences after index 0', () => {
+  const stickyRule = /TOK_[0-9]+/y;
+  const stickyGlobalRule = /KEY_[0-9]+/gy;
+  stickyRule.lastIndex = 5;
+  stickyGlobalRule.lastIndex = 5;
+  const guard = createPiiRedactionGuardrail({
+    mode: 'redact',
+    rules: [
+      { label: 'tok', pattern: stickyRule, replacement: '[TOK]' },
+      { label: 'key', pattern: stickyGlobalRule, replacement: '[KEY]' },
+    ],
+  });
+  const verdict = guard.evaluateInput!(
+    createTextMessage('user', 'prefix TOK_42 middle KEY_99 and TOK_7'),
+    {} as never
+  ) as { allowed: boolean; modifiedText?: string };
+  assert.equal(verdict.allowed, true);
+  assert.equal(verdict.modifiedText, 'prefix [TOK] middle [KEY] and [TOK]');
+  assert.equal(stickyRule.lastIndex, 5);
+  assert.equal(stickyGlobalRule.lastIndex, 5);
+});
+
+test('@valdevra/ai-evals ADR-309: eval and llmAgent append events and compacted messages iteratively without spread overflow', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { resolve } = await import('node:path');
+  const evalSrc = readFileSync(resolve(process.cwd(), 'src/valdevra/ai/evals/eval.ts'), 'utf8');
+  const agentSrc = readFileSync(resolve(process.cwd(), 'src/valdevra/ai/agents/llmAgent.ts'), 'utf8');
+  assert.equal(/allEvents\.push\(\.\.\./.test(evalSrc), false);
+  assert.equal(/messages\.push\(\.\.\./.test(agentSrc), false);
+
+  const { runAgentEvaluation } = await import('../../../src/valdevra/ai/evals/eval.ts');
+  const hugeEvents = Array.from({ length: 150_000 }, (_, i) => ({
+    id: `ev-${i}`,
+    invocationId: 'inv-309',
+    timestamp: '2026-12-27T00:00:00.000Z',
+    author: 'agent',
+    kind: 'model_response' as const,
+    actions: { stateDelta: {} },
+  }));
+  const report = await runAgentEvaluation({
+    dataset: {
+      id: 'adr-309-suite',
+      name: 'ADR-309 suite',
+      cases: [{ id: 'c1', turns: ['hi'], expectedFinalText: 'ok' }],
+    },
+    runner: {
+      run: async () => ({
+        sessionId: 's-309',
+        invocationId: 'inv-309',
+        finalText: 'ok',
+        state: {},
+        events: hugeEvents,
+        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+      }),
+    } as never,
+  });
+  assert.equal(report.totalCases, 1);
+  assert.equal(report.caseResults[0].passed, true);
+});
+
+test('@valdevra/ai-evals ADR-315: replay stream, observability report, and tool trajectory guard malformed parts', async () => {
+  const { createReplayModelAdapter } = await import('../../../src/valdevra/ai/evals/replay.ts');
+  const { inspectAgentEvents } = await import('../../../src/valdevra/ai/evals/observability.ts');
+  const { extractObservedToolTrajectory } = await import('../../../src/valdevra/ai/evals/eval.ts');
+  const { createAiEvent } = await import('../../../src/valdevra/ai/events.ts');
+
+  const replay = createReplayModelAdapter({
+    version: 1,
+    agentName: 'demo',
+    recordedAt: '2026-12-27T00:00:00.000Z',
+    modelTurns: [
+      {
+        index: 0,
+        messageCount: 1,
+        requestHash: 'h',
+        response: {
+          model: 'replay:demo',
+          provider: 'replay',
+          finishReason: 'stop',
+          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+          message: { role: 'assistant', parts: [null, { type: 'text', text: 99 }, { type: 'text', text: 'ok' }] as never },
+        },
+      },
+    ],
+    toolCalls: [],
+  } as never);
+  const chunks: string[] = [];
+  for await (const chunk of replay.generateStream!({ model: replay.id, messages: [] })) {
+    if (chunk.deltaText) chunks.push(chunk.deltaText);
+  }
+  assert.equal(chunks.join(''), 'ok');
+
+  const events = [
+    createAiEvent({
+      invocationId: 'inv-315',
+      sessionId: 'sess-315',
+      author: 'agent',
+      kind: 'model_response',
+      content: { role: 'assistant', parts: 'not-an-array' as never },
+    }),
+    createAiEvent({
+      invocationId: 'inv-315',
+      sessionId: 'sess-315',
+      author: 'agent',
+      kind: 'tool_result',
+      content: {
+        role: 'tool',
+        parts: [null, { type: 'toolResult', callId: 'c1', name: 123, output: null }, { type: 'toolResult', callId: 'c2', name: 'ping', output: 'pong' }] as never,
+      },
+    }),
+  ];
+  assert.deepEqual(extractObservedToolTrajectory(events), ['ping']);
+  const report = inspectAgentEvents(events);
+  assert.deepEqual(report.toolTrajectory, ['ping']);
+});
+
+test('@valdevra/ai-evals ADR-327: PII guardrail fails closed when tool args exceed MAX_GUARDRAIL_WALK_DEPTH', () => {
+  let deep: Record<string, unknown> = { email: 'secret@example.com' };
+  for (let i = 0; i < 66; i++) {
+    deep = { nested: deep };
+  }
+
+  const redactGuard = createPiiRedactionGuardrail({ mode: 'redact' });
+  const redactVerdict = redactGuard.evaluateToolCall!({} as never, deep, {} as never) as {
+    allowed: boolean;
+    modifiedArgs?: Record<string, unknown>;
+  };
+  assert.equal(redactVerdict.allowed, true);
+  assert.ok(redactVerdict.modifiedArgs);
+  const serialized = JSON.stringify(redactVerdict.modifiedArgs);
+  assert.equal(serialized.includes('secret@example.com'), false);
+  assert.ok(serialized.includes('[MaxDepth]'));
+
+  const blockGuard = createPiiRedactionGuardrail({ mode: 'block' });
+  const blockVerdict = blockGuard.evaluateToolCall!({} as never, deep, {} as never) as {
+    allowed: boolean;
+    reason?: string;
+  };
+  assert.equal(blockVerdict.allowed, false);
+  assert.ok(blockVerdict.reason?.includes('max_depth_exceeded'));
+});
+
+test('@valdevra/ai-evals ADR-332: observability isolates colliding callIds across invocations and eval retains usage on throw', async () => {
+  const obs = createAiObservabilityPlugin({ service: 'dup-callid' });
+  const tool = defineTool({ name: 'fetch', description: 'Fetch', execute: () => ({ ok: true }) });
+  const ctxA = { invocationId: 'inv-1', agentName: 'agentA', callId: 'call_1' } as never;
+  const ctxB = { invocationId: 'inv-2', agentName: 'agentB', callId: 'call_1' } as never;
+
+  const startMsg = createTextMessage('user', 'go');
+  await obs.plugin.onRunStart!(ctxA, startMsg);
+  await obs.plugin.onRunStart!(ctxB, startMsg);
+  await obs.plugin.beforeTool!(tool, {}, ctxA);
+  await obs.plugin.beforeTool!(tool, {}, ctxB);
+  await obs.plugin.afterTool!(tool, {}, { ok: true }, ctxA);
+  await obs.plugin.onError!(ctxB, new Error('B failed'));
+  await obs.plugin.onRunEnd!(ctxA, []);
+
+  const traces = obs.getTraces();
+  const traceA = traces.find((t) => t.rootName === 'ai.run:agentA');
+  const traceB = traces.find((t) => t.rootName === 'ai.run:agentB');
+  assert.equal(traceA?.spans.find((s) => s.name === 'ai.tool')?.status, 'ok');
+  assert.equal(traceB?.spans.find((s) => s.name === 'ai.tool')?.status, 'error');
+
+  let turn = 0;
+  const report = await runAgentEvaluation({
+    dataset: defineEvalDataset({
+      id: 'ds-332',
+      name: 'Partial usage on failure',
+      cases: [{ id: 'c1', turns: ['turn 1', 'turn 2'] }],
+    }),
+    runner: {
+      async run() {
+        turn += 1;
+        if (turn === 2) throw new Error('turn 2 exploded');
+        return {
+          finalText: 'turn 1 ok',
+          events: [],
+          usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15, cachedInputTokens: 0, reasoningTokens: 0, estimatedCostUsd: 0.01 },
+          state: {},
+        };
+      },
+    },
+  });
+  assert.equal(report.failedCases, 1);
+  assert.equal(report.totalUsage.totalTokens, 15);
+  assert.equal(report.totalUsage.estimatedCostUsd, 0.01);
+});
+
+test('@valdevra/ai-evals ADR-361: evals and guardrails guard malformed inputs and fail closed on invalid composed verdicts', async () => {
+  const {
+    defineEvalDataset,
+    extractObservedToolTrajectory,
+    evaluateTrajectory,
+    toolTrajectoryMatchMetric,
+    responseContainsMetric,
+    tokenSimilarityMetric,
+    stateAssertionMetric,
+    createLlmJudgeMetric,
+    runAgentEvaluation,
+  } = await import('../../../src/valdevra/ai/evals/eval.ts');
+  const {
+    createPiiRedactionGuardrail,
+    createPromptInjectionGuardrail,
+    createTopicSafetyGuardrail,
+    createLengthLimitGuardrail,
+    composeGuardrails,
+  } = await import('../../../src/valdevra/ai/evals/guardrails.ts');
+
+  assert.throws(() => defineEvalDataset(null as never), /cases array/);
+  assert.deepEqual(extractObservedToolTrajectory('bad' as never), []);
+  assert.equal(evaluateTrajectory('abc' as never, 'def' as never).score, 1);
+
+  const nullTrace = {
+    evalCase: {
+      id: 'c1',
+      turns: 'bad' as never,
+      expectedToolTrajectory: 'abc' as never,
+      expectedContains: [123 as never],
+      expectedFinalText: 456 as never,
+      expectedState: { a: 1 },
+    },
+    sessionId: 's1',
+    turnOutputs: [],
+    finalText: null as never,
+    observedTools: [],
+    finalState: null as never,
+    events: [],
+    usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+    latencyMs: 0,
+  };
+  assert.equal((await toolTrajectoryMatchMetric().evaluate(nullTrace)).passed, true);
+  assert.equal((await responseContainsMetric().evaluate(nullTrace)).passed, true);
+  assert.equal((await tokenSimilarityMetric().evaluate(nullTrace)).passed, true);
+  assert.equal((await stateAssertionMetric().evaluate(nullTrace)).passed, false);
+
+  assert.throws(() => createLlmJudgeMetric(null as never), /plain object/);
+  assert.throws(() => createLlmJudgeMetric({ model: {} as never, rubric: 'x' }), /generate/);
+  assert.throws(
+    () =>
+      createLlmJudgeMetric({
+        model: { id: 'm', provider: 'custom', capabilities: { streaming: false, toolCalling: false, structuredOutput: false }, async generate() { throw new Error('unused'); } },
+        rubric: '   ',
+      }),
+    /non-empty rubric/
+  );
+  await assert.rejects(() => runAgentEvaluation(null as never), /plain object/);
+  await assert.rejects(
+    () => runAgentEvaluation({ dataset: { id: 'd', name: 'n', cases: [] }, runner: {} as never }),
+    /run\(\)/
+  );
+
+  const evalReport = await runAgentEvaluation({
+    dataset: defineEvalDataset({
+      id: 'ds-361',
+      name: 'Malformed runner response',
+      cases: [null as never, { id: 'ok', turns: ['hello'] }],
+    }),
+    metrics: [null as never, { id: 'bad-metric', evaluate: () => null as never }],
+    runner: {
+      async run() {
+        return {
+          finalText: 123 as never,
+          events: 'bad' as never,
+          usage: null as never,
+          state: null as never,
+        };
+      },
+    },
+  });
+  assert.equal(evalReport.totalCases, 1);
+  assert.equal(evalReport.caseResults[0].passed, true);
+
+  assert.throws(() => createPiiRedactionGuardrail(null as never), /plain object/);
+  assert.throws(() => createPromptInjectionGuardrail(null as never), /plain object/);
+  assert.throws(
+    () => createTopicSafetyGuardrail({ blockedTerms: 'bad-string' as never }),
+    /blockedTerms array/
+  );
+  assert.throws(() => createLengthLimitGuardrail(null as never), /plain object/);
+
+  const pii = createPiiRedactionGuardrail({ rules: [null as never] });
+  assert.equal((await pii.evaluateInput?.(null as never, {} as never))?.allowed, true);
+  assert.equal((await pii.evaluateOutput?.({ message: null } as never, {} as never))?.allowed, true);
+
+  const composed = composeGuardrails('   ', [
+    null as never,
+    {
+      id: 'null-verdict',
+      evaluateInput: () => null as never,
+      evaluateOutput: () => null as never,
+      evaluateToolCall: () => null as never,
+    },
+  ]);
+  assert.equal(composed.id, 'valdevra:composed-guardrail');
+  assert.equal((await composed.evaluateInput?.({ role: 'user', parts: [] }, {} as never))?.allowed, false);
+  assert.equal((await composed.evaluateOutput?.({} as never, {} as never))?.allowed, false);
+  assert.equal((await composed.evaluateToolCall?.({} as never, {}, {} as never))?.allowed, false);
+});
+
+test('@valdevra/ai-evals ADR-362: observability and replay guard malformed inputs, unstringifiable errors, and non-cloneable payloads', async () => {
+  const { createAiObservabilityPlugin, inspectAgentEvents } = await import(
+    '../../../src/valdevra/ai/evals/observability.ts'
+  );
+  const { createRecordingPlugin, createReplayModelAdapter, diffRecordings } = await import(
+    '../../../src/valdevra/ai/evals/replay.ts'
+  );
+
+  assert.throws(() => createAiObservabilityPlugin(null as never), /plain object/);
+  assert.throws(() => createAiObservabilityPlugin({ tracer: {} as never }), /startTrace/);
+  assert.throws(() => createAiObservabilityPlugin({ metrics: {} as never }), /increment/);
+
+  const obs = createAiObservabilityPlugin({ id: '   ', service: '  ', maxTraces: 0 });
+  assert.equal(obs.plugin.id, 'valdevra:ai-observability');
+  const ctx = { invocationId: 'inv-362', sessionId: 's', userId: 'u', appName: 'app', agentName: 'agent' };
+  await obs.plugin.onRunStart?.(null as never, undefined as never);
+  await obs.plugin.onRunStart?.(ctx as never, undefined as never);
+  await obs.plugin.beforeModel?.(ctx as never, { model: '', messages: 'bad' } as never);
+  await obs.plugin.afterModel?.(ctx as never, { usage: { inputTokens: -5, outputTokens: Number.NaN } } as never);
+  await obs.plugin.beforeTool?.(null as never, {}, { ...ctx, callId: 'c1' } as never);
+  const toolRes = await obs.plugin.afterTool?.(null as never, {}, 'ok', { ...ctx, callId: 'c1' } as never);
+  assert.equal(toolRes, 'ok');
+  await obs.plugin.onError?.(ctx as never, Object.create(null));
+  assert.equal(obs.getTotalUsage().totalTokens, 0);
+  assert.equal(obs.getTraces().length, 1);
+  assert.equal(obs.getTraces()[0].spans.some((s) => s.status === 'error'), true);
+
+  assert.equal(inspectAgentEvents('bad' as never).eventCount, 0);
+  const report = inspectAgentEvents([
+    null as never,
+    {
+      id: 'e1',
+      timestamp: 't1',
+      invocationId: 'inv-1',
+      kind: 'approval_required',
+      author: 'agent',
+      actions: null,
+    } as never,
+    {
+      id: 'e2',
+      timestamp: 't2',
+      invocationId: 'inv-1',
+      kind: 'model_response',
+      author: 'agent',
+      content: { role: 'model', parts: [{ type: 'text', text: 'done' }] },
+      usage: { inputTokens: 2, outputTokens: 3, totalTokens: Number.NaN },
+    } as never,
+  ]);
+  assert.equal(report.eventCount, 2);
+  assert.equal(report.approvalCount, 1);
+  assert.equal(report.usage.totalTokens, 5);
+  assert.equal(report.finalText, 'done');
+
+  assert.throws(() => createRecordingPlugin(null as never), /plain object/);
+  const rec = createRecordingPlugin({ id: '  ', recordingId: '  ' });
+  await rec.plugin.onRunStart?.(ctx as never, undefined as never);
+  await rec.plugin.beforeModel?.(ctx as never, null as never);
+  const cyclic: Record<string, unknown> = { ok: true, big: 9n, fn: () => 1 };
+  cyclic.self = cyclic;
+  await rec.plugin.afterModel?.(ctx as never, {
+    model: 'm1',
+    provider: 'custom',
+    message: { role: 'model', parts: [{ type: 'text', text: 'hi' }] },
+    usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3 },
+  } as never);
+  await rec.plugin.afterTool?.({ name: 't1' } as never, 'bad-args' as never, cyclic, ctx as never);
+  await rec.plugin.onEvent?.(ctx as never, null as never);
+  const saved = rec.getRecording();
+  assert.equal(saved.toolCalls.length, 1);
+  assert.deepEqual(saved.toolCalls[0].args, {});
+  assert.equal((saved.toolCalls[0].result as Record<string, unknown>).self, '[Circular]');
+  assert.equal((saved.toolCalls[0].result as Record<string, unknown>).big, '9');
+
+  assert.throws(() => createReplayModelAdapter(null as never), /plain object/);
+  assert.throws(() => createReplayModelAdapter(saved, null as never), /plain object/);
+  const badReplay = createReplayModelAdapter({ ...saved, modelTurns: [null as never] });
+  await assert.rejects(() => badReplay.generate({ model: 'm', messages: [] }), /malformed/);
+
+  const replay = createReplayModelAdapter({ ...saved, modelTurns: 'bad' as never });
+  await assert.rejects(() => replay.generate({ model: 'm', messages: [] }), /zero model turns/);
+
+  assert.throws(() => diffRecordings(null as never, saved), /plain object/);
+  const diff = diffRecordings(
+    { ...saved, toolTrajectory: ['a', 123 as never], finalText: null as never, usage: null as never },
+    { ...saved, toolTrajectory: 'bad' as never, finalText: 'hi', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } }
+  );
+  assert.equal(diff.finalTextEqual, false);
+  assert.deepEqual(diff.removedTools, ['a']);
+  assert.equal(diff.tokenDelta, 2);
+  assert.equal(diff.costDeltaUsd, 0);
+});

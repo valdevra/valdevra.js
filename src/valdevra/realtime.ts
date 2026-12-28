@@ -1,5 +1,5 @@
 import { CONTROL_CHAR_RE, UNSAFE_KEYS as UNSAFE_RT_KEYS } from './htmlInternals.ts';
-import { setOwn } from './runtimeInternals.ts';
+import { isPlainObject as isPlainRecord, MAX_SAFE_TIMER_MS, setOwn, utf8, utf8Dec } from './runtimeInternals.ts';
 import { createSseStream } from './streaming.ts';
 import { v } from './validator.ts';
 
@@ -127,7 +127,6 @@ export interface ChannelClientOptions {
   onBackpressureDrop?: (droppedSerialized: string) => void;
 }
 
-const MAX_SAFE_RT_TIMER_MS = 2_147_483_647;
 
 function normalizeRealtimePositiveInt(value: number | undefined, fallback: number, min = 1): number {
   if (value === undefined || !Number.isFinite(value) || value < 1) {
@@ -144,6 +143,9 @@ function normalizeRealtimeNonNegativeInt(value: number | undefined, fallback: nu
 }
 
 export function createChannelClient(options: ChannelClientOptions) {
+  if (!isPlainRecord(options)) {
+    throw new TypeError('createChannelClient requires an options object');
+  }
   let socket: WebSocket | null = null;
   let activeRoom = options.room;
   let closedManually = false;
@@ -158,18 +160,18 @@ export function createChannelClient(options: ChannelClientOptions) {
   const maxBufferedAmountBytes = normalizeRealtimePositiveInt(options.maxBufferedAmountBytes, 1_048_576, 1024);
   const maxSeenEvents = normalizeRealtimePositiveInt(options.maxSeenEvents, 1000, 16);
   const reconnectBaseDelayMs = Math.min(
-    MAX_SAFE_RT_TIMER_MS,
+    MAX_SAFE_TIMER_MS,
     normalizeRealtimePositiveInt(options.reconnectBaseDelayMs, 400, 1)
   );
   const reconnectMaxDelayMs = Math.min(
-    MAX_SAFE_RT_TIMER_MS,
+    MAX_SAFE_TIMER_MS,
     Math.max(reconnectBaseDelayMs, normalizeRealtimePositiveInt(options.reconnectMaxDelayMs, 5000, 1))
   );
   const heartbeatIntervalMs =
     options.heartbeatIntervalMs !== undefined &&
     Number.isFinite(options.heartbeatIntervalMs) &&
     options.heartbeatIntervalMs > 0
-      ? Math.min(MAX_SAFE_RT_TIMER_MS, Math.max(250, Math.floor(options.heartbeatIntervalMs)))
+      ? Math.min(MAX_SAFE_TIMER_MS, Math.max(250, Math.floor(options.heartbeatIntervalMs)))
       : 0;
 
   const pendingQueue: string[] = [];
@@ -298,24 +300,64 @@ export function createChannelClient(options: ChannelClientOptions) {
 
     nextSocket.onmessage = (evt) => {
       if (socket !== nextSocket) return;
+      if (typeof evt.data !== 'string') return;
       try {
-        const msg = sanitizeRealtimeJson(JSON.parse(String(evt.data))) as OutboundWsMessage;
+        const parsed = sanitizeRealtimeJson(JSON.parse(evt.data));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+        const msg = parsed as Record<string, unknown>;
         if (msg.type === 'channel:state') {
+          if (!Array.isArray(msg.events) || !Array.isArray(msg.members)) return;
+          const validEvents = msg.events.filter(
+            (rec): rec is ChannelEventRecord =>
+              Boolean(
+                rec &&
+                  typeof rec === 'object' &&
+                  !Array.isArray(rec) &&
+                  typeof (rec as { id?: unknown }).id === 'string' &&
+                  (rec as { id: string }).id.length > 0
+              )
+          );
+          const validMembers = msg.members.filter(
+            (m): m is ChannelMember =>
+              Boolean(
+                m &&
+                  typeof m === 'object' &&
+                  !Array.isArray(m) &&
+                  typeof (m as { clientId?: unknown }).clientId === 'string'
+              )
+          );
           seenEventIds.clear();
-          for (const rec of msg.events) {
+          for (const rec of validEvents) {
             recordSeenEvent(rec.id);
           }
-          options.onState?.({ members: msg.members, events: msg.events });
+          options.onState?.({ members: validMembers, events: validEvents });
         } else if (msg.type === 'channel:event') {
-          if (seenEventIds.has(msg.record.id)) return;
-          recordSeenEvent(msg.record.id);
-          options.onEvent?.(msg.record);
+          const rec = msg.record;
+          if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return;
+          const recId = (rec as { id?: unknown }).id;
+          if (typeof recId !== 'string' || recId.length === 0) return;
+          if (seenEventIds.has(recId)) return;
+          recordSeenEvent(recId);
+          options.onEvent?.(rec as ChannelEventRecord);
         } else if (msg.type === 'channel:presence') {
-          options.onPresence?.(msg.members);
+          if (!Array.isArray(msg.members)) return;
+          const validMembers = msg.members.filter(
+            (m): m is ChannelMember =>
+              Boolean(
+                m &&
+                  typeof m === 'object' &&
+                  !Array.isArray(m) &&
+                  typeof (m as { clientId?: unknown }).clientId === 'string'
+              )
+          );
+          options.onPresence?.(validMembers);
         } else if (msg.type === 'channel:pong') {
+          if (typeof msg.serverTime !== 'number' || !Number.isFinite(msg.serverTime)) return;
           lastPongAt = msg.serverTime;
-          options.onPong?.({ ts: msg.ts, serverTime: msg.serverTime });
+          const ts = typeof msg.ts === 'number' && Number.isFinite(msg.ts) ? msg.ts : msg.serverTime;
+          options.onPong?.({ ts, serverTime: msg.serverTime });
         } else if (msg.type === 'channel:error') {
+          if (typeof msg.message !== 'string') return;
           options.onError?.(msg.message);
         }
       } catch {
@@ -350,6 +392,7 @@ export function createChannelClient(options: ChannelClientOptions) {
   }
 
   function switchRoom(nextRoom: string) {
+    if (typeof nextRoom !== 'string') return;
     const clean = nextRoom.trim();
     if (!clean || clean === activeRoom) return;
     const prevRoom = activeRoom;
@@ -506,6 +549,9 @@ export function createMemoryRealtimeAdapter(): RealtimeScalingAdapter {
       }
     },
     subscribe(handler) {
+      if (typeof handler !== 'function') {
+        throw new TypeError('Realtime adapter subscriber must be a function');
+      }
       subscribers.add(handler);
       return () => {
         subscribers.delete(handler);
@@ -623,40 +669,43 @@ function parseBearerToken(headerValue?: string): string | undefined {
   return token || undefined;
 }
 
+function sanitizeToken(raw?: string): string | undefined {
+  if (typeof raw !== 'string' || CONTROL_CHAR_RE.test(raw)) return undefined;
+  const trimmed = raw.trim();
+  return trimmed || undefined;
+}
+
 function normalizeHeaders(headers?: Record<string, string>): Record<string, string> {
-  if (!headers) return {};
+  if (!isPlainRecord(headers)) return {};
   const out: Record<string, string> = {};
   for (const [k, val] of Object.entries(headers)) {
     const lk = k.toLowerCase();
-    if (UNSAFE_RT_KEYS.has(lk)) continue;
-    Object.defineProperty(out, lk, {
-      value: val,
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
+    if (UNSAFE_RT_KEYS.has(lk) || CONTROL_CHAR_RE.test(k) || typeof val !== 'string' || CONTROL_CHAR_RE.test(val)) {
+      continue;
+    }
+    setOwn(out, lk, val);
   }
   return out;
 }
 
 function extractRawText(raw: unknown): { ok: true; text: string; bytes: number } | { ok: false } {
   if (typeof raw === 'string') {
-    return { ok: true, text: raw, bytes: new TextEncoder().encode(raw).byteLength };
+    return { ok: true, text: raw, bytes: utf8.encode(raw).byteLength };
   }
   if (raw instanceof Uint8Array) {
-    return { ok: true, text: new TextDecoder().decode(raw), bytes: raw.byteLength };
+    return { ok: true, text: utf8Dec.decode(raw), bytes: raw.byteLength };
   }
   if (raw instanceof ArrayBuffer) {
     const view = new Uint8Array(raw);
-    return { ok: true, text: new TextDecoder().decode(view), bytes: view.byteLength };
+    return { ok: true, text: utf8Dec.decode(view), bytes: view.byteLength };
   }
   if (ArrayBuffer.isView(raw)) {
     const view = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
-    return { ok: true, text: new TextDecoder().decode(view), bytes: view.byteLength };
+    return { ok: true, text: utf8Dec.decode(view), bytes: view.byteLength };
   }
   if (typeof raw === 'object' && raw !== null && 'toString' in raw) {
     const text = String(raw);
-    return { ok: true, text, bytes: new TextEncoder().encode(text).byteLength };
+    return { ok: true, text, bytes: utf8.encode(text).byteLength };
   }
   return { ok: false };
 }
@@ -671,15 +720,22 @@ function sendSocketMessage(socket: RealtimeSocketLike, msg: OutboundWsMessage): 
 }
 
 export function createRealtimeHub(options: RealtimeHubOptions = {}) {
-  const instanceId = options.instanceId?.trim() || makeInstanceId();
-  const maxRooms = normalizeRealtimePositiveInt(options.maxRooms, 500, 1);
-  const maxMembersPerRoom = normalizeRealtimePositiveInt(options.maxMembersPerRoom, 250, 1);
-  const maxHistoryPerRoom = normalizeRealtimeNonNegativeInt(options.maxHistoryPerRoom, 50);
-  const maxSeenIdsPerRoom = normalizeRealtimePositiveInt(options.maxSeenIdsPerRoom, 500, 16);
-  const maxPayloadBytes = normalizeRealtimePositiveInt(options.maxPayloadBytes, 65_536, 512);
-  const heartbeatTimeoutMs = normalizeRealtimePositiveInt(options.heartbeatTimeoutMs, 30_000, 100);
-  const requireAuth = options.requireAuth ?? false;
-  const nowFn = options.now ?? (() => Date.now());
+  const safeOptions = isPlainRecord(options) ? (options as RealtimeHubOptions) : {};
+  const instanceId =
+    (typeof safeOptions.instanceId === 'string' ? safeOptions.instanceId.trim() : '') ||
+    makeInstanceId();
+  const maxRooms = normalizeRealtimePositiveInt(safeOptions.maxRooms, 500, 1);
+  const maxMembersPerRoom = normalizeRealtimePositiveInt(safeOptions.maxMembersPerRoom, 250, 1);
+  const maxHistoryPerRoom = normalizeRealtimeNonNegativeInt(safeOptions.maxHistoryPerRoom, 50);
+  const maxSeenIdsPerRoom = normalizeRealtimePositiveInt(safeOptions.maxSeenIdsPerRoom, 500, 16);
+  const maxPayloadBytes = normalizeRealtimePositiveInt(safeOptions.maxPayloadBytes, 65_536, 512);
+  const heartbeatTimeoutMs = normalizeRealtimePositiveInt(safeOptions.heartbeatTimeoutMs, 30_000, 100);
+  const requireAuth = safeOptions.requireAuth ?? false;
+  const nowFn = typeof safeOptions.now === 'function' ? safeOptions.now : () => Date.now();
+  const scalingAdapter =
+    safeOptions.scalingAdapter && typeof safeOptions.scalingAdapter.subscribe === 'function'
+      ? safeOptions.scalingAdapter
+      : undefined;
 
   const rooms = new Map<string, InternalRoomState>();
   const connections = new Map<RealtimeSocketLike, InternalConnectionState>();
@@ -694,11 +750,11 @@ export function createRealtimeHub(options: RealtimeHubOptions = {}) {
   let unsubscribeAdapter: (() => void) | null = null;
   let closed = false;
 
-  if (options.scalingAdapter) {
+  if (scalingAdapter) {
     try {
-      const maybeUnsub = options.scalingAdapter.subscribe((envelope) => {
-        if (closed || envelope.originInstanceId === instanceId) return;
-        applyRemoteScalingEnvelope(envelope);
+      const maybeUnsub = scalingAdapter.subscribe((envelope) => {
+        if (closed || !isPlainRecord(envelope) || envelope.originInstanceId === instanceId) return;
+        applyRemoteScalingEnvelope(envelope as unknown as RealtimeScalingMessage);
       });
       if (typeof maybeUnsub === 'function') {
         unsubscribeAdapter = maybeUnsub;
@@ -786,10 +842,10 @@ export function createRealtimeHub(options: RealtimeHubOptions = {}) {
 
   function fanoutMessage(roomName: string, message: OutboundWsMessage): void {
     broadcastLocal(roomName, message);
-    if (options.scalingAdapter) {
+    if (scalingAdapter && typeof scalingAdapter.publish === 'function') {
       try {
         void Promise.resolve(
-          options.scalingAdapter.publish({
+          scalingAdapter.publish({
             originInstanceId: instanceId,
             room: roomName,
             message,
@@ -802,11 +858,19 @@ export function createRealtimeHub(options: RealtimeHubOptions = {}) {
   }
 
   function applyRemoteScalingEnvelope(envelope: RealtimeScalingMessage): void {
-    if (closed) return;
+    if (
+      closed ||
+      !isPlainRecord(envelope) ||
+      typeof envelope.room !== 'string' ||
+      !isPlainRecord(envelope.message)
+    ) {
+      return;
+    }
     const room = getOrCreateRoom(envelope.room);
     if (!room) return;
     if (envelope.message.type === 'channel:event') {
       const rec = envelope.message.record;
+      if (!isPlainRecord(rec) || typeof rec.id !== 'string' || !rec.id) return;
       if (room.seenIds.has(rec.id)) return;
       recordSeenId(room, rec.id);
       if (maxHistoryPerRoom > 0) {
@@ -846,11 +910,11 @@ export function createRealtimeHub(options: RealtimeHubOptions = {}) {
     if (requireAuth && !ctx.principal) {
       return { allow: false, reason: 'Authentication required' };
     }
-    if (!options.authorizeRoom) {
+    if (typeof safeOptions.authorizeRoom !== 'function') {
       return { allow: true };
     }
     try {
-      const decision = await options.authorizeRoom(ctx);
+      const decision = await safeOptions.authorizeRoom(ctx);
       if (typeof decision === 'boolean') {
         return { allow: decision, reason: decision ? undefined : 'Access to room denied' };
       }
@@ -874,10 +938,13 @@ export function createRealtimeHub(options: RealtimeHubOptions = {}) {
       };
     }
 
+    const safeCtx = isPlainRecord(ctx)
+      ? (ctx as { headers?: Record<string, string>; url?: string; token?: string })
+      : {};
     const connectionId = `conn_${++connSeq}_${nowFn().toString(36)}`;
-    const normalizedHeaders = normalizeHeaders(ctx.headers);
+    const normalizedHeaders = normalizeHeaders(safeCtx.headers);
     const bearer = parseBearerToken(normalizedHeaders['authorization']);
-    const token = ctx.token?.trim() || bearer;
+    const token = sanitizeToken(safeCtx.token) ?? bearer;
 
     const conn: InternalConnectionState = {
       connectionId,
@@ -895,13 +962,13 @@ export function createRealtimeHub(options: RealtimeHubOptions = {}) {
 
     connections.set(socket, conn);
 
-    if (options.authenticateConnection) {
+    if (typeof safeOptions.authenticateConnection === 'function') {
       conn.authReady = Promise.resolve()
         .then(() =>
-          options.authenticateConnection!({
+          safeOptions.authenticateConnection!({
             connectionId,
             headers: normalizedHeaders,
-            url: ctx.url,
+            url: safeCtx.url,
             token,
           })
         )
@@ -1054,7 +1121,7 @@ export function createRealtimeHub(options: RealtimeHubOptions = {}) {
         clientId: parsed.data.clientId,
         displayName: parsed.data.displayName,
         principal: conn.principal,
-        token: parsed.data.token,
+        token: sanitizeToken(parsed.data.token),
       });
       if (conn.detached || conn.authFailed) return;
       if (!authz.allow) {
@@ -1143,10 +1210,10 @@ export function createRealtimeHub(options: RealtimeHubOptions = {}) {
         return;
       }
 
-      if (options.publishRateLimit) {
+      if (isPlainRecord(safeOptions.publishRateLimit)) {
         const now = nowFn();
-        const winMs = normalizeRealtimePositiveInt(options.publishRateLimit.windowMs, 1000, 100);
-        const maxMsgs = normalizeRealtimePositiveInt(options.publishRateLimit.maxMessages, 1, 1);
+        const winMs = normalizeRealtimePositiveInt(safeOptions.publishRateLimit.windowMs, 1000, 100);
+        const maxMsgs = normalizeRealtimePositiveInt(safeOptions.publishRateLimit.maxMessages, 1, 1);
         if (now - conn.rateWindowStart >= winMs) {
           conn.rateWindowStart = now;
           conn.rateWindowCount = 0;
@@ -1242,6 +1309,9 @@ export function createRealtimeHub(options: RealtimeHubOptions = {}) {
       id?: string;
     }
   ): ChannelEventRecord | null {
+    if (typeof roomName !== 'string' || !isPlainRecord(input) || typeof input.event !== 'string') {
+      return null;
+    }
     const cleanRoom = roomName.trim();
     const cleanEvent = input.event.trim();
     if (!cleanRoom || !cleanEvent) return null;
@@ -1249,7 +1319,9 @@ export function createRealtimeHub(options: RealtimeHubOptions = {}) {
     const room = getOrCreateRoom(cleanRoom);
     if (!room) return null;
 
-    const id = input.id?.trim() || `evt_${nowFn()}_${Math.random().toString(36).slice(2, 8)}`;
+    const id =
+      (typeof input.id === 'string' ? input.id.trim() : '') ||
+      `evt_${nowFn()}_${Math.random().toString(36).slice(2, 8)}`;
     if (room.seenIds.has(id)) {
       return room.events.find((e) => e.id === id) ?? null;
     }
@@ -1260,8 +1332,9 @@ export function createRealtimeHub(options: RealtimeHubOptions = {}) {
       room: cleanRoom,
       event: cleanEvent,
       payload: input.payload ?? null,
-      senderId: input.senderId?.trim() || 'system',
-      senderName: input.senderName?.trim() || 'Valdevra Server',
+      senderId: (typeof input.senderId === 'string' ? input.senderId.trim() : '') || 'system',
+      senderName:
+        (typeof input.senderName === 'string' ? input.senderName.trim() : '') || 'Valdevra Server',
       timestamp: nowFn(),
     };
     if (maxHistoryPerRoom > 0) {
@@ -1295,18 +1368,21 @@ export function createRealtimeHub(options: RealtimeHubOptions = {}) {
     error: string;
     toResponse: () => Response;
   }> {
-    const cleanRoom = roomName.trim();
-    let principal = subOptions.principal ?? null;
-    const normalizedHeaders = normalizeHeaders(subOptions.headers);
+    const cleanRoom = typeof roomName === 'string' ? roomName.trim() : '';
+    const safeSubOptions = isPlainRecord(subOptions)
+      ? (subOptions as RealtimeSseSubscriptionOptions)
+      : {};
+    let principal = safeSubOptions.principal ?? null;
+    const normalizedHeaders = normalizeHeaders(safeSubOptions.headers);
     const bearer = parseBearerToken(normalizedHeaders['authorization']);
-    const token = subOptions.token?.trim() || bearer;
+    const token = sanitizeToken(safeSubOptions.token) ?? bearer;
 
-    if (!principal && options.authenticateConnection) {
+    if (!principal && typeof safeOptions.authenticateConnection === 'function') {
       try {
-        principal = await options.authenticateConnection({
+        principal = await safeOptions.authenticateConnection({
           connectionId: `sse_auth_${nowFn().toString(36)}`,
           headers: normalizedHeaders,
-          url: subOptions.url,
+          url: safeSubOptions.url,
           token,
         });
       } catch {
@@ -1352,21 +1428,23 @@ export function createRealtimeHub(options: RealtimeHubOptions = {}) {
 
     const subId = `sse_${++sseSeq}_${nowFn().toString(36)}`;
     const sse = createSseStream({
-      signal: subOptions.signal,
+      signal: safeSubOptions.signal,
       heartbeatMs:
-        subOptions.heartbeatMs !== undefined && Number.isFinite(subOptions.heartbeatMs) && subOptions.heartbeatMs > 0
-          ? subOptions.heartbeatMs
+        safeSubOptions.heartbeatMs !== undefined &&
+        Number.isFinite(safeSubOptions.heartbeatMs) &&
+        safeSubOptions.heartbeatMs > 0
+          ? safeSubOptions.heartbeatMs
           : undefined,
-      retryMs: normalizeRealtimePositiveInt(subOptions.retryMs, 2000, 100),
+      retryMs: normalizeRealtimePositiveInt(safeSubOptions.retryMs, 2000, 100),
     });
 
     const cleanup = () => {
-      subOptions.signal?.removeEventListener('abort', cleanup);
+      safeSubOptions.signal?.removeEventListener('abort', cleanup);
       room.sseSubscribers.delete(subId);
       sse.close();
     };
 
-    if (subOptions.signal?.aborted) {
+    if (safeSubOptions.signal?.aborted) {
       cleanup();
       return {
         ok: true,
@@ -1377,8 +1455,8 @@ export function createRealtimeHub(options: RealtimeHubOptions = {}) {
       };
     }
 
-    if (subOptions.signal) {
-      subOptions.signal.addEventListener('abort', cleanup, { once: true });
+    if (safeSubOptions.signal) {
+      safeSubOptions.signal.addEventListener('abort', cleanup, { once: true });
     }
 
     room.sseSubscribers.set(subId, {
@@ -1416,9 +1494,10 @@ export function createRealtimeHub(options: RealtimeHubOptions = {}) {
   }
 
   function pruneStaleConnections(nowMs = nowFn()): number {
+    const safeNow = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : nowFn();
     let pruned = 0;
     for (const [sock, conn] of Array.from(connections.entries())) {
-      if (sock.readyState !== WS_OPEN_READY_STATE || nowMs - conn.lastSeenAt >= heartbeatTimeoutMs) {
+      if (sock.readyState !== WS_OPEN_READY_STATE || safeNow - conn.lastSeenAt >= heartbeatTimeoutMs) {
         pruned += 1;
         heartbeatsPruned += 1;
         sendSocketMessage(sock, {
@@ -1438,19 +1517,19 @@ export function createRealtimeHub(options: RealtimeHubOptions = {}) {
   }
 
   function startHeartbeatMonitor(
-    intervalMs = options.heartbeatSweepIntervalMs ?? Math.max(250, Math.floor(heartbeatTimeoutMs / 2))
+    intervalMs = safeOptions.heartbeatSweepIntervalMs ?? Math.max(250, Math.floor(heartbeatTimeoutMs / 2))
   ) {
     stopHeartbeatMonitor();
     const defaultSweep = Math.min(
-      MAX_SAFE_RT_TIMER_MS,
+      MAX_SAFE_TIMER_MS,
       normalizeRealtimePositiveInt(
-        options.heartbeatSweepIntervalMs,
+        safeOptions.heartbeatSweepIntervalMs,
         Math.max(250, Math.floor(heartbeatTimeoutMs / 2)),
         50
       )
     );
     const cleanIntervalMs = Math.min(
-      MAX_SAFE_RT_TIMER_MS,
+      MAX_SAFE_TIMER_MS,
       normalizeRealtimePositiveInt(intervalMs, defaultSweep, 50)
     );
     heartbeatSweepTimer = setInterval(() => {
@@ -1466,6 +1545,7 @@ export function createRealtimeHub(options: RealtimeHubOptions = {}) {
   }
 
   function getRoomSnapshot(roomName: string): RealtimeRoomSnapshot | null {
+    if (typeof roomName !== 'string') return null;
     const room = rooms.get(roomName);
     if (!room) return null;
     return {
@@ -1513,9 +1593,9 @@ export function createRealtimeHub(options: RealtimeHubOptions = {}) {
         // Ignore adapter unsubscribe errors during shutdown
       }
     }
-    if (options.scalingAdapter?.close) {
+    if (scalingAdapter?.close && typeof scalingAdapter.close === 'function') {
       try {
-        await options.scalingAdapter.close();
+        await scalingAdapter.close();
       } catch {
         // Ensure socket/SSE cleanup continues even if scaling adapter close fails
       }

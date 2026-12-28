@@ -2,8 +2,8 @@
 // Valdevra.js SEO, Metadata, Sitemap, Robots & Accessibility Diagnostics
 // Portable across Browser, Edge Workers, and Node.js (0 node:* imports)
 // ---------------------------------------------------------------------------
-import { BAD_HTTP_RE, CONTROL_CHAR_RE, escapeHtmlAttr as escapeXmlAndHtml, escapeJsonForScript, hasHttpUserinfo, HTTP_HIER_RE, safeNonceAttr, VOID_HTML_TAGS } from './htmlInternals.ts';
-import { own as hasOwn } from './runtimeInternals.ts';
+import { BAD_HTTP_RE, CONTROL_CHAR_GLOBAL_RE, CONTROL_CHAR_RE, escapeHtmlAttr as escapeXmlAndHtml, escapeJsonForScript, hasHttpUserinfo, HTTP_HIER_RE, safeNonceAttr, VOID_HTML_TAGS } from './htmlInternals.ts';
+import { own as hasOwn, sanitizeJsonTree } from './runtimeInternals.ts';
 
 export interface SeoAlternateLink {
   hreflang: string;
@@ -133,8 +133,6 @@ export interface A11yAuditReport {
   checkedElements: number;
   issues: DiagnosticIssue[];
 }
-
-const CONTROL_CHAR_GLOBAL_RE = /[\u0000-\u001f\u007f]/g;
 
 function isSafeHttpOrRelativeUrl(url: string): boolean {
   if (CONTROL_CHAR_RE.test(url)) return false;
@@ -562,6 +560,12 @@ export function auditSeoMetadata(meta: SeoPageMetadata, html?: string): SeoAudit
     );
   }
 
+  const checkMetaUrl = (val: string | undefined, code: string, label: string) => {
+    if (val && !isSafeHttpOrRelativeUrl(val)) {
+      pushIssue('error', code, `Unsafe or invalid ${label} "${val}".`, 'Use an https:// URL or root-relative /path.');
+    }
+  };
+
   if (!meta.canonical) {
     pushIssue(
       'warning',
@@ -569,14 +573,8 @@ export function auditSeoMetadata(meta: SeoPageMetadata, html?: string): SeoAudit
       'Canonical URL is not set.',
       'Specify meta.canonical to prevent duplicate indexing across query variants.'
     );
-  } else if (!isSafeHttpOrRelativeUrl(meta.canonical)) {
-    pushIssue(
-      'error',
-      'SEO_INVALID_CANONICAL',
-      `Unsafe or invalid canonical URL "${meta.canonical}".`,
-      'Use an https:// URL or root-relative /path.'
-    );
   }
+  checkMetaUrl(meta.canonical, 'SEO_INVALID_CANONICAL', 'canonical URL');
 
   if (!meta.openGraph?.image) {
     pushIssue(
@@ -585,32 +583,10 @@ export function auditSeoMetadata(meta: SeoPageMetadata, html?: string): SeoAudit
       'Open Graph preview image (og:image) is not configured.',
       'Configure openGraph.image for rich social share previews.'
     );
-  } else if (!isSafeHttpOrRelativeUrl(meta.openGraph.image)) {
-    pushIssue(
-      'error',
-      'SEO_INVALID_OG_IMAGE',
-      `Unsafe or invalid Open Graph image URL "${meta.openGraph.image}".`,
-      'Use an https:// URL or root-relative /path for openGraph.image.'
-    );
   }
-
-  if (meta.openGraph?.url && !isSafeHttpOrRelativeUrl(meta.openGraph.url)) {
-    pushIssue(
-      'error',
-      'SEO_INVALID_OG_URL',
-      `Unsafe or invalid Open Graph URL "${meta.openGraph.url}".`,
-      'Use an https:// URL or root-relative /path for openGraph.url.'
-    );
-  }
-
-  if (meta.twitter?.image && !isSafeHttpOrRelativeUrl(meta.twitter.image)) {
-    pushIssue(
-      'error',
-      'SEO_INVALID_TWITTER_IMAGE',
-      `Unsafe or invalid Twitter card image URL "${meta.twitter.image}".`,
-      'Use an https:// URL or root-relative /path for twitter.image.'
-    );
-  }
+  checkMetaUrl(meta.openGraph?.image, 'SEO_INVALID_OG_IMAGE', 'Open Graph image URL');
+  checkMetaUrl(meta.openGraph?.url, 'SEO_INVALID_OG_URL', 'Open Graph URL');
+  checkMetaUrl(meta.twitter?.image, 'SEO_INVALID_TWITTER_IMAGE', 'Twitter card image URL');
 
   if (html) {
     const parsedTags = tokenizeHtmlElements(html);
@@ -751,6 +727,13 @@ export function extractSeoMetadataFromHtml(html: string): SeoPageMetadata {
   const alternates: SeoAlternateLink[] = [];
   const jsonLd: Record<string, unknown>[] = [];
 
+  const setIfUndef = <T extends object, K extends keyof T>(obj: T, k: K, v: T[K]) => {
+    if (obj[k] === undefined) obj[k] = v;
+  };
+  const isRec = (v: unknown): v is Record<string, unknown> =>
+    v !== null && typeof v === 'object' && !Array.isArray(v);
+  const str = (v: unknown): string => (typeof v === 'string' ? v.toLowerCase() : '');
+
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
     if (tok.closing) continue;
@@ -758,8 +741,7 @@ export function extractSeoMetadataFromHtml(html: string): SeoPageMetadata {
     if (tok.tag === 'title' && meta.title === undefined) {
       for (let j = i + 1; j < tokens.length; j++) {
         if (tokens[j].closing && tokens[j].tag === 'title') {
-          const rawTitle = html.slice(tok.innerStart, tokens[j].tagEnd);
-          const clean = unescapeBasicHtmlEntities(stripTags(rawTitle));
+          const clean = unescapeBasicHtmlEntities(stripTags(html.slice(tok.innerStart, tokens[j].tagEnd)));
           if (clean) meta.title = clean;
           break;
         }
@@ -771,65 +753,53 @@ export function extractSeoMetadataFromHtml(html: string): SeoPageMetadata {
       const contentRaw = typeof tok.attrs.content === 'string' ? tok.attrs.content : undefined;
       if (contentRaw === undefined) continue;
       const content = unescapeBasicHtmlEntities(contentRaw).trim();
-      const nameAttr = typeof tok.attrs.name === 'string' ? tok.attrs.name.toLowerCase() : '';
-      const propAttr = typeof tok.attrs.property === 'string' ? tok.attrs.property.toLowerCase() : '';
+      const nameAttr = str(tok.attrs.name);
+      const propAttr = str(tok.attrs.property);
 
-      if (nameAttr === 'description' && meta.description === undefined) meta.description = content;
-      else if (nameAttr === 'robots' && meta.robots === undefined) meta.robots = content;
-      else if (nameAttr === 'theme-color' && meta.themeColor === undefined) meta.themeColor = content;
+      if (nameAttr === 'description' || nameAttr === 'robots') setIfUndef(meta, nameAttr, content);
+      else if (nameAttr === 'theme-color') setIfUndef(meta, 'themeColor', content);
       else if (nameAttr === 'keywords' && meta.keywords === undefined && content) {
         meta.keywords = content.split(',').map((k) => k.trim()).filter(Boolean);
-      } else if (propAttr === 'og:title' && openGraph.title === undefined) openGraph.title = content;
-      else if (propAttr === 'og:description' && openGraph.description === undefined) openGraph.description = content;
-      else if (propAttr === 'og:type' && openGraph.type === undefined) openGraph.type = content;
-      else if (propAttr === 'og:url' && openGraph.url === undefined) openGraph.url = content;
-      else if (propAttr === 'og:image' && openGraph.image === undefined) openGraph.image = content;
-      else if (propAttr === 'og:site_name' && openGraph.siteName === undefined) openGraph.siteName = content;
-      else if (propAttr === 'og:locale' && openGraph.locale === undefined) openGraph.locale = content;
-      else if (nameAttr === 'twitter:card' && twitter.card === undefined) {
+      } else if (propAttr.startsWith('og:')) {
+        const key = propAttr.slice(3);
+        if (key === 'title' || key === 'description' || key === 'type' || key === 'url' || key === 'image' || key === 'locale') {
+          setIfUndef(openGraph, key, content);
+        } else if (key === 'site_name') setIfUndef(openGraph, 'siteName', content);
+      } else if (nameAttr === 'twitter:card') {
         if (content === 'summary' || content === 'summary_large_image' || content === 'app' || content === 'player') {
-          twitter.card = content;
+          setIfUndef(twitter, 'card', content);
         }
-      } else if (nameAttr === 'twitter:title' && twitter.title === undefined) twitter.title = content;
-      else if (nameAttr === 'twitter:description' && twitter.description === undefined) twitter.description = content;
-      else if (nameAttr === 'twitter:image' && twitter.image === undefined) twitter.image = content;
-      else if (nameAttr === 'twitter:site' && twitter.site === undefined) twitter.site = content;
+      } else if (nameAttr.startsWith('twitter:')) {
+        const key = nameAttr.slice(8);
+        if (key === 'title' || key === 'description' || key === 'image' || key === 'site') {
+          setIfUndef(twitter, key, content);
+        }
+      }
       continue;
     }
 
     if (tok.tag === 'link') {
-      const rel = typeof tok.attrs.rel === 'string' ? tok.attrs.rel.toLowerCase().split(/\s+/) : [];
+      const rel = str(tok.attrs.rel).split(/\s+/);
       const href = typeof tok.attrs.href === 'string' ? unescapeBasicHtmlEntities(tok.attrs.href).trim() : '';
       if (!href) continue;
-      if (rel.includes('canonical') && meta.canonical === undefined) {
-        meta.canonical = href;
-      } else if (rel.includes('alternate') && typeof tok.attrs.hreflang === 'string') {
+      if (rel.includes('canonical')) setIfUndef(meta, 'canonical', href);
+      else if (rel.includes('alternate') && typeof tok.attrs.hreflang === 'string') {
         alternates.push({ hreflang: tok.attrs.hreflang.trim(), href });
       }
       continue;
     }
 
-    if (
-      tok.tag === 'script' &&
-      typeof tok.attrs.type === 'string' &&
-      tok.attrs.type.toLowerCase() === 'application/ld+json'
-    ) {
+    if (tok.tag === 'script' && str(tok.attrs.type) === 'application/ld+json') {
       const closeMatch = /<\s*\/\s*script\s*>/i.exec(html.slice(tok.innerStart));
       if (closeMatch && closeMatch.index > 0) {
         const rawJson = html.slice(tok.innerStart, tok.innerStart + closeMatch.index).trim();
         try {
-          const parsed = JSON.parse(rawJson) as unknown;
-          if (Array.isArray(parsed)) {
-            for (const entry of parsed) {
-              if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
-                jsonLd.push(entry as Record<string, unknown>);
-              }
-            }
-          } else if (parsed && typeof parsed === 'object') {
-            jsonLd.push(parsed as Record<string, unknown>);
+          const parsed = sanitizeJsonTree(JSON.parse(rawJson)) as unknown;
+          for (const entry of Array.isArray(parsed) ? parsed : [parsed]) {
+            if (isRec(entry)) jsonLd.push(entry);
           }
         } catch {
-          // Ignore malformed JSON-LD during static extraction
+          // Ignore malformed or excessively nested JSON-LD during static extraction
         }
       }
     }
@@ -1005,10 +975,6 @@ interface RgbaColor {
   a: number;
 }
 
-function clampByte(n: number): number {
-  return Math.min(255, Math.max(0, Math.round(n)));
-}
-
 function parseCssColor(raw: string): RgbaColor | null {
   const clean = raw.replace(/!important\s*$/i, '').trim().toLowerCase();
   if (!clean) return null;
@@ -1049,37 +1015,26 @@ function parseCssColor(raw: string): RgbaColor | null {
     if (rgbTokens.length !== 3 && !(slashParts.length === 1 && rgbTokens.length === 4)) {
       return null;
     }
-    const parseChannel = (token: string): number | null => {
-      if (token.endsWith('%')) {
-        const raw = token.slice(0, -1);
-        if (!raw) return null;
-        const pct = Number(raw);
-        return Number.isFinite(pct) ? clampByte((pct / 100) * 255) : null;
-      }
-      const num = Number(token);
-      return Number.isFinite(num) ? clampByte(num) : null;
+    const parseScaled = (token: string, max: number): number | null => {
+      const pct = token.endsWith('%');
+      const raw = pct ? token.slice(0, -1) : token;
+      if (pct && !raw) return null;
+      const num = Number(raw);
+      return Number.isFinite(num) ? Math.min(max, Math.max(0, pct ? (num / 100) * max : num)) : null;
     };
-    const r = parseChannel(rgbTokens[0]);
-    const g = parseChannel(rgbTokens[1]);
-    const b = parseChannel(rgbTokens[2]);
+    const r = parseScaled(rgbTokens[0], 255);
+    const g = parseScaled(rgbTokens[1], 255);
+    const b = parseScaled(rgbTokens[2], 255);
     if (r === null || g === null || b === null) return null;
 
     let a = 1;
     const alphaRaw = slashParts.length === 2 ? slashParts[1].trim() : rgbTokens[3];
     if (alphaRaw !== undefined) {
-      if (alphaRaw.endsWith('%')) {
-        const raw = alphaRaw.slice(0, -1);
-        if (!raw) return null;
-        const pct = Number(raw);
-        if (!Number.isFinite(pct)) return null;
-        a = Math.min(1, Math.max(0, pct / 100));
-      } else {
-        const num = Number(alphaRaw);
-        if (!Number.isFinite(num)) return null;
-        a = Math.min(1, Math.max(0, num));
-      }
+      const parsedAlpha = parseScaled(alphaRaw, 1);
+      if (parsedAlpha === null) return null;
+      a = parsedAlpha;
     }
-    return { r, g, b, a };
+    return { r: Math.round(r), g: Math.round(g), b: Math.round(b), a };
   }
 
   return null;

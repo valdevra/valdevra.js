@@ -1,3 +1,4 @@
+import { isPlainObject } from '../../runtimeInternals.ts';
 import {
   estimateModelCostUsd,
   type AiModelAdapter,
@@ -22,6 +23,7 @@ import {
   readSafeModelJson,
   resolveApiKey,
   sanitizeModelHeaders,
+  toFiniteTokenCount,
   type ApiKeySource,
   type FetchLike,
 } from './resilience.ts';
@@ -59,12 +61,16 @@ function mapFinishReason(raw?: string | null): AiFinishReason {
 
 function mapOpenAiMessages(request: AiModelRequest): Array<Record<string, unknown>> {
   const out: Array<Record<string, unknown>> = [];
-  if (request.systemInstruction?.trim()) {
+  if (typeof request.systemInstruction === 'string' && request.systemInstruction.trim()) {
     out.push({ role: 'system', content: request.systemInstruction });
   }
 
-  for (const msg of request.messages) {
-    const toolResults = msg.parts.filter(
+  const messages = Array.isArray(request.messages) ? request.messages : [];
+  for (const msg of messages) {
+    if (!isPlainObject(msg)) continue;
+    const rawParts = Array.isArray(msg.parts) ? msg.parts : [];
+    const parts = rawParts.filter((p): p is AiPart => isPlainObject(p));
+    const toolResults = parts.filter(
       (p): p is Extract<AiPart, { type: 'toolResult' }> => p.type === 'toolResult'
     );
     if (msg.role === 'tool' || toolResults.length > 0) {
@@ -75,23 +81,33 @@ function mapOpenAiMessages(request: AiModelRequest): Array<Record<string, unknow
           content: typeof tr.output === 'string' ? tr.output : JSON.stringify(tr.output ?? null),
         });
       }
-      const nonToolParts = msg.parts.filter((p) => p.type !== 'toolResult');
+      const nonToolParts = parts.filter((p) => p.type !== 'toolResult');
       if (nonToolParts.length === 0) continue;
     }
 
-    const toolCalls = msg.parts.filter(
+    const toolCalls = parts.filter(
       (p): p is Extract<AiPart, { type: 'toolCall' }> => p.type === 'toolCall'
     );
     const contentParts: Array<Record<string, unknown>> = [];
-    for (const part of msg.parts) {
-      if (part.type === 'text') {
+    for (const part of parts) {
+      if (part.type === 'text' && typeof part.text === 'string') {
         contentParts.push({ type: 'text', text: part.text });
-      } else if (part.type === 'inlineData' && part.mimeType.startsWith('image/')) {
+      } else if (
+        part.type === 'inlineData' &&
+        typeof part.mimeType === 'string' &&
+        part.mimeType.startsWith('image/') &&
+        typeof part.dataBase64 === 'string'
+      ) {
         contentParts.push({
           type: 'image_url',
           image_url: { url: `data:${part.mimeType};base64,${part.dataBase64}` },
         });
-      } else if (part.type === 'fileData' && part.mimeType.startsWith('image/')) {
+      } else if (
+        part.type === 'fileData' &&
+        typeof part.mimeType === 'string' &&
+        part.mimeType.startsWith('image/') &&
+        typeof part.fileUri === 'string'
+      ) {
         contentParts.push({
           type: 'image_url',
           image_url: { url: part.fileUri },
@@ -110,7 +126,7 @@ function mapOpenAiMessages(request: AiModelRequest): Array<Record<string, unknow
       role: msg.role === 'developer' ? 'developer' : msg.role,
       content: textOnly,
     };
-    if (msg.name) record.name = msg.name;
+    if (typeof msg.name === 'string' && msg.name) record.name = msg.name;
     if (toolCalls.length > 0) {
       record.tool_calls = toolCalls.map((tc) => ({
         id: tc.callId,
@@ -140,43 +156,48 @@ function buildPayload(
   if (stream) {
     payload.stream_options = { include_usage: true };
   }
-  if (request.tools && request.tools.length > 0) {
-    payload.tools = request.tools.map((t) => ({
-      type: 'function',
-      function: {
-        name: t.name,
-        description: t.description,
-        parameters: t.parametersJsonSchema,
-      },
-    }));
+  if (Array.isArray(request.tools) && request.tools.length > 0) {
+    payload.tools = request.tools
+      .filter((t) => isPlainObject(t))
+      .map((t) => ({
+        type: 'function',
+        function: {
+          name: t.name,
+          description: t.description,
+          parameters: t.parametersJsonSchema,
+        },
+      }));
   }
   if (request.toolChoice) {
     if (typeof request.toolChoice === 'string') {
       payload.tool_choice = request.toolChoice;
-    } else {
+    } else if (isPlainObject(request.toolChoice) && typeof request.toolChoice.name === 'string') {
       payload.tool_choice = {
         type: 'function',
         function: { name: request.toolChoice.name },
       };
     }
   }
-  const cfg = request.config;
+  const cfg = isPlainObject(request.config) ? request.config : undefined;
   if (cfg) {
     if (cfg.temperature !== undefined) payload.temperature = cfg.temperature;
     if (cfg.topP !== undefined) payload.top_p = cfg.topP;
     if (cfg.maxOutputTokens !== undefined) payload.max_tokens = cfg.maxOutputTokens;
-    if (cfg.stopSequences !== undefined) payload.stop = cfg.stopSequences;
+    if (Array.isArray(cfg.stopSequences) || typeof cfg.stopSequences === 'string') {
+      payload.stop = cfg.stopSequences;
+    }
     if (cfg.seed !== undefined) payload.seed = cfg.seed;
     if (cfg.reasoningEffort !== undefined) payload.reasoning_effort = cfg.reasoningEffort;
-    if (cfg.responseFormat?.type === 'json_object') {
+    const responseFormat = isPlainObject(cfg.responseFormat) ? cfg.responseFormat : undefined;
+    if (responseFormat?.type === 'json_object') {
       payload.response_format = { type: 'json_object' };
-    } else if (cfg.responseFormat?.type === 'json_schema') {
+    } else if (responseFormat?.type === 'json_schema') {
       payload.response_format = {
         type: 'json_schema',
         json_schema: {
-          name: cfg.responseFormat.name,
-          schema: cfg.responseFormat.schema,
-          strict: cfg.responseFormat.strict ?? true,
+          name: responseFormat.name,
+          schema: responseFormat.schema,
+          strict: responseFormat.strict ?? true,
         },
       };
     }
@@ -185,28 +206,29 @@ function buildPayload(
 }
 
 function safeParseJsonArgs(raw: string): Record<string, unknown> {
-  if (!raw.trim()) return {};
+  if (typeof raw !== 'string' || !raw.trim()) return {};
   try {
     const parsed = sanitizeModelJson(JSON.parse(raw));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : { value: parsed };
+    return isPlainObject(parsed) ? parsed : { value: parsed };
   } catch {
     return { _rawArguments: raw };
   }
 }
 
-function toFiniteTokenCount(val: unknown): number {
-  const n = Number(val ?? 0);
-  return Number.isFinite(n) && n >= 0 ? n : 0;
-}
-
 function mapUsage(raw: Record<string, unknown> | undefined, pricing?: AiModelPricing): AiUsage {
-  const inputTokens = toFiniteTokenCount(raw?.prompt_tokens);
-  const outputTokens = toFiniteTokenCount(raw?.completion_tokens);
-  const totalTokens = raw?.total_tokens !== undefined ? toFiniteTokenCount(raw.total_tokens) : inputTokens + outputTokens;
-  const promptDetails = raw?.prompt_tokens_details as Record<string, unknown> | undefined;
-  const completionDetails = raw?.completion_tokens_details as Record<string, unknown> | undefined;
+  const safeRaw = isPlainObject(raw) ? raw : undefined;
+  const inputTokens = toFiniteTokenCount(safeRaw?.prompt_tokens);
+  const outputTokens = toFiniteTokenCount(safeRaw?.completion_tokens);
+  const totalTokens =
+    safeRaw?.total_tokens !== undefined
+      ? toFiniteTokenCount(safeRaw.total_tokens)
+      : inputTokens + outputTokens;
+  const promptDetails = isPlainObject(safeRaw?.prompt_tokens_details)
+    ? safeRaw.prompt_tokens_details
+    : undefined;
+  const completionDetails = isPlainObject(safeRaw?.completion_tokens_details)
+    ? safeRaw.completion_tokens_details
+    : undefined;
   const cachedInputTokens = toFiniteTokenCount(promptDetails?.cached_tokens);
   const reasoningTokens = toFiniteTokenCount(completionDetails?.reasoning_tokens);
 
@@ -224,14 +246,33 @@ function mapUsage(raw: Record<string, unknown> | undefined, pricing?: AiModelPri
 export function createOpenAiCompatibleModel(
   options: OpenAiCompatibleModelOptions
 ): AiModelAdapter {
-  const provider = options.provider ?? 'openai';
-  const id = options.id ?? `${provider}:${options.model}`;
+  if (!isPlainObject(options)) {
+    throw new ValdevraAiError('INVALID_CONFIG', 'createOpenAiCompatibleModel options must be a plain object');
+  }
+  if (typeof options.model !== 'string' || !options.model.trim()) {
+    throw new ValdevraAiError('INVALID_CONFIG', 'createOpenAiCompatibleModel requires a non-empty model string');
+  }
+  if (options.fetch !== undefined && typeof options.fetch !== 'function') {
+    throw new ValdevraAiError('INVALID_CONFIG', 'createOpenAiCompatibleModel fetch option must be a function');
+  }
+  const provider =
+    typeof options.provider === 'string' && options.provider.trim()
+      ? options.provider.trim()
+      : 'openai';
+  const model = options.model;
+  const id = typeof options.id === 'string' && options.id.trim() ? options.id.trim() : `${provider}:${model}`;
   const baseUrl = normalizeModelBaseUrl(
     options.baseUrl,
     'https://api.openai.com/v1',
     provider
   );
   const fetchFn: FetchLike = options.fetch ?? globalThis.fetch;
+  const pricing = isPlainObject(options.pricing) ? options.pricing : undefined;
+  const organization =
+    typeof options.organization === 'string' && options.organization
+      ? options.organization
+      : undefined;
+  const extraCaps = isPlainObject(options.capabilities) ? options.capabilities : {};
 
   async function postChat(
     request: AiModelRequest,
@@ -246,7 +287,7 @@ export function createOpenAiCompatibleModel(
       {
         'content-type': 'application/json',
         ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
-        ...(options.organization ? { 'openai-organization': options.organization } : {}),
+        ...(organization ? { 'openai-organization': organization } : {}),
       },
       options.headers,
       provider
@@ -255,7 +296,7 @@ export function createOpenAiCompatibleModel(
     const res = await fetchFn(`${baseUrl}/chat/completions`, {
       method: 'POST',
       headers,
-      body: JSON.stringify(buildPayload(options.model, request, stream)),
+      body: JSON.stringify(buildPayload(model, request, stream)),
       signal: request.signal,
       redirect: 'manual',
     });
@@ -281,11 +322,14 @@ export function createOpenAiCompatibleModel(
       structuredOutput: true,
       vision: true,
       reasoning: true,
-      ...options.capabilities,
+      ...extraCaps,
     },
-    pricing: options.pricing,
+    pricing,
 
     async generate(request: AiModelRequest): Promise<AiModelResponse> {
+      if (!isPlainObject(request)) {
+        throw new ValdevraAiError('INVALID_CONFIG', `${provider} request must be a plain object`);
+      }
       const res = await postChat(request, false);
       const json = await readSafeModelJson<{
         model?: string;
@@ -303,8 +347,9 @@ export function createOpenAiCompatibleModel(
         usage?: Record<string, unknown>;
       }>(res, provider);
 
-      const choice = json.choices?.[0];
-      const msg = choice?.message;
+      const rawChoice = Array.isArray(json.choices) ? json.choices[0] : undefined;
+      const choice = isPlainObject(rawChoice) ? rawChoice : undefined;
+      const msg = isPlainObject(choice?.message) ? choice.message : undefined;
       const parts: AiPart[] = [];
       if (typeof msg?.reasoning_content === 'string' && msg.reasoning_content.length > 0) {
         parts.push({ type: 'reasoning', text: msg.reasoning_content });
@@ -312,41 +357,47 @@ export function createOpenAiCompatibleModel(
       if (typeof msg?.content === 'string' && msg.content.length > 0) {
         parts.push({ type: 'text', text: msg.content });
       }
-      for (const tc of msg?.tool_calls ?? []) {
+      const toolCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
+      for (const tc of toolCalls) {
+        if (!isPlainObject(tc)) continue;
+        const fn = isPlainObject(tc.function) ? tc.function : undefined;
         parts.push({
           type: 'toolCall',
-          callId: tc.id ?? `call_${parts.length + 1}`,
-          name: tc.function?.name ?? 'unknown_tool',
-          args: safeParseJsonArgs(tc.function?.arguments ?? '{}'),
+          callId: typeof tc.id === 'string' && tc.id ? tc.id : `call_${parts.length + 1}`,
+          name: typeof fn?.name === 'string' && fn.name ? fn.name : 'unknown_tool',
+          args: safeParseJsonArgs(typeof fn?.arguments === 'string' ? fn.arguments : '{}'),
         });
       }
 
-      const usage = mapUsage(json.usage, options.pricing);
+      const usage = mapUsage(isPlainObject(json.usage) ? json.usage : undefined, pricing);
       const message: AiMessage = {
         role: 'assistant',
         parts,
       };
       return {
-        model: json.model ?? options.model,
+        model: typeof json.model === 'string' && json.model ? json.model : model,
         provider,
         message,
-        finishReason: mapFinishReason(choice?.finish_reason),
+        finishReason: mapFinishReason(typeof choice?.finish_reason === 'string' ? choice.finish_reason : null),
         usage,
         raw: json,
       };
     },
 
     async *generateStream(request: AiModelRequest): AsyncIterable<AiModelStreamChunk> {
+      if (!isPlainObject(request)) {
+        throw new ValdevraAiError('INVALID_CONFIG', `${provider} request must be a plain object`);
+      }
       const res = await postChat(request, true);
-      let modelName = options.model;
+      let modelName = model;
       let finishReason: AiFinishReason = 'stop';
-      let usage = mapUsage(undefined, options.pricing);
+      let usage = mapUsage(undefined, pricing);
       let fullText = '';
       let fullReasoning = '';
       const toolCalls = new Map<number, { callId: string; name: string; argsRaw: string }>();
 
       for await (const frame of parseSseStream(res.body, { signal: request.signal })) {
-        if (!frame.data.trim()) continue;
+        if (typeof frame.data !== 'string' || !frame.data.trim()) continue;
         let parsed: {
           model?: string;
           usage?: Record<string, unknown>;
@@ -372,14 +423,18 @@ export function createOpenAiCompatibleModel(
           );
         }
 
-        if (parsed.model) modelName = parsed.model;
-        if (parsed.usage) usage = mapUsage(parsed.usage, options.pricing);
+        if (!isPlainObject(parsed)) continue;
+        if (typeof parsed.model === 'string' && parsed.model) modelName = parsed.model;
+        if (isPlainObject(parsed.usage)) {
+          usage = mapUsage(parsed.usage, pricing);
+        }
 
-        const choice = parsed.choices?.[0];
-        if (choice?.finish_reason) {
+        const choice = Array.isArray(parsed.choices) ? parsed.choices[0] : undefined;
+        if (!isPlainObject(choice)) continue;
+        if (typeof choice.finish_reason === 'string' && choice.finish_reason) {
           finishReason = mapFinishReason(choice.finish_reason);
         }
-        const delta = choice?.delta;
+        const delta = isPlainObject(choice.delta) ? choice.delta : undefined;
         if (typeof delta?.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
           fullReasoning += delta.reasoning_content;
           yield {
@@ -396,28 +451,38 @@ export function createOpenAiCompatibleModel(
             deltaText: delta.content,
           };
         }
-        for (const tc of delta?.tool_calls ?? []) {
-          const idx = tc.index ?? 0;
-          const existing = toolCalls.get(idx) ?? {
-            callId: `call_${idx + 1}`,
-            name: '',
-            argsRaw: '',
-          };
-          if (tc.id) existing.callId = tc.id;
-          if (tc.function?.name) existing.name += tc.function.name;
-          if (tc.function?.arguments) existing.argsRaw += tc.function.arguments;
-          toolCalls.set(idx, existing);
+        if (Array.isArray(delta?.tool_calls)) {
+          for (const tc of delta.tool_calls) {
+            if (!isPlainObject(tc)) continue;
+            const fn = isPlainObject(tc.function) ? tc.function : undefined;
+            const idx =
+              typeof tc.index === 'number' && Number.isSafeInteger(tc.index) && tc.index >= 0
+                ? tc.index
+                : 0;
+            const existing = toolCalls.get(idx) ?? {
+              callId: `call_${idx + 1}`,
+              name: '',
+              argsRaw: '',
+            };
+            const callId = typeof tc.id === 'string' && tc.id ? tc.id : undefined;
+            const fnName = typeof fn?.name === 'string' ? fn.name : undefined;
+            const fnArgs = typeof fn?.arguments === 'string' ? fn.arguments : undefined;
+            if (callId) existing.callId = callId;
+            if (fnName) existing.name += fnName;
+            if (fnArgs) existing.argsRaw += fnArgs;
+            toolCalls.set(idx, existing);
 
-          yield {
-            model: modelName,
-            provider,
-            toolCallDelta: {
-              index: idx,
-              callId: tc.id,
-              name: tc.function?.name,
-              argsChunk: tc.function?.arguments,
-            },
-          };
+            yield {
+              model: modelName,
+              provider,
+              toolCallDelta: {
+                index: idx,
+                callId,
+                name: fnName,
+                argsChunk: fnArgs,
+              },
+            };
+          }
         }
       }
 

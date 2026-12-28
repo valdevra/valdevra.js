@@ -4,7 +4,7 @@
  * of public package barrels.
  */
 
-import { UNSAFE_KEYS } from './htmlInternals.ts';
+import { CONTROL_CHAR_RE, UNSAFE_KEYS } from './htmlInternals.ts';
 
 export const utf8 = new TextEncoder();
 export const utf8Dec = new TextDecoder();
@@ -13,6 +13,15 @@ export const toSafeIso = (ms: number | null): string | null =>
   ms !== null && Number.isFinite(ms) && Math.abs(ms) <= 8_640_000_000_000_000
     ? new Date(ms).toISOString()
     : null;
+
+export function safeDecodeUriSegment(raw: string): string | null {
+  try {
+    const d = decodeURIComponent(raw);
+    return CONTROL_CHAR_RE.test(d) ? null : d;
+  } catch {
+    return null;
+  }
+}
 
 export function isIsoExpired(expiresAt: string | null | undefined, nowMs = Date.now()): boolean {
   if (!expiresAt) return false;
@@ -29,14 +38,73 @@ export function setOwn(target: object, key: string, value: unknown): void {
   });
 }
 
-export function readHeaderCI(
-  headers: Record<string, string | undefined> | undefined,
+export function setSafeOwn(target: object, key: string, value: unknown): void {
+  if (!key || UNSAFE_KEYS.has(key)) return;
+  setOwn(target, key, value);
+}
+
+export function readHeaderCI<T = string>(
+  headers: Record<string, T | undefined> | undefined,
   lowerName: string
-): string | undefined {
+): T | undefined {
   if (!headers) return undefined;
-  if (Object.prototype.hasOwnProperty.call(headers, lowerName)) return headers[lowerName];
+  if (own.call(headers, lowerName)) return headers[lowerName];
   const key = Object.keys(headers).find((h) => h.toLowerCase() === lowerName);
   return key ? headers[key] : undefined;
+}
+
+export function appendVaryHeader(existing: string | undefined, value: string): string {
+  if (!existing || !existing.trim()) return value;
+  const parts = existing
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.includes('*')) return '*';
+  if (parts.some((p) => p.toLowerCase() === value.toLowerCase())) {
+    return parts.join(', ');
+  }
+  return [...parts, value].join(', ');
+}
+
+export function parseCacheControlDirectives(header: string | undefined): Map<string, string> {
+  const out = new Map<string, string>();
+  if (!header) return out;
+  let i = 0;
+  const len = header.length;
+  while (i < len) {
+    while (i < len && (header[i] === ' ' || header[i] === '\t' || header[i] === ',')) i += 1;
+    if (i >= len) break;
+    let rawName = '';
+    while (i < len && header[i] !== '=' && header[i] !== ',') {
+      rawName += header[i++];
+    }
+    const name = rawName.trim().toLowerCase();
+    let value = '';
+    if (i < len && header[i] === '=') {
+      i += 1;
+      while (i < len && (header[i] === ' ' || header[i] === '\t')) i += 1;
+      if (i < len && header[i] === '"') {
+        i += 1;
+        while (i < len && header[i] !== '"') {
+          if (header[i] === '\\' && i + 1 < len) {
+            i += 1;
+          }
+          value += header[i++];
+        }
+        if (i < len && header[i] === '"') i += 1;
+        while (i < len && header[i] !== ',') i += 1;
+      } else {
+        let rawVal = '';
+        while (i < len && header[i] !== ',') rawVal += header[i++];
+        value = rawVal.trim();
+      }
+    }
+    if (i < len && header[i] === ',') i += 1;
+    if (name && !out.has(name)) {
+      out.set(name, value);
+    }
+  }
+  return out;
 }
 
 export const MAX_SAFE_TIMER_MS = 2_147_483_647;
@@ -57,13 +125,28 @@ export function sanitizeSafeTimeoutMs(value: unknown, fallback: number, min = 10
   return Math.min(MAX_SAFE_TIMER_MS, sanitizeFiniteInt(value, fallback, min));
 }
 
-export function fnv1aHex(input: string): string {
+export function isContentLengthExceeded(
+  rawHeader: string | null | undefined,
+  maxBytes: number
+): boolean {
+  const raw = rawHeader?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return false;
+  const declared = Number(raw);
+  return !Number.isSafeInteger(declared) || declared > maxBytes;
+}
+
+export function fnv1a(input: string | Uint8Array): number {
   let hash = 0x811c9dc5;
+  const isStr = typeof input === 'string';
   for (let i = 0; i < input.length; i++) {
-    hash ^= input.charCodeAt(i);
+    hash ^= isStr ? input.charCodeAt(i) : input[i];
     hash = Math.imul(hash, 0x01000193);
   }
-  return (hash >>> 0).toString(16).padStart(8, '0');
+  return hash >>> 0;
+}
+
+export function fnv1aHex(input: string | Uint8Array): string {
+  return fnv1a(input).toString(16).padStart(8, '0');
 }
 
 export const B64_ALPHA = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -87,10 +170,28 @@ export function encodeBytesToBase64(bytes: Uint8Array): string {
   return out;
 }
 
+export function bytesToHex(bytes: Uint8Array): string {
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+export function randomHex(byteLength: number): string {
+  const bytes = new Uint8Array(byteLength);
+  globalThis.crypto.getRandomValues(bytes);
+  return bytesToHex(bytes);
+}
+
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
 export function sanitizeShallowRecord(raw: unknown): Record<string, unknown> {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  if (!isPlainObject(raw)) return {};
   const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+  for (const [k, v] of Object.entries(raw)) {
     if (!UNSAFE_KEYS.has(k)) setOwn(out, k, v);
   }
   return out;

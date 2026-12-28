@@ -9,6 +9,8 @@ import {
   type CapabilityExecutionContext,
   type createCapabilityRegistry,
 } from '../governance.ts';
+import { UNSAFE_KEYS } from '../htmlInternals.ts';
+import { isPlainObject, setOwn } from '../runtimeInternals.ts';
 import type { JsonSchemaNode, Schema } from '../validator.ts';
 import type { AiInvocationContext } from './context.ts';
 import type { AiModelToolDeclaration } from './models.ts';
@@ -90,12 +92,12 @@ function hasToJsonSchemaAlt(schema: unknown): schema is { toJSONSchema(): JsonSc
   );
 }
 
-function inspectZodDefToJsonSchema(schema: unknown): JsonSchemaNode | null {
-  if (typeof schema !== 'object' || schema === null || !('_def' in schema)) {
+function inspectZodDefToJsonSchema(schema: unknown, depth = 0): JsonSchemaNode | null {
+  if (depth > 32 || typeof schema !== 'object' || schema === null || !('_def' in schema)) {
     return null;
   }
   const def = (schema as { _def?: Record<string, unknown> })._def;
-  if (!def || typeof def !== 'object') return null;
+  if (!def || typeof def !== 'object' || Array.isArray(def)) return null;
 
   const typeName = String(def.typeName ?? def.type ?? '');
   switch (typeName) {
@@ -127,22 +129,22 @@ function inspectZodDefToJsonSchema(schema: unknown): JsonSchemaNode | null {
       const itemSchema = def.type ?? def.element;
       return {
         type: 'array',
-        items: inspectZodDefToJsonSchema(itemSchema) ?? {},
+        items: inspectZodDefToJsonSchema(itemSchema, depth + 1) ?? {},
       };
     }
     case 'ZodOptional':
     case 'optional': {
-      const inner = inspectZodDefToJsonSchema(def.innerType) ?? {};
+      const inner = inspectZodDefToJsonSchema(def.innerType, depth + 1) ?? {};
       return { ...inner, optional: true };
     }
     case 'ZodNullable':
     case 'nullable': {
-      const inner = inspectZodDefToJsonSchema(def.innerType) ?? {};
+      const inner = inspectZodDefToJsonSchema(def.innerType, depth + 1) ?? {};
       return { ...inner, nullable: true };
     }
     case 'ZodDefault':
     case 'default': {
-      const inner = inspectZodDefToJsonSchema(def.innerType) ?? {};
+      const inner = inspectZodDefToJsonSchema(def.innerType, depth + 1) ?? {};
       return { ...inner, optional: true };
     }
     case 'ZodObject':
@@ -153,17 +155,12 @@ function inspectZodDefToJsonSchema(schema: unknown): JsonSchemaNode | null {
           : (def.shape as Record<string, unknown> | undefined);
       const properties: Record<string, JsonSchemaNode> = {};
       const required: string[] = [];
-      if (rawShape && typeof rawShape === 'object') {
+      if (rawShape && typeof rawShape === 'object' && !Array.isArray(rawShape)) {
         for (const [key, fieldSchema] of Object.entries(rawShape)) {
-          if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
-          const node = inspectZodDefToJsonSchema(fieldSchema) ?? {};
+          if (UNSAFE_KEYS.has(key)) continue;
+          const node = inspectZodDefToJsonSchema(fieldSchema, depth + 1) ?? {};
           const { optional: isOptional, ...cleanNode } = node;
-          Object.defineProperty(properties, key, {
-            value: cleanNode,
-            enumerable: true,
-            writable: true,
-            configurable: true,
-          });
+          setOwn(properties, key, cleanNode);
           if (!isOptional) {
             required.push(key);
           }
@@ -205,27 +202,45 @@ export function extractToolJsonSchema(
 export function defineTool<TInput = Record<string, unknown>, TOutput = unknown>(
   def: AiToolDefinition<TInput, TOutput>
 ): AiTool<TInput, TOutput> {
-  if (!def.name.trim()) {
+  if (!isPlainObject(def)) {
+    throw new ValdevraAiError('INVALID_CONFIG', 'Tool definition must be a plain object');
+  }
+  const safeDef = def as unknown as AiToolDefinition<TInput, TOutput>;
+  if (typeof safeDef.name !== 'string' || !safeDef.name.trim()) {
     throw new ValdevraAiError('INVALID_CONFIG', 'Tool name must be non-empty');
   }
-  if (!def.description.trim()) {
+  if (typeof safeDef.description !== 'string' || !safeDef.description.trim()) {
     throw new ValdevraAiError(
       'INVALID_CONFIG',
-      `Tool "${def.name}" requires a non-empty description`
+      `Tool "${safeDef.name}" requires a non-empty description`
+    );
+  }
+  if (typeof safeDef.execute !== 'function') {
+    throw new ValdevraAiError(
+      'INVALID_CONFIG',
+      `Tool "${safeDef.name}" requires an execute() function`
+    );
+  }
+  if (safeDef.requiredPermissions !== undefined && !Array.isArray(safeDef.requiredPermissions)) {
+    throw new ValdevraAiError(
+      'INVALID_CONFIG',
+      `Tool "${safeDef.name}" requiredPermissions must be an array`
     );
   }
 
-  const inputValidator = def.parameters
-    ? adaptSchema(def.parameters as Schema<TInput>)
+  const inputValidator = safeDef.parameters
+    ? adaptSchema(safeDef.parameters as Schema<TInput>)
     : undefined;
-  const outputValidator = def.outputSchema
-    ? adaptSchema(def.outputSchema as Schema<TOutput>)
+  const outputValidator = safeDef.outputSchema
+    ? adaptSchema(safeDef.outputSchema as Schema<TOutput>)
     : undefined;
   const parametersJsonSchema = extractToolJsonSchema(
-    def.parameters as AiToolSchemaInput<unknown> | undefined,
-    def.parametersJsonSchema
+    safeDef.parameters as AiToolSchemaInput<unknown> | undefined,
+    safeDef.parametersJsonSchema
   );
-  const perms = [...(def.requiredPermissions ?? [])];
+  const perms = (safeDef.requiredPermissions ?? []).filter(
+    (p: unknown): p is string => typeof p === 'string' && p.length > 0
+  );
 
   return {
     name: def.name,
@@ -292,8 +307,23 @@ export function toolFromCapability<TInput, TOutput>(
   capability: CapabilityDefinition<TInput, TOutput>,
   overrides: { name?: string; description?: string; parametersJsonSchema?: JsonSchemaNode } = {}
 ): AiTool<TInput, TOutput> {
-  const toolName = overrides.name ?? capability.id.replace(/[:/]/g, '_');
-  const description = overrides.description ?? capability.description ?? capability.id;
+  if (!isPlainObject(capability) || typeof capability.id !== 'string' || !capability.id.trim()) {
+    throw new ValdevraAiError('INVALID_CONFIG', 'toolFromCapability requires a capability with a non-empty id');
+  }
+  if (typeof capability.execute !== 'function') {
+    throw new ValdevraAiError('INVALID_CONFIG', 'toolFromCapability requires a capability execute() function');
+  }
+  if (overrides !== undefined && !isPlainObject(overrides)) {
+    throw new ValdevraAiError('INVALID_CONFIG', 'toolFromCapability overrides must be a plain object');
+  }
+  const safeCap = capability as unknown as CapabilityDefinition<TInput, TOutput>;
+  const safeOverrides = (overrides ?? {}) as unknown as {
+    name?: string;
+    description?: string;
+    parametersJsonSchema?: JsonSchemaNode;
+  };
+  const toolName = safeOverrides.name ?? safeCap.id.replace(/[:/]/g, '_');
+  const description = safeOverrides.description ?? safeCap.description ?? safeCap.id;
 
   return defineTool<TInput, TOutput>({
     name: toolName,
@@ -338,12 +368,25 @@ export function capabilityFromTool<TInput, TOutput>(
   tool: AiTool<TInput, TOutput>,
   options: { capabilityId?: string } = {}
 ): CapabilityDefinition<TInput, TOutput> {
+  if (!isPlainObject(tool) || typeof tool.name !== 'string' || !tool.name.trim()) {
+    throw new ValdevraAiError('INVALID_CONFIG', 'capabilityFromTool requires a tool with a non-empty name');
+  }
+  if (typeof tool.run !== 'function') {
+    throw new ValdevraAiError('INVALID_CONFIG', 'capabilityFromTool requires a tool run() function');
+  }
+  if (options !== undefined && !isPlainObject(options)) {
+    throw new ValdevraAiError('INVALID_CONFIG', 'capabilityFromTool options must be a plain object');
+  }
+  const safeTool = tool as unknown as AiTool<TInput, TOutput>;
+  const safeOpts = (options ?? {}) as unknown as { capabilityId?: string };
   return defineCapability<TInput, TOutput>({
-    id: options.capabilityId ?? `ai.tool:${tool.name}`,
-    description: tool.description,
-    requiredPermissions: [...tool.requiredPermissions],
-    maxConcurrent: tool.maxConcurrent,
-    timeoutMs: tool.timeoutMs,
+    id: safeOpts.capabilityId ?? `ai.tool:${safeTool.name}`,
+    description: safeTool.description,
+    requiredPermissions: Array.isArray(safeTool.requiredPermissions)
+      ? [...safeTool.requiredPermissions]
+      : [],
+    maxConcurrent: safeTool.maxConcurrent,
+    timeoutMs: safeTool.timeoutMs,
     async execute(input, capCtx) {
       const validated = await tool.validateInput(input);
       const localState = new Map<string, unknown>();
@@ -408,18 +451,32 @@ export function createToolRegistry(): AiToolRegistry {
 
   const registry: AiToolRegistry = {
     register(tool) {
-      tools.set(tool.name, tool);
+      if (!isPlainObject(tool) || typeof tool.name !== 'string' || !tool.name.trim()) {
+        throw new ValdevraAiError('INVALID_CONFIG', 'registry.register requires a tool with a non-empty name');
+      }
+      tools.set(tool.name, tool as unknown as AiTool<any, any>);
       return registry;
     },
     registerToolset(toolset) {
-      toolsets.set(toolset.id, toolset);
+      if (
+        !isPlainObject(toolset) ||
+        typeof toolset.id !== 'string' ||
+        !toolset.id.trim() ||
+        typeof toolset.getTools !== 'function'
+      ) {
+        throw new ValdevraAiError(
+          'INVALID_CONFIG',
+          'registry.registerToolset requires a toolset with a non-empty id and getTools()'
+        );
+      }
+      toolsets.set(toolset.id, toolset as unknown as AiToolset);
       return registry;
     },
     unregister(name) {
-      return tools.delete(name);
+      return typeof name === 'string' ? tools.delete(name) : false;
     },
     get(name) {
-      return tools.get(name);
+      return typeof name === 'string' ? tools.get(name) : undefined;
     },
     listStatic() {
       return [...tools.values()];
@@ -428,8 +485,11 @@ export function createToolRegistry(): AiToolRegistry {
       const merged = new Map<string, AiTool<any, any>>(tools);
       for (const ts of toolsets.values()) {
         const dynamicTools = await ts.getTools(ctx);
+        if (!Array.isArray(dynamicTools)) continue;
         for (const t of dynamicTools) {
-          merged.set(t.name, t);
+          if (isPlainObject(t) && typeof t.name === 'string' && t.name.trim()) {
+            merged.set(t.name, t as unknown as AiTool<any, any>);
+          }
         }
       }
       return [...merged.values()];
@@ -459,6 +519,12 @@ export function createStaticToolset(
   id: string,
   tools: readonly AiTool<any, any>[]
 ): AiToolset {
+  if (typeof id !== 'string' || !id.trim()) {
+    throw new ValdevraAiError('INVALID_CONFIG', 'createStaticToolset requires a non-empty id');
+  }
+  if (!Array.isArray(tools)) {
+    throw new ValdevraAiError('INVALID_CONFIG', 'createStaticToolset requires a tools array');
+  }
   const list = [...tools];
   return {
     id,
@@ -473,10 +539,26 @@ export function filterToolset(
   predicate: (tool: AiTool<any, any>, ctx?: Partial<AiToolContext>) => boolean | Promise<boolean>,
   options: { id?: string } = {}
 ): AiToolset {
+  if (
+    !isPlainObject(toolset) ||
+    typeof toolset.id !== 'string' ||
+    typeof toolset.getTools !== 'function'
+  ) {
+    throw new ValdevraAiError('INVALID_CONFIG', 'filterToolset requires a valid toolset');
+  }
+  if (typeof predicate !== 'function') {
+    throw new ValdevraAiError('INVALID_CONFIG', 'filterToolset requires a predicate function');
+  }
+  if (options !== undefined && !isPlainObject(options)) {
+    throw new ValdevraAiError('INVALID_CONFIG', 'filterToolset options must be a plain object');
+  }
+  const safeToolset = toolset as unknown as AiToolset;
+  const safeOpts = (options ?? {}) as unknown as { id?: string };
   return {
-    id: options.id ?? `${toolset.id}:filtered`,
+    id: safeOpts.id ?? `${safeToolset.id}:filtered`,
     async getTools(ctx) {
-      const source = await toolset.getTools(ctx);
+      const source = await safeToolset.getTools(ctx);
+      if (!Array.isArray(source)) return [];
       const out: AiTool<any, any>[] = [];
       for (const tool of source) {
         if (await predicate(tool, ctx)) {
@@ -485,7 +567,7 @@ export function filterToolset(
       }
       return out;
     },
-    close: toolset.close ? () => toolset.close!() : undefined,
+    close: safeToolset.close ? () => safeToolset.close!() : undefined,
   };
 }
 
@@ -497,19 +579,35 @@ export function createCapabilityToolset(
     onlyAuthorized?: boolean;
   } = {}
 ): AiToolset {
+  if (
+    !isPlainObject(registry) ||
+    typeof registry.list !== 'function' ||
+    typeof registry.get !== 'function'
+  ) {
+    throw new ValdevraAiError('INVALID_CONFIG', 'createCapabilityToolset requires a valid capability registry');
+  }
+  if (options !== undefined && !isPlainObject(options)) {
+    throw new ValdevraAiError('INVALID_CONFIG', 'createCapabilityToolset options must be a plain object');
+  }
+  const safeRegistry = registry as unknown as ReturnType<typeof createCapabilityRegistry>;
+  const safeOpts = (options ?? {}) as unknown as {
+    id?: string;
+    namespace?: string;
+    onlyAuthorized?: boolean;
+  };
   return {
-    id: options.id ?? (options.namespace ? `capabilities:${options.namespace}` : 'capabilities'),
+    id: safeOpts.id ?? (safeOpts.namespace ? `capabilities:${safeOpts.namespace}` : 'capabilities'),
     getTools(ctx) {
-      const summaries = registry.list(options.namespace);
+      const summaries = safeRegistry.list(safeOpts.namespace);
       const out: AiTool<any, any>[] = [];
       for (const summary of summaries) {
-        if (options.onlyAuthorized && ctx?.grantedPermissions) {
+        if (safeOpts.onlyAuthorized && ctx?.grantedPermissions) {
           const allowed = summary.requiredPermissions.every((p) =>
             ctx.grantedPermissions!.has(p)
           );
           if (!allowed) continue;
         }
-        const def = registry.get(summary.id);
+        const def = safeRegistry.get(summary.id);
         if (!def) continue;
         out.push(toolFromCapability(def));
       }

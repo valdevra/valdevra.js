@@ -1490,3 +1490,1084 @@ test('@valdevra/ai-protocols ADR-243: A2A and MCP forward maxResponseBytes to SS
     /Expected JSON-RPC object/i
   );
 });
+
+test('ADR-259: combineAbortSignals skips timer on already-aborted signal and clamps oversized timeoutMs', () => {
+  const origSetTimeout = globalThis.setTimeout;
+  const scheduledDelays: number[] = [];
+  globalThis.setTimeout = ((fn: Parameters<typeof setTimeout>[0], delay?: number, ...args: unknown[]) => {
+    scheduledDelays.push(delay ?? 0);
+    return origSetTimeout(fn, delay, ...(args as []));
+  }) as typeof setTimeout;
+
+  try {
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('already-aborted'));
+    const combinedAborted = combineAbortSignals(preAborted.signal, 60_000);
+    assert.equal(combinedAborted.signal.aborted, true);
+    assert.equal(scheduledDelays.length, 0);
+    combinedAborted.dispose();
+
+    const combinedClamped = combineAbortSignals(undefined, 9_999_999_999.7);
+    assert.deepEqual(scheduledDelays, [2_147_483_647]);
+    combinedClamped.dispose();
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+  }
+});
+
+test('@valdevra/ai-protocols ADR-279: MCP client handles 205 Reset Content and fetchProtocolWithRedirects drops control-char headers', async () => {
+  // 1. MCP client returns undefined on RFC 9110 205 Reset Content
+  const transport205 = createStreamableHttpMcpTransport({
+    url: 'https://mcp.example.test/mcp',
+    fetchImpl: async () => new Response(null, { status: 205 }),
+  });
+  const res205 = await transport205.send({ jsonrpc: '2.0', id: 'r205', method: 'ping' });
+  assert.equal(res205, undefined);
+
+  // 2. fetchProtocolWithRedirects filters control-char keys/values and non-string values
+  const { fetchProtocolWithRedirects } = await import('../../../src/valdevra/ai/protocols/security.ts');
+  let capturedHeaders: Record<string, string> = {};
+  const ok = await fetchProtocolWithRedirects(
+    async (_url, init) => {
+      capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
+      return new Response('ok', { status: 200 });
+    },
+    'https://api.example.test/resource',
+    {
+      headers: {
+        'x-safe': 'yes',
+        'x-bad-val': 'no\r\nInjected: 1',
+        'x-bad\nkey': 'no',
+        'x-non-str': 123 as unknown as string,
+      },
+    }
+  );
+  assert.equal(ok.status, 200);
+  assert.deepEqual(capturedHeaders, { 'x-safe': 'yes' });
+});
+
+test('@valdevra/ai-protocols ADR-281: readBoundedText rejects unsafe-integer content-length and defers malformed values to byte counting', async () => {
+  const { readBoundedText, ProtocolBodyLimitError } = await import(
+    '../../../src/valdevra/ai/protocols/security.ts'
+  );
+
+  for (const unsafeCl of ['9007199254740992', '9'.repeat(400)]) {
+    let cancelled = false;
+    const res = new Response(
+      new ReadableStream({
+        cancel() {
+          cancelled = true;
+        },
+      }),
+      { status: 200, headers: { 'content-length': unsafeCl } }
+    );
+    await assert.rejects(
+      () => readBoundedText(res, 1024, 'Test protocol response'),
+      (err: unknown) => err instanceof ProtocolBodyLimitError
+    );
+    assert.equal(cancelled, true, `Expected stream cancellation for content-length=${unsafeCl}`);
+  }
+
+  for (const malformedCl of ['abc', '-5', '1e5']) {
+    const okText = await readBoundedText(
+      new Response('ok', { status: 200, headers: { 'content-length': malformedCl } }),
+      1024,
+      'Test protocol response'
+    );
+    assert.equal(okText, 'ok');
+  }
+});
+
+test('@valdevra/ai-protocols ADR-286: A2A server handles HEAD requests on well-known agent card endpoints', async () => {
+  const runner = createRunner({
+    appName: 'adr286-a2a',
+    agent: createLlmAgent({
+      name: 'echo',
+      model: createMockModel({ id: 'adr286-a2a-mock', responses: ['ok'] }),
+    }),
+  });
+  const server = createA2aServer({ runner, url: 'https://agent.example.test/a2a' });
+  const handler = server.createFetchHandler({ rpcPath: '/a2a' });
+
+  for (const cardPath of ['/.well-known/agent.json', '/.well-known/agent-card.json']) {
+    const res = await handler(new Request(`https://agent.example.test${cardPath}`, { method: 'HEAD' }));
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'application/json; charset=utf-8');
+    assert.equal(await res.text(), '');
+  }
+});
+
+test('@valdevra/ai-protocols ADR-291: AI modules reuse shared utf8, utf8Dec, and own helpers and preserve multi-byte SSE framing', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { parseSseStream } = await import('../../../src/valdevra/ai/models/sse.ts');
+  const { readBoundedText, ProtocolBodyLimitError } = await import('../../../src/valdevra/ai/protocols/security.ts');
+
+  const noTextEncoderFiles = [
+    'src/valdevra/ai/models/sse.ts',
+    'src/valdevra/ai/models/resilience.ts',
+    'src/valdevra/ai/protocols/a2a.ts',
+    'src/valdevra/ai/protocols/security.ts',
+  ];
+  for (const rel of noTextEncoderFiles) {
+    const src = fs.readFileSync(path.resolve(process.cwd(), rel), 'utf8');
+    assert.equal(src.includes('new TextEncoder('), false, `Unexpected local TextEncoder in ${rel}`);
+  }
+
+  const noLocalDecoderFiles = [
+    'src/valdevra/ai/models/resilience.ts',
+    'src/valdevra/ai/protocols/security.ts',
+    'src/valdevra/ai/memory/tools.ts',
+  ];
+  for (const rel of noLocalDecoderFiles) {
+    const src = fs.readFileSync(path.resolve(process.cwd(), rel), 'utf8');
+    assert.equal(src.includes('new TextDecoder('), false, `Unexpected local TextDecoder in ${rel}`);
+  }
+
+  const noRawHasOwnFiles = [
+    'src/valdevra/ai/memory/rag.ts',
+    'src/valdevra/ai/evals/eval.ts',
+    'src/valdevra/ai/protocols/openapi.ts',
+  ];
+  for (const rel of noRawHasOwnFiles) {
+    const src = fs.readFileSync(path.resolve(process.cwd(), rel), 'utf8');
+    assert.equal(
+      src.includes('Object.prototype.hasOwnProperty.call('),
+      false,
+      `Unexpected raw Object.prototype.hasOwnProperty.call in ${rel}`
+    );
+  }
+
+  // Verify split multi-byte UTF-8 sequence decodes cleanly across SSE chunks
+  const payload = new TextEncoder().encode('data: hello 🌍\n\n');
+  const splitIdx = payload.indexOf(0xf0) + 2;
+  const sseBody = new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      ctrl.enqueue(payload.subarray(0, splitIdx));
+      ctrl.enqueue(payload.subarray(splitIdx));
+      ctrl.close();
+    },
+  });
+  const frames: Array<{ data: string }> = [];
+  for await (const frame of parseSseStream(sseBody, { maxBufferBytes: 64 })) {
+    frames.push(frame);
+  }
+  assert.deepEqual(frames, [{ data: 'hello 🌍' }]);
+
+  // Verify readBoundedText enforces UTF-8 byte limits on bodyless Response-like sources
+  const fakeRes = {
+    headers: new Headers(),
+    body: null,
+    text: async () => '🌍🌍',
+  } as unknown as Response;
+  await assert.rejects(
+    () => readBoundedText(fakeRes, 6, 'ADR-291 probe'),
+    (err: unknown) => err instanceof ProtocolBodyLimitError
+  );
+});
+
+test('ADR-296: fetchProtocolWithRedirects rejects non-token header names and security.ts reuses setOwn', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fetchProtocolWithRedirects } = await import('../../../src/valdevra/ai/protocols/security.ts');
+
+  let seenHeaders: Record<string, string> = {};
+  const mockFetch = async (_url: string | URL | Request, init?: RequestInit) => {
+    seenHeaders = (init?.headers ?? {}) as Record<string, string>;
+    return new Response('ok', { status: 200 });
+  };
+  await fetchProtocolWithRedirects(
+    mockFetch as typeof fetch,
+    'https://api.example.com/resource',
+    {
+      method: 'GET',
+      headers: {
+        'X-Valid-Token': 'abc',
+        'Bad Header': 'nope',
+        'X:Inject': 'nope',
+        'Bad(Name)': 'nope',
+      },
+    }
+  );
+  assert.deepEqual(seenHeaders, { 'X-Valid-Token': 'abc' });
+
+  const secSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/valdevra/ai/protocols/security.ts'), 'utf8');
+  assert.equal(secSrc.includes('Object.defineProperty('), false);
+  assert.ok(secSrc.includes('setOwn('));
+});
+
+test('ADR-297: sse, guardrails, eval, openapi, and mcp reuse setOwn with zero raw Object.defineProperty', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const files = [
+    'src/valdevra/ai/models/sse.ts',
+    'src/valdevra/ai/evals/guardrails.ts',
+    'src/valdevra/ai/evals/eval.ts',
+    'src/valdevra/ai/protocols/openapi.ts',
+    'src/valdevra/ai/protocols/mcp.ts',
+  ];
+  for (const rel of files) {
+    const src = fs.readFileSync(path.resolve(process.cwd(), rel), 'utf8');
+    assert.equal(
+      src.includes('Object.defineProperty('),
+      false,
+      `Expected no raw Object.defineProperty( in ${rel}`
+    );
+    assert.ok(src.includes('setOwn('), `Expected setOwn( in ${rel}`);
+  }
+  const evalSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/valdevra/ai/evals/eval.ts'), 'utf8');
+  assert.ok(evalSrc.includes('Circular reference detected in judge JSON'));
+});
+
+test('ADR-310: A2A stream handler guards malformed artifact/status part arrays via extractA2aText', async () => {
+  const { createRemoteA2aAgent } = await import('../../../src/valdevra/ai/protocols/a2a.ts');
+  const sseBody = [
+    `data: ${JSON.stringify({ jsonrpc: '2.0', id: '1', result: { kind: 'artifact-update', taskId: 't1', artifact: { artifactId: 'a1', parts: 'not-an-array' } } })}\n\n`,
+    `data: ${JSON.stringify({ jsonrpc: '2.0', id: '1', result: { kind: 'artifact-update', taskId: 't1', artifact: { artifactId: 'a2', parts: [{ kind: 'text', text: 'hello' }, { kind: 'text', text: 123 }] } } })}\n\n`,
+    `data: ${JSON.stringify({ jsonrpc: '2.0', id: '1', result: { kind: 'status-update', taskId: 't1', final: true, status: { state: 'input-required', message: { role: 'agent', parts: [{ kind: 'data', data: null }, { kind: 'text', text: 'confirm' }] } } } })}\n\n`,
+  ].join('');
+  const agent = createRemoteA2aAgent({
+    name: 'remote-a2a-310',
+    url: 'https://agent.example.com',
+    allowedHosts: ['agent.example.com'],
+    streaming: true,
+    fetchImpl: async () =>
+      new Response(sseBody, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+  });
+  const runner = createRunner({ appName: 'adr310-host', agent });
+  const runResult = await runner.run({
+    userId: 'u1',
+    sessionId: 'sess-310',
+    message: 'go',
+  });
+  const events = runResult.events;
+  assert.equal(
+    events.some((e) => {
+      const first = e.content?.parts?.[0];
+      return e.kind === 'model_delta' && first?.type === 'text' && first.text === 'hello';
+    }),
+    true
+  );
+  assert.equal(
+    events.some((e) => e.kind === 'approval_required' && e.actions?.approvalRequest?.reason === 'confirm'),
+    true
+  );
+});
+
+test('ADR-311: A2A message conversion and task/stream emitters guard malformed parts and artifacts', async () => {
+  const { a2aMessageToAiMessage, createRemoteA2aAgent } = await import(
+    '../../../src/valdevra/ai/protocols/a2a.ts'
+  );
+
+  const converted = a2aMessageToAiMessage({
+    role: 'agent',
+    parts: [
+      'bad',
+      null,
+      { kind: 'text', text: 42 },
+      { kind: 'file', file: null },
+      { kind: 'text', text: 'kept' },
+    ] as never,
+  });
+  assert.deepEqual(converted.parts, [{ type: 'text', text: 'kept' }]);
+
+  const emptyConverted = a2aMessageToAiMessage({
+    role: 'user',
+    parts: 'not-an-array' as never,
+  });
+  assert.deepEqual(emptyConverted.parts, [{ type: 'text', text: '' }]);
+
+  const completedAgent = createRemoteA2aAgent({
+    name: 'remote-a2a-311-task',
+    url: 'https://agent.example.com',
+    allowedHosts: ['agent.example.com'],
+    streaming: false,
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: '1',
+          result: {
+            id: 'task-311',
+            status: { state: 'completed' },
+            artifacts: [
+              null,
+              { artifactId: 'bad', parts: 'not-an-array' },
+              {
+                artifactId: 'ok',
+                parts: [{ kind: 'text', text: 'art-ok' }, { kind: 'text', text: 99 }],
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      ),
+  });
+  const completedRunner = createRunner({ appName: 'adr311-host', agent: completedAgent });
+  const completedRes = await completedRunner.run({
+    userId: 'u1',
+    sessionId: 'sess-311-ok',
+    message: 'run',
+  });
+  assert.equal(completedRes.finalText, 'art-ok');
+
+  const failedAgent = createRemoteA2aAgent({
+    name: 'remote-a2a-311-fail',
+    url: 'https://agent.example.com',
+    allowedHosts: ['agent.example.com'],
+    streaming: false,
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: '1',
+          result: {
+            id: 'task-311-fail',
+            status: { state: 'failed', message: { role: 'agent', parts: 'bad' } },
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      ),
+  });
+  const failedRunner = createRunner({ appName: 'adr311-host', agent: failedAgent });
+  await assert.rejects(
+    () => failedRunner.run({ userId: 'u1', sessionId: 'sess-311-fail', message: 'fail' }),
+    /Remote A2A task failed/
+  );
+
+  const approvalAgent = createRemoteA2aAgent({
+    name: 'remote-a2a-311-approval',
+    url: 'https://agent.example.com',
+    allowedHosts: ['agent.example.com'],
+    streaming: false,
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: '1',
+          result: {
+            id: 'task-311-approval',
+            status: { state: 'input-required', message: { role: 'agent', parts: [null, { kind: 'text', text: 7 }] } },
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      ),
+  });
+  const approvalRunner = createRunner({ appName: 'adr311-host', agent: approvalAgent });
+  const approvalRes = await approvalRunner.run({
+    userId: 'u1',
+    sessionId: 'sess-311-approval',
+    message: 'approve',
+  });
+  assert.equal(
+    approvalRes.events.some(
+      (e) => e.kind === 'approval_required' && e.actions?.approvalRequest?.reason === ''
+    ),
+    true
+  );
+
+  const streamFallbackAgent = createRemoteA2aAgent({
+    name: 'remote-a2a-311-stream',
+    url: 'https://agent.example.com',
+    allowedHosts: ['agent.example.com'],
+    streaming: true,
+    fetchImpl: async () =>
+      new Response(
+        [
+          `data: ${JSON.stringify({ jsonrpc: '2.0', id: '1', result: { kind: 'artifact-update', taskId: 't-311', artifact: { artifactId: 'a1', parts: [{ kind: 'text', text: 'streamed' }] } } })}\n\n`,
+          `data: ${JSON.stringify({ jsonrpc: '2.0', id: '1', result: { kind: 'status-update', taskId: 't-311', final: true, status: { state: 'completed', message: { role: 'agent', parts: 'bad' } } } })}\n\n`,
+        ].join(''),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } }
+      ),
+  });
+  const streamRunner = createRunner({ appName: 'adr311-host', agent: streamFallbackAgent });
+  const streamRes = await streamRunner.run({
+    userId: 'u1',
+    sessionId: 'sess-311-stream',
+    message: 'stream',
+  });
+  assert.equal(streamRes.finalText, 'streamed');
+});
+
+test('ADR-316: remote A2A guards malformed error objects and non-object SSE result payloads', async () => {
+  const { createRemoteA2aAgent } = await import('../../../src/valdevra/ai/protocols/a2a.ts');
+  const skipAgent = createRemoteA2aAgent({
+    name: 'remote-a2a-316-skip',
+    url: 'https://agent.example.com',
+    allowedHosts: ['agent.example.com'],
+    streaming: true,
+    fetchImpl: async () =>
+      new Response(
+        [
+          `data: ${JSON.stringify({ jsonrpc: '2.0', id: '1', result: 'not-an-object' })}\n\n`,
+          `data: ${JSON.stringify({ jsonrpc: '2.0', id: '1', result: [] })}\n\n`,
+          `data: ${JSON.stringify({ jsonrpc: '2.0', id: '1', result: { kind: 'artifact-update', taskId: 't-316', artifact: { artifactId: 'a1', parts: [{ kind: 'text', text: 'clean' }] } } })}\n\n`,
+        ].join(''),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } }
+      ),
+  });
+  const skipRun = await createRunner({ appName: 'adr316-host', agent: skipAgent }).run({
+    userId: 'u1',
+    sessionId: 'sess-316-skip',
+    message: 'go',
+  });
+  assert.equal(skipRun.finalText, 'clean');
+
+  const badErrAgent = createRemoteA2aAgent({
+    name: 'remote-a2a-316-err',
+    url: 'https://agent.example.com',
+    allowedHosts: ['agent.example.com'],
+    streaming: false,
+    fetchImpl: async () =>
+      new Response(JSON.stringify({ jsonrpc: '2.0', id: '1', error: { code: -32000 } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+  });
+  await assert.rejects(
+    () =>
+      createRunner({ appName: 'adr316-host', agent: badErrAgent }).run({
+        userId: 'u1',
+        sessionId: 'sess-316-err',
+        message: 'go',
+      }),
+    /Remote A2A error/
+  );
+});
+
+test('ADR-317: MCP client guards malformed result.content arrays and JSON-RPC error objects', async () => {
+  const { createMcpClient } = await import('../../../src/valdevra/ai/protocols/mcp.ts');
+
+  const client = createMcpClient({
+    clientInfo: { name: 'adr317-client', version: '1.0.0' },
+    transport: {
+      async send(req) {
+        if (req.method === 'initialize') {
+          return {
+            jsonrpc: '2.0',
+            id: req.id!,
+            result: {
+              protocolVersion: '2025-03-26',
+              serverInfo: { name: 'mock-mcp', version: '1.0.0' },
+              capabilities: { tools: {} },
+            },
+          };
+        }
+        if (req.method === 'tools/list') {
+          return {
+            jsonrpc: '2.0',
+            id: req.id!,
+            result: {
+              tools: [
+                { name: 'bad_content', inputSchema: { type: 'object', properties: {} } },
+                { name: 'bad_err_content', inputSchema: { type: 'object', properties: {} } },
+                { name: 'bad_rpc_err', inputSchema: { type: 'object', properties: {} } },
+              ],
+            },
+          };
+        }
+        if (req.method === 'tools/call') {
+          const toolName = (req.params as { name?: string } | undefined)?.name;
+          if (toolName === 'bad_content') {
+            return {
+              jsonrpc: '2.0',
+              id: req.id!,
+              result: { content: 'not-an-array' },
+            };
+          }
+          if (toolName === 'bad_err_content') {
+            return {
+              jsonrpc: '2.0',
+              id: req.id!,
+              result: { isError: true, content: [null, { type: 'text', text: 123 }] },
+            };
+          }
+          return {
+            jsonrpc: '2.0',
+            id: req.id!,
+            error: { code: -32000 },
+          } as never;
+        }
+        return undefined;
+      },
+      async close() {},
+    },
+  });
+
+  const tools = await client.toToolset().getTools();
+  const byName = new Map(tools.map((t) => [t.name, t]));
+  const stubCtx = {
+    appName: 'adr317',
+    userId: 'u1',
+    sessionId: 's1',
+    invocationId: 'inv1',
+    state: new Map(),
+    signal: new AbortController().signal,
+  } as never;
+
+  const nonArrayOut = await byName.get('bad_content')!.run({}, stubCtx);
+  assert.deepEqual(nonArrayOut, []);
+
+  await assert.rejects(
+    () => byName.get('bad_err_content')!.run({}, stubCtx),
+    /MCP tool returned an error result/
+  );
+
+  await assert.rejects(
+    () => byName.get('bad_rpc_err')!.run({}, stubCtx),
+    /MCP error \(-32000\): MCP error/
+  );
+});
+
+test('ADR-318: MCP client discovery/read methods and in-memory A2A guard null and malformed payloads', async () => {
+  const { createMcpClient } = await import('../../../src/valdevra/ai/protocols/mcp.ts');
+  const { createRemoteA2aAgent } = await import('../../../src/valdevra/ai/protocols/a2a.ts');
+
+  const mcp = createMcpClient({
+    clientInfo: { name: 'adr318-client', version: '1.0.0' },
+    transport: {
+      async send(req) {
+        if (req.method === 'initialize') {
+          return { jsonrpc: '2.0', id: req.id!, result: null as never };
+        }
+        if (req.method === 'tools/list') {
+          return { jsonrpc: '2.0', id: req.id!, result: { tools: [null, { name: 123 }, { name: 'ok_tool' }] } };
+        }
+        if (req.method === 'resources/list') {
+          return { jsonrpc: '2.0', id: req.id!, result: { resources: [null, { uri: 9 }, { uri: 'res://ok' }] } };
+        }
+        if (req.method === 'resources/read') {
+          return { jsonrpc: '2.0', id: req.id!, result: 'bad' as never };
+        }
+        if (req.method === 'prompts/list') {
+          return { jsonrpc: '2.0', id: req.id!, result: { prompts: [null, { name: '' }, { name: 'ok_prompt' }] } };
+        }
+        if (req.method === 'prompts/get') {
+          return { jsonrpc: '2.0', id: req.id!, result: { description: 42, messages: [null, { role: 'user', content: { type: 'text', text: 'hi' } }] } };
+        }
+        return undefined;
+      },
+      async close() {},
+    },
+  });
+
+  await mcp.initialize();
+  assert.deepEqual((await mcp.listTools()).map((t) => t.name), ['ok_tool']);
+  assert.deepEqual((await mcp.listResources()).map((r) => r.uri), ['res://ok']);
+  assert.deepEqual(await mcp.readResource('res://ok'), []);
+  assert.deepEqual((await mcp.listPrompts()).map((p) => p.name), ['ok_prompt']);
+  const prompt = await mcp.getPrompt('ok_prompt');
+  assert.equal(prompt.description, undefined);
+  assert.equal(prompt.messages.length, 1);
+
+  const errA2a = createRemoteA2aAgent({
+    name: 'adr318-inmem-err',
+    streaming: true,
+    inMemoryServer: {
+      async *handleStreamJsonRpc() {
+        yield { jsonrpc: '2.0', id: '1', result: 'not-object' } as never;
+        yield { jsonrpc: '2.0', id: '1', error: { code: -32000 } } as never;
+      },
+      async handleJsonRpc() {
+        return { jsonrpc: '2.0', id: '1', error: { code: -32000 } } as never;
+      },
+      getAgentCard() {
+        return { name: 'mock', url: 'https://a2a.example.test', version: '1.0.0', skills: [] } as never;
+      },
+      createFetchHandler() {
+        return async () => new Response('ok');
+      },
+    } as never,
+  });
+
+  await assert.rejects(
+    () => createRunner({ appName: 'adr318-host', agent: errA2a }).run({ userId: 'u1', message: 'go' }),
+    /Remote A2A error/
+  );
+});
+
+test('ADR-319: OpenAPI toolset bounds deep schema dereferencing and rejects non-finite numbers and malformed required arrays', async () => {
+  const { createOpenApiToolset } = await import('../../../src/valdevra/ai/protocols/openapi.ts');
+
+  let deepSchema: Record<string, unknown> = { type: 'string' };
+  for (let i = 0; i < 45; i++) {
+    deepSchema = { type: 'object', properties: { child: deepSchema } };
+  }
+
+  const toolset = createOpenApiToolset({
+    baseUrl: 'https://api.example.com',
+    allowedHosts: ['api.example.com'],
+    fetchImpl: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    spec: {
+      openapi: '3.1.0',
+      paths: {
+        '/calc': {
+          post: {
+            operationId: 'calc',
+            requestBody: {
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    required: 'not-an-array' as never,
+                    properties: {
+                      value: { type: 'number' },
+                      nested: deepSchema,
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+        '/bad-props': {
+          post: {
+            operationId: 'badProps',
+            requestBody: {
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    properties: ['invalid'] as never,
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  });
+
+  const tools = await toolset.getTools();
+  const calc = tools.find((t) => t.name === 'calc');
+  assert.ok(calc);
+  const stubCtx = {
+    appName: 'adr319',
+    userId: 'u1',
+    sessionId: 's1',
+    invocationId: 'inv1',
+    state: new Map(),
+    signal: new AbortController().signal,
+  } as never;
+
+  await assert.rejects(
+    () => calc.run({ body: { value: Number.POSITIVE_INFINITY } }, stubCtx),
+    /finite number/i
+  );
+  await assert.rejects(
+    () => calc.run({ body: { value: Number.NEGATIVE_INFINITY } }, stubCtx),
+    /finite number/i
+  );
+  const okOut = await calc.run({ body: { value: 3.14 } }, stubCtx);
+  assert.deepEqual(okOut, { status: 200, data: { ok: true } });
+});
+
+test('@valdevra/ai-protocols ADR-324: MCP client initialize ignores array serverInfo and capabilities', async () => {
+  const client = createMcpClient({
+    transport: {
+      async send(req) {
+        if (req.method === 'initialize') {
+          return {
+            jsonrpc: '2.0',
+            id: req.id!,
+            result: {
+              protocolVersion: '2025-03-26',
+              serverInfo: [],
+              capabilities: [],
+            },
+          };
+        }
+        return { jsonrpc: '2.0', id: req.id!, result: {} };
+      },
+      async close() {},
+    },
+  });
+  await client.initialize();
+  assert.equal(client.serverInfo, undefined);
+  assert.equal(client.capabilities, undefined);
+});
+
+test('@valdevra/ai-protocols ADR-325: A2A validates file parts, status objects, and approvalRequest shapes', async () => {
+  const { a2aMessageToAiMessage } = await import('../../../src/valdevra/ai/protocols/a2a.ts');
+  const converted = a2aMessageToAiMessage({
+    role: 'user',
+    messageId: 'm-1',
+    parts: [
+      { kind: 'file', file: [] as never },
+      { kind: 'file', file: { bytes: 123 as never, uri: 456 as never } },
+      { kind: 'file', file: { bytes: 'QUJD', mimeType: 99 as never, name: 42 as never } },
+    ],
+  });
+  assert.deepEqual(converted.parts, [
+    { type: 'inlineData', mimeType: 'application/octet-stream', dataBase64: 'QUJD', name: undefined },
+  ]);
+
+  const badStatusAgent = createRemoteA2aAgent({
+    name: 'a2a-bad-status',
+    url: 'https://remote.example/a2a',
+    fetchImpl: async () =>
+      new Response(JSON.stringify({ jsonrpc: '2.0', id: '1', result: { id: 't1', status: [] } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+  });
+  const badRunner = createRunner({ agent: badStatusAgent });
+  await assert.rejects(
+    () => badRunner.run({ userId: 'u1', message: 'hi' }),
+    /Invalid A2A task response payload/i
+  );
+
+  const badApprovalAgent = createRemoteA2aAgent({
+    name: 'a2a-bad-approval',
+    url: 'https://remote.example/a2a',
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: '1',
+          result: {
+            id: 'task-fallback',
+            status: { state: 'input-required', message: { role: 'agent', messageId: 'm2', parts: [{ kind: 'text', text: 'Need ok' }] } },
+            metadata: { approvalRequest: { requestId: 42, toolName: 'bad', callId: 'c1', args: ['x'] } },
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      ),
+  });
+  const events: unknown[] = [];
+  const approvalRunner = createRunner({ agent: badApprovalAgent });
+  const runRes = await approvalRunner.run({ userId: 'u1', message: 'hi' });
+  events.push(...runRes.events);
+  const approvalEv = runRes.events.find((e) => e.kind === 'approval_required');
+  assert.ok(approvalEv);
+  assert.equal(approvalEv.actions?.approvalRequest?.requestId, 'task-fallback');
+  assert.equal(approvalEv.actions?.approvalRequest?.toolName, 'a2a-bad-approval');
+  assert.deepEqual(approvalEv.actions?.approvalRequest?.args, {});
+  assert.equal(approvalEv.actions?.approvalRequest?.reason, 'Need ok');
+});
+
+test('@valdevra/ai-protocols ADR-326: MCP, A2A, and OpenAPI reject array arguments, array JSON-RPC bodies, and non-string $ref', async () => {
+  let seenToolArgs: unknown;
+  let seenPromptArgs: unknown;
+  const mcpServer = createMcpServer({
+    name: 'adr-326-mcp',
+    tools: [
+      defineTool({
+        name: 'echo_args',
+        description: 'Echo received args',
+        parameters: v.object({}),
+        execute: async (input) => {
+          seenToolArgs = input;
+          return { ok: true };
+        },
+      }),
+    ],
+    prompts: [
+      {
+        definition: {
+          name: 'greet',
+          description: 'Prompt greeting',
+        },
+        get: async (args) => {
+          seenPromptArgs = args;
+          return { messages: [] };
+        },
+      },
+    ],
+  });
+  await mcpServer.handleJsonRpc({
+    jsonrpc: '2.0',
+    id: 't1',
+    method: 'tools/call',
+    params: { name: 'echo_args', arguments: ['not', 'an', 'object'] },
+  });
+  assert.deepEqual(seenToolArgs, {});
+  await mcpServer.handleJsonRpc({
+    jsonrpc: '2.0',
+    id: 'p1',
+    method: 'prompts/get',
+    params: { name: 'greet', arguments: ['not', 'an', 'object'] },
+  });
+  assert.deepEqual(seenPromptArgs, {});
+
+  const a2a = createA2aServer({
+    runner: createRunner({
+      agent: createLlmAgent({
+        name: 'adr-326-a2a-agent',
+        model: createMockModel({ responses: ['ok'] }),
+      }),
+    }),
+  });
+  const a2aHandler = a2a.createFetchHandler({ rpcPath: '/a2a' });
+  const arrRes = await a2aHandler(
+    new Request('https://example.test/a2a', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify([{ method: 'message/stream' }]),
+    })
+  );
+  const arrJson = (await arrRes.json()) as { error?: { code?: number } };
+  assert.equal(arrJson.error?.code, -32600);
+
+  const toolset = createOpenApiToolset({
+    baseUrl: 'https://api.example.test',
+    allowedHosts: ['api.example.test'],
+    spec: {
+      openapi: '3.1.0',
+      info: { title: 'Test', version: '1.0.0' },
+      paths: {
+        '/items': {
+          post: {
+            operationId: 'createItem',
+            parameters: [null, [], { $ref: 123 }],
+            requestBody: { content: { 'application/json': [] } },
+            responses: { '200': { description: 'ok' } },
+          },
+        },
+      },
+    } as never,
+  });
+  const tools = await toolset.getTools();
+  assert.equal(tools.length, 1);
+});
+
+test('@valdevra/ai-protocols ADR-353: MCP and A2A boundary guards block string permission escalation and malformed inputs', async () => {
+  const {
+    createMcpServer,
+    createMcpClient,
+    createInMemoryMcpTransport,
+    createStreamableHttpMcpTransport,
+    createMcpToolset,
+    a2aMessageToAiMessage,
+    aiMessageToA2aMessage,
+    createA2aServer,
+    fetchA2aAgentCard,
+    createRemoteA2aAgent,
+    extractProtocolPermissions,
+  } = await import('../../../src/valdevra/ai/protocols/index.ts');
+
+  // 1. Shared extractProtocolPermissions blocks strings like '*' and non-collections
+  assert.deepEqual(extractProtocolPermissions('*'), []);
+  assert.deepEqual(extractProtocolPermissions(123), []);
+  assert.deepEqual(extractProtocolPermissions(['read', '', 42, 'write']), ['read', 'write']);
+  assert.deepEqual(extractProtocolPermissions(new Set(['admin', ''])), ['admin']);
+
+  // 2. MCP server rejects malformed config and blocks string grantedPermissions escalation
+  assert.throws(() => createMcpServer(null as never), /name must be non-empty/);
+  assert.throws(() => createMcpServer({ name: 'bad', tools: 'not-array' as never }), /tools must be an array/);
+  assert.throws(() => createMcpServer({ name: 'bad', resources: 'not-array' as never }), /resources must be an array/);
+  assert.throws(() => createMcpServer({ name: 'bad', prompts: 'not-array' as never }), /prompts must be an array/);
+  assert.throws(
+    () => createMcpServer({ name: 'bad', resources: [{ definition: null, read: () => ({ uri: 'x' }) }] as never }),
+    /definition\.uri/
+  );
+  assert.throws(
+    () => createMcpServer({ name: 'bad', prompts: [{ definition: { name: '' }, get: () => ({ messages: [] }) }] as never }),
+    /definition\.name/
+  );
+
+  let seenPromptArgs: Record<string, string> | undefined;
+  let seenPerms: string[] = [];
+  const mcpServer = createMcpServer({
+    name: 'adr-353-mcp',
+    defaultGrantedPermissions: '*' as never,
+    tools: [
+      null as never,
+      defineTool({
+        name: 'perm_check',
+        description: 'Check granted permissions',
+        parameters: v.object({}),
+        execute: async (_input, toolCtx) => {
+          seenPerms = [...toolCtx.grantedPermissions];
+          return { count: seenPerms.length };
+        },
+      }),
+    ],
+    prompts: [
+      {
+        definition: { name: 'safe_prompt' },
+        get: async (args) => {
+          seenPromptArgs = args;
+          return { messages: [] };
+        },
+      },
+    ],
+  });
+
+  const toolCallRes = await mcpServer.handleJsonRpc(
+    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'perm_check', arguments: {} } },
+    { grantedPermissions: '*' as never }
+  );
+  assert.equal((toolCallRes?.result as { isError?: boolean })?.isError, false);
+  assert.deepEqual(seenPerms, []);
+
+  // Direct call with non-stringifiable object/symbol in prompt arguments must not throw
+  const promptRes = await mcpServer.handleJsonRpc({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'prompts/get',
+    params: { name: 'safe_prompt', arguments: { ok: 'yes', num: 7, nil: null, obj: { a: 1 } } },
+  });
+  assert.equal(promptRes?.error, undefined);
+  assert.deepEqual(seenPromptArgs, { ok: 'yes', num: '7', nil: '' });
+
+  // MCP fetch handler tolerates null options
+  const mcpHandler = mcpServer.createFetchHandler(null as never);
+  const notFoundRes = await mcpHandler(new Request('https://example.test/other', { method: 'POST' }));
+  assert.equal(notFoundRes.status, 404);
+
+  // MCP transport/client/toolset validation
+  assert.throws(() => createInMemoryMcpTransport(null as never), /valid McpServer/);
+  assert.throws(() => createStreamableHttpMcpTransport(null as never), /plain object/);
+  assert.throws(
+    () => createStreamableHttpMcpTransport({ url: 'https://api.example.test/mcp', getHeaders: 'bad' as never }),
+    /getHeaders must be a function/
+  );
+  assert.throws(() => createMcpClient(null as never), /valid transport/);
+  assert.throws(() => createMcpToolset(null as never), /plain object/);
+
+  const memClient = createMcpClient({ transport: createInMemoryMcpTransport(mcpServer) });
+  await assert.rejects(() => memClient.callTool('' as never), /non-empty tool name/);
+  await assert.rejects(() => memClient.readResource('' as never), /non-empty uri/);
+  await assert.rejects(() => memClient.getPrompt('' as never), /non-empty prompt name/);
+  const safeToolset = memClient.toToolset(null as never);
+  assert.ok(safeToolset.id.startsWith('mcp:'));
+
+  // 3. A2A converters, server, card discovery & remote agent guards
+  assert.deepEqual(a2aMessageToAiMessage(null as never), {
+    role: 'user',
+    parts: [{ type: 'text', text: '' }],
+    metadata: undefined,
+  });
+  const dataConverted = a2aMessageToAiMessage({ role: 'agent', parts: [{ kind: 'data', data: undefined as never }] });
+  assert.equal((dataConverted.parts[0] as { text?: string }).text, 'null');
+  const aiConverted = aiMessageToA2aMessage(null as never, null as never);
+  assert.equal(aiConverted.role, 'agent');
+  assert.deepEqual(aiConverted.parts, [{ kind: 'text', text: '' }]);
+
+  assert.throws(() => createA2aServer(null as never), /plain object/);
+  let a2aSeenPerms: string[] = [];
+  const a2aServer = createA2aServer({
+    agent: createLlmAgent({
+      name: 'adr-353-a2a',
+      model: createMockModel({ responses: ['ok'] }),
+      plugins: [
+        {
+          id: 'perm-spy',
+          name: 'perm-spy',
+          beforeAgent: async (ctx) => {
+            a2aSeenPerms = [...ctx.invocation.grantedPermissions];
+          },
+        },
+      ],
+    }),
+  });
+  const a2aArrayMsg = await a2aServer.handleJsonRpc({
+    jsonrpc: '2.0',
+    id: 'arr1',
+    method: 'message/send',
+    params: { message: [] },
+  });
+  assert.equal(a2aArrayMsg.error?.code, -32602);
+  await a2aServer.handleJsonRpc(
+    {
+      jsonrpc: '2.0',
+      id: 'perm1',
+      method: 'message/send',
+      params: { message: { role: 'user', parts: [{ kind: 'text', text: 'hi' }] } },
+    },
+    { grantedPermissions: '*' as never }
+  );
+  assert.deepEqual(a2aSeenPerms, []);
+
+  const a2aHttp = a2aServer.createFetchHandler(null as never);
+  const a2aCardRes = await a2aHttp(new Request('https://example.test/.well-known/agent.json'));
+  assert.equal(a2aCardRes.status, 200);
+
+  await assert.rejects(
+    () => fetchA2aAgentCard('https://127.0.0.1/agent.json', null as never),
+    /Blocked private/
+  );
+  assert.throws(() => createRemoteA2aAgent(null as never), /valid config object/);
+  assert.throws(
+    () => createRemoteA2aAgent({ name: 'bad', url: 'https://api.example.test/a2a', getHeaders: 123 as never }),
+    /getHeaders must be a function/
+  );
+});
+
+test('@valdevra/ai-protocols ADR-354: OpenAPI toolset blocks non-array filter/method confusion and malformed specs/params', async () => {
+  assert.throws(() => createOpenApiToolset(null as never), /plain object/);
+  assert.throws(
+    () =>
+      createOpenApiToolset({
+        baseUrl: 'https://api.example.test',
+        spec: { paths: [] } as never,
+      }),
+    /valid paths object/
+  );
+  assert.throws(
+    () =>
+      createOpenApiToolset({
+        baseUrl: 'https://api.example.test',
+        includeOperations: 'getUser' as never,
+        spec: { paths: {} },
+      }),
+    /includeOperations must be an array/
+  );
+  assert.throws(
+    () =>
+      createOpenApiToolset({
+        baseUrl: 'https://api.example.test',
+        methods: 'GET' as never,
+        spec: { paths: {} },
+      }),
+    /methods must be an array/
+  );
+  assert.throws(
+    () =>
+      createOpenApiToolset({
+        baseUrl: 'https://api.example.test',
+        getAuthHeaders: 'not-a-fn' as never,
+        spec: { paths: {} },
+      }),
+    /getAuthHeaders must be a function/
+  );
+
+  const toolset = createOpenApiToolset({
+    baseUrl: 'https://api.example.test',
+    allowedHosts: ['api.example.test'],
+    headers: ['bad'] as never,
+    getAuthHeaders: async () => ['bad'] as never,
+    fetchImpl: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    spec: {
+      info: { title: 'SafeAPI' },
+      servers: 'bad' as never,
+      paths: {
+        '/users/{id}': {
+          get: {
+            operationId: 'getUser',
+            tags: ['users', 42 as never],
+            parameters: [{ name: 'id', in: 'path', schema: { type: 'string' } }],
+          },
+        },
+        '/skip': [] as never,
+      },
+    } as never,
+  });
+
+  const tools = await toolset.getTools();
+  assert.equal(tools.length, 1);
+  assert.deepEqual(toolset.listOperations()[0].tags, ['users']);
+  await assert.rejects(
+    () =>
+      tools[0].run(
+        { id: { nested: true } },
+        { invocationId: 'i1', callId: 'c1', agentName: 'a', signal: new AbortController().signal, grantedPermissions: new Set() } as never
+      ),
+    /must be a string|must be a primitive/
+  );
+});
+
+
+

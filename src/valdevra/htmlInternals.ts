@@ -58,9 +58,22 @@ export const HTML_COMMENT_RE = /<!--(?:(-?>)|[\s\S]*?(?:(--!?>)|$))/y;
 
 // eslint-disable-next-line no-control-regex
 export const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+// eslint-disable-next-line no-control-regex
+export const CONTROL_CHAR_GLOBAL_RE = /[\u0000-\u001f\u007f]/g;
 export const HTTP_HIER_RE = /^https?:\/\//i;
 export const BAD_HTTP_RE = /^https?:(?!\/\/)/i;
+export const HTTP_HEADER_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+export const CSS_PROP_NAME_RE = /^(?:--[\w-]+|[a-zA-Z][\w-]*)$/;
+// eslint-disable-next-line no-control-regex
+export const UNSAFE_CSS_RE = /[\u0000-\u001f\u007f{}]|<\/?style|expression\s*\(|(?:^|[\s;])(?:behavior|-moz-binding)\s*:|javascript:|vbscript:/i;
 export const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+export const SRI_TOKEN_RE = /^(?:sha256|sha384|sha512)-[A-Za-z0-9+/]+={0,2}(?:\s+(?:sha256|sha384|sha512)-[A-Za-z0-9+/]+={0,2})*$/;
+
+export function isSafeIntegrity(integrity: string): boolean {
+  if (CONTROL_CHAR_RE.test(integrity)) return false;
+  const trimmed = integrity.trim();
+  return trimmed.length > 0 && trimmed.length <= 512 && SRI_TOKEN_RE.test(trimmed);
+}
 
 export function hasHttpUserinfo(raw: string): boolean {
   if (!HTTP_HIER_RE.test(raw)) return false;

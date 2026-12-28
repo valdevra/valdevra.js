@@ -1,15 +1,47 @@
 import { UNSAFE_KEYS as UNSAFE_IDENTIFIER_NAMES } from './htmlInternals.ts';
-import { MAX_SAFE_TIMER_MS as MAX_SAFE_DB_TIMER_MS } from './runtimeInternals.ts';
+import { isPlainObject as isPlainRecord, MAX_SAFE_TIMER_MS as MAX_SAFE_DB_TIMER_MS, own, setOwn } from './runtimeInternals.ts';
 import type { Schema } from './validator.ts';
 import type { DatabaseDriverAdapter, DatabaseQueryResult } from './adapters.ts';
 
 const SAFE_SQL_IDENTIFIER = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+const ALLOWED_AGGREGATE_OPS = new Set<string>(['count', 'sum', 'avg', 'min', 'max']);
+
+function assertPlainRecord(value: unknown, label: string, repoErr = false): Record<string, unknown> {
+  if (!isPlainRecord(value)) {
+    const msg = `${label} must be a plain object`;
+    throw repoErr ? new ValdevraRepositoryError('INVALID_QUERY', msg) : new Error(msg);
+  }
+  return value;
+}
+
+function assertAggregateOp(fn: unknown, repoErr = false): AggregateOp {
+  if (typeof fn !== 'string' || !ALLOWED_AGGREGATE_OPS.has(fn)) {
+    const msg = `Invalid aggregate operation: "${String(fn)}"`;
+    throw repoErr ? new ValdevraRepositoryError('INVALID_QUERY', msg) : new Error(msg);
+  }
+  return fn as AggregateOp;
+}
 
 function assertSafeIdentifier(identifier: string, label: string): string {
-  if (UNSAFE_IDENTIFIER_NAMES.has(identifier) || !SAFE_SQL_IDENTIFIER.test(identifier)) {
-    throw new Error(`Invalid SQL ${label} identifier: "${identifier}"`);
+  if (typeof identifier !== 'string' || UNSAFE_IDENTIFIER_NAMES.has(identifier) || !SAFE_SQL_IDENTIFIER.test(identifier)) {
+    throw new Error(`Invalid SQL ${label} identifier: "${String(identifier)}"`);
   }
   return identifier;
+}
+
+function safeSqlBound(
+  value: number,
+  label: string,
+  min = 0,
+  max = Number.MAX_SAFE_INTEGER,
+  repoErr = false
+): number {
+  const n = Math.floor(value);
+  if (!Number.isSafeInteger(n) || n > max) {
+    const msg = `${label} must be a finite safe integer`;
+    throw repoErr ? new ValdevraRepositoryError('INVALID_QUERY', msg) : new Error(msg);
+  }
+  return Math.max(min, n);
 }
 
 function normalizeRepoInt(
@@ -128,7 +160,7 @@ function compileWhereClause<TRecord extends Record<string, unknown>>(
   params: unknown[]
 ): string[] {
   const clauses: string[] = [];
-  if (!where) return clauses;
+  if (!where || typeof where !== 'object' || Array.isArray(where)) return clauses;
 
   for (const [rawField, rawCondition] of Object.entries(where)) {
     if (rawCondition === undefined) continue;
@@ -180,18 +212,30 @@ function compileWhereClause<TRecord extends Record<string, unknown>>(
       clauses.push(`${field} <= ${placeholderFor(dialect, params.length)}`);
     }
     if (rawCondition.contains !== undefined) {
+      if (typeof rawCondition.contains !== 'string') {
+        throw new Error(`WHERE "contains" filter for "${field}" must be a string`);
+      }
       params.push(`%${escapeLikePattern(rawCondition.contains)}%`);
       clauses.push(`${field} LIKE ${placeholderFor(dialect, params.length)} ESCAPE '\\'`);
     }
     if (rawCondition.startsWith !== undefined) {
+      if (typeof rawCondition.startsWith !== 'string') {
+        throw new Error(`WHERE "startsWith" filter for "${field}" must be a string`);
+      }
       params.push(`${escapeLikePattern(rawCondition.startsWith)}%`);
       clauses.push(`${field} LIKE ${placeholderFor(dialect, params.length)} ESCAPE '\\'`);
     }
     if (rawCondition.endsWith !== undefined) {
+      if (typeof rawCondition.endsWith !== 'string') {
+        throw new Error(`WHERE "endsWith" filter for "${field}" must be a string`);
+      }
       params.push(`%${escapeLikePattern(rawCondition.endsWith)}`);
       clauses.push(`${field} LIKE ${placeholderFor(dialect, params.length)} ESCAPE '\\'`);
     }
     if (rawCondition.in !== undefined) {
+      if (!Array.isArray(rawCondition.in)) {
+        throw new Error(`WHERE "in" filter for "${field}" must be an array`);
+      }
       if (rawCondition.in.length === 0) {
         clauses.push('1 = 0');
       } else {
@@ -203,6 +247,9 @@ function compileWhereClause<TRecord extends Record<string, unknown>>(
       }
     }
     if (rawCondition.notIn !== undefined) {
+      if (!Array.isArray(rawCondition.notIn)) {
+        throw new Error(`WHERE "notIn" filter for "${field}" must be an array`);
+      }
       if (rawCondition.notIn.length === 0) {
         clauses.push('1 = 1');
       } else {
@@ -227,10 +274,11 @@ export function compileSqlQuery<TRecord extends Record<string, unknown>>(options
   offset?: number;
   dialect?: SqlDialect;
 }): CompiledSqlResult {
+  assertPlainRecord(options, 'SQL query options');
   const dialect = options.dialect ?? 'postgres';
   const tableName = assertSafeIdentifier(options.table, 'table');
   const selectCols =
-    options.select && options.select.length > 0
+    Array.isArray(options.select) && options.select.length > 0
       ? options.select.map((col) => assertSafeIdentifier(col, 'column')).join(', ')
       : '*';
 
@@ -247,17 +295,11 @@ export function compileSqlQuery<TRecord extends Record<string, unknown>>(options
     sql += ` ORDER BY ${orderCol} ${dir}`;
   }
   if (options.limit !== undefined) {
-    if (!Number.isFinite(options.limit)) {
-      throw new Error('Query limit must be a finite number');
-    }
-    params.push(Math.max(0, Math.floor(options.limit)));
+    params.push(safeSqlBound(options.limit, 'Query limit'));
     sql += ` LIMIT ${placeholderFor(dialect, params.length)}`;
   }
   if (options.offset !== undefined) {
-    if (!Number.isFinite(options.offset)) {
-      throw new Error('Query offset must be a finite number');
-    }
-    params.push(Math.max(0, Math.floor(options.offset)));
+    params.push(safeSqlBound(options.offset, 'Query offset'));
     sql += ` OFFSET ${placeholderFor(dialect, params.length)}`;
   }
 
@@ -267,13 +309,15 @@ export function compileSqlQuery<TRecord extends Record<string, unknown>>(options
 export function compileAggregateSql<TRecord extends Record<string, unknown>>(
   options: AggregateQueryOptions<TRecord>
 ): CompiledSqlResult {
+  assertPlainRecord(options, 'Aggregate query options');
   const dialect = options.dialect ?? 'postgres';
   const tableName = assertSafeIdentifier(options.table, 'table');
-  const opSql = options.fn.toUpperCase();
+  const fn = assertAggregateOp(options.fn);
+  const opSql = fn.toUpperCase();
   const alias = assertSafeIdentifier(options.alias ?? 'value', 'alias');
 
   let aggExpr = 'COUNT(*)';
-  if (options.fn !== 'count') {
+  if (fn !== 'count') {
     if (!options.field) {
       throw new Error(`Aggregate "${opSql}" requires a target field`);
     }
@@ -282,7 +326,9 @@ export function compileAggregateSql<TRecord extends Record<string, unknown>>(
     aggExpr = `COUNT(${assertSafeIdentifier(options.field, 'aggregate column')})`;
   }
 
-  const groupCols = (options.groupBy ?? []).map((col) => assertSafeIdentifier(col, 'groupBy column'));
+  const groupCols = (Array.isArray(options.groupBy) ? options.groupBy : []).map((col) =>
+    assertSafeIdentifier(col, 'groupBy column')
+  );
   const selectParts = [...groupCols, `${aggExpr} AS ${alias}`];
 
   const params: unknown[] = [];
@@ -301,10 +347,7 @@ export function compileAggregateSql<TRecord extends Record<string, unknown>>(
     sql += ` ORDER BY ${orderCol} ${dir}`;
   }
   if (options.limit !== undefined) {
-    if (!Number.isFinite(options.limit)) {
-      throw new Error('Aggregate query limit must be a finite number');
-    }
-    params.push(Math.max(0, Math.floor(options.limit)));
+    params.push(safeSqlBound(options.limit, 'Aggregate query limit'));
     sql += ` LIMIT ${placeholderFor(dialect, params.length)}`;
   }
 
@@ -317,6 +360,7 @@ export function compileInsertSql(
   dialect: SqlDialect = 'postgres'
 ): CompiledSqlResult {
   const tableName = assertSafeIdentifier(table, 'table');
+  assertPlainRecord(record, `INSERT record for "${tableName}"`);
   const keys = Object.keys(record).map((k) => assertSafeIdentifier(k, 'column'));
   if (keys.length === 0) {
     throw new Error(`Cannot compile INSERT for "${tableName}" with empty record`);
@@ -335,17 +379,19 @@ export function compileInsertManySql(
   dialect: SqlDialect = 'postgres'
 ): CompiledSqlResult {
   const tableName = assertSafeIdentifier(table, 'table');
-  if (records.length === 0) {
+  if (!Array.isArray(records) || records.length === 0) {
     throw new Error(`Cannot compile batch INSERT for "${tableName}" with empty records array`);
   }
+  assertPlainRecord(records[0], `Batch INSERT record for "${tableName}"`);
   const keys = Object.keys(records[0]).map((k) => assertSafeIdentifier(k, 'column'));
   if (keys.length === 0) {
     throw new Error(`Cannot compile batch INSERT for "${tableName}" with empty record fields`);
   }
   const params: unknown[] = [];
-  const tupleStrings = records.map((rec) => {
+  const tupleStrings = records.map((rec, idx) => {
+    assertPlainRecord(rec, `Batch INSERT record[${idx}] for "${tableName}"`);
     const rowPlaceholders = keys.map((col) => {
-      params.push(Object.prototype.hasOwnProperty.call(rec, col) ? rec[col] : undefined);
+      params.push(own.call(rec, col) ? rec[col] : undefined);
       return placeholderFor(dialect, params.length);
     });
     return `(${rowPlaceholders.join(', ')})`;
@@ -363,6 +409,7 @@ export function compileUpsertSql(
   dialect: SqlDialect = 'postgres'
 ): CompiledSqlResult {
   const tableName = assertSafeIdentifier(table, 'table');
+  assertPlainRecord(record, `UPSERT record for "${tableName}"`);
   const conflictCols = (Array.isArray(conflictTarget) ? conflictTarget : [conflictTarget]).map((c) =>
     assertSafeIdentifier(c, 'conflict column')
   );
@@ -400,6 +447,7 @@ export function compileUpdateSql(
 ): CompiledSqlResult {
   const tableName = assertSafeIdentifier(table, 'table');
   const pkCol = assertSafeIdentifier(primaryKey, 'primaryKey');
+  assertPlainRecord(patch, `UPDATE patch for "${tableName}"`);
   const keys = Object.keys(patch)
     .filter((k) => k !== primaryKey && patch[k] !== undefined)
     .map((k) => assertSafeIdentifier(k, 'column'));
@@ -426,6 +474,7 @@ export function compileUpdateWhereSql<TRecord extends Record<string, unknown>>(
   dialect: SqlDialect = 'postgres'
 ): CompiledSqlResult {
   const tableName = assertSafeIdentifier(table, 'table');
+  assertPlainRecord(patch, `UPDATE patch for "${tableName}"`);
   const keys = Object.keys(patch)
     .filter((k) => k !== primaryKey && patch[k] !== undefined)
     .map((k) => assertSafeIdentifier(k, 'column'));
@@ -485,8 +534,12 @@ export interface TableDefinition<TRecord extends Record<string, unknown>> {
 export function defineTable<TRecord extends Record<string, unknown>>(
   def: TableDefinition<TRecord>
 ): TableDefinition<TRecord> {
+  assertPlainRecord(def, 'Table definition');
   assertSafeIdentifier(def.name, 'table');
   assertSafeIdentifier(def.primaryKey, 'primaryKey');
+  if (def.uniqueFields !== undefined && !Array.isArray(def.uniqueFields)) {
+    throw new Error('Table definition uniqueFields must be an array');
+  }
   for (const uf of def.uniqueFields ?? []) {
     assertSafeIdentifier(uf, 'uniqueField');
   }
@@ -534,10 +587,10 @@ function matchesWhere<TRecord extends Record<string, unknown>>(
   row: TRecord,
   where?: WhereFilter<TRecord>
 ): boolean {
-  if (!where) return true;
+  if (!where || typeof where !== 'object' || Array.isArray(where)) return true;
   for (const [key, rawCond] of Object.entries(where)) {
     if (rawCond === undefined) continue;
-    const actual = Object.prototype.hasOwnProperty.call(row, key) ? row[key] : undefined;
+    const actual = own.call(row, key) ? row[key] : undefined;
 
     if (!isOperatorObject(rawCond)) {
       if (rawCond === null) {
@@ -558,29 +611,32 @@ function matchesWhere<TRecord extends Record<string, unknown>>(
     if (rawCond.gte !== undefined && !matchesRangeOp(actual, rawCond.gte, 'gte')) return false;
     if (rawCond.lt !== undefined && !matchesRangeOp(actual, rawCond.lt, 'lt')) return false;
     if (rawCond.lte !== undefined && !matchesRangeOp(actual, rawCond.lte, 'lte')) return false;
-    if (rawCond.in !== undefined && !rawCond.in.includes(actual)) return false;
-    if (rawCond.notIn !== undefined && rawCond.notIn.includes(actual)) return false;
+    if (rawCond.in !== undefined && (!Array.isArray(rawCond.in) || !rawCond.in.includes(actual))) return false;
+    if (rawCond.notIn !== undefined && (!Array.isArray(rawCond.notIn) || rawCond.notIn.includes(actual))) return false;
     if (
       rawCond.contains !== undefined &&
-      !String(actual ?? '')
-        .toLowerCase()
-        .includes(rawCond.contains.toLowerCase())
+      (typeof rawCond.contains !== 'string' ||
+        !String(actual ?? '')
+          .toLowerCase()
+          .includes(rawCond.contains.toLowerCase()))
     ) {
       return false;
     }
     if (
       rawCond.startsWith !== undefined &&
-      !String(actual ?? '')
-        .toLowerCase()
-        .startsWith(rawCond.startsWith.toLowerCase())
+      (typeof rawCond.startsWith !== 'string' ||
+        !String(actual ?? '')
+          .toLowerCase()
+          .startsWith(rawCond.startsWith.toLowerCase()))
     ) {
       return false;
     }
     if (
       rawCond.endsWith !== undefined &&
-      !String(actual ?? '')
-        .toLowerCase()
-        .endsWith(rawCond.endsWith.toLowerCase())
+      (typeof rawCond.endsWith !== 'string' ||
+        !String(actual ?? '')
+          .toLowerCase()
+          .endsWith(rawCond.endsWith.toLowerCase()))
     ) {
       return false;
     }
@@ -633,7 +689,7 @@ function mergeCursorWhere<TRecord extends Record<string, unknown>>(
   if (cursor === undefined || cursor === null) return baseWhere;
   const op = direction === 'desc' ? 'lt' : 'gt';
   const existing =
-    baseWhere && Object.prototype.hasOwnProperty.call(baseWhere, cursorField)
+    baseWhere && own.call(baseWhere, cursorField)
       ? baseWhere[cursorField]
       : undefined;
   if (existing === undefined) {
@@ -657,7 +713,8 @@ export function createRepository<TRecord extends Record<string, unknown>>(
   tableDef: TableDefinition<TRecord>,
   options: { dialect?: SqlDialect; initialRows?: TRecord[] } = {}
 ) {
-  const dialect = options.dialect ?? 'postgres';
+  const safeOptions = isPlainRecord(options) ? options : {};
+  const dialect = (safeOptions.dialect as SqlDialect | undefined) ?? 'postgres';
   let rows = new Map<string, TRecord>();
 
   function validateRecord(input: unknown): TRecord {
@@ -706,6 +763,9 @@ export function createRepository<TRecord extends Record<string, unknown>>(
   }
 
   function insertMany(inputs: unknown[]): TRecord[] {
+    if (!Array.isArray(inputs)) {
+      throw new ValdevraRepositoryError('VALIDATION_ERROR', `insertMany for "${tableDef.name}" requires an array`);
+    }
     if (inputs.length === 0) return [];
     const staged = new Map<string, TRecord>();
     for (const [k, v] of rows.entries()) {
@@ -733,8 +793,8 @@ export function createRepository<TRecord extends Record<string, unknown>>(
     return { ...stored };
   }
 
-  if (options.initialRows) {
-    for (const initial of options.initialRows) {
+  if (Array.isArray(safeOptions.initialRows)) {
+    for (const initial of safeOptions.initialRows) {
       insert(initial);
     }
   }
@@ -749,21 +809,14 @@ export function createRepository<TRecord extends Record<string, unknown>>(
     patch: Partial<TRecord>
   ): Record<string, unknown> {
     const merged: Record<string, unknown> = { ...existing };
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      return merged;
+    }
     for (const [k, v] of Object.entries(patch as Record<string, unknown>)) {
       if (UNSAFE_IDENTIFIER_NAMES.has(k) || k === tableDef.primaryKey) continue;
-      Object.defineProperty(merged, k, {
-        value: v,
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
+      setOwn(merged, k, v);
     }
-    Object.defineProperty(merged, tableDef.primaryKey, {
-      value: existing[tableDef.primaryKey],
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
+    setOwn(merged, tableDef.primaryKey, existing[tableDef.primaryKey]);
     return merged;
   }
 
@@ -854,10 +907,12 @@ export function createRepository<TRecord extends Record<string, unknown>>(
     where: WhereFilter<TRecord> | undefined,
     includeDeleted: boolean
   ): WhereFilter<TRecord> | undefined {
-    if (!tableDef.softDeleteField || includeDeleted) return where;
+    const safeWhere =
+      where && typeof where === 'object' && !Array.isArray(where) ? where : undefined;
+    if (!tableDef.softDeleteField || includeDeleted) return safeWhere;
     const softKey = tableDef.softDeleteField;
-    if (where && Object.prototype.hasOwnProperty.call(where, softKey)) return where;
-    return { ...(where ?? {}), [softKey]: { isNull: true } } as WhereFilter<TRecord>;
+    if (safeWhere && own.call(safeWhere, softKey)) return safeWhere;
+    return { ...(safeWhere ?? {}), [softKey]: { isNull: true } } as WhereFilter<TRecord>;
   }
 
   function query(initialState?: {
@@ -870,7 +925,12 @@ export function createRepository<TRecord extends Record<string, unknown>>(
   }) {
     const state = {
       select: initialState?.select,
-      where: initialState?.where ? { ...initialState.where } : undefined,
+      where:
+        initialState?.where &&
+        typeof initialState.where === 'object' &&
+        !Array.isArray(initialState.where)
+          ? { ...initialState.where }
+          : undefined,
       orderBy: initialState?.orderBy,
       limit: initialState?.limit,
       offset: initialState?.offset,
@@ -881,9 +941,15 @@ export function createRepository<TRecord extends Record<string, unknown>>(
 
     return {
       select(fields: Array<keyof TRecord & string>) {
+        if (!Array.isArray(fields)) {
+          throw new ValdevraRepositoryError('INVALID_QUERY', 'query().select() requires an array of fields');
+        }
         return query({ ...state, select: [...fields] });
       },
       where(filter: WhereFilter<TRecord>) {
+        if (!filter || typeof filter !== 'object' || Array.isArray(filter)) {
+          return query({ ...state });
+        }
         return query({
           ...state,
           where: { ...(state.where ?? {}), ...filter },
@@ -896,16 +962,10 @@ export function createRepository<TRecord extends Record<string, unknown>>(
         return query({ ...state, orderBy: { field, direction } });
       },
       limit(countLimit: number) {
-        if (!Number.isFinite(countLimit)) {
-          throw new ValdevraRepositoryError('INVALID_QUERY', 'Query limit must be a finite number');
-        }
-        return query({ ...state, limit: Math.max(0, Math.floor(countLimit)) });
+        return query({ ...state, limit: safeSqlBound(countLimit, 'Query limit', 0, Number.MAX_SAFE_INTEGER, true) });
       },
       offset(countOffset: number) {
-        if (!Number.isFinite(countOffset)) {
-          throw new ValdevraRepositoryError('INVALID_QUERY', 'Query offset must be a finite number');
-        }
-        return query({ ...state, offset: Math.max(0, Math.floor(countOffset)) });
+        return query({ ...state, offset: safeSqlBound(countOffset, 'Query offset', 0, Number.MAX_SAFE_INTEGER, true) });
       },
       toSql(targetDialect: SqlDialect = dialect): CompiledSqlResult {
         return compileSqlQuery({
@@ -964,12 +1024,7 @@ export function createRepository<TRecord extends Record<string, unknown>>(
           if (!state.select || state.select.length === 0) return { ...r };
           const picked: Record<string, unknown> = {};
           for (const col of state.select) {
-            Object.defineProperty(picked, col, {
-              value: r[col],
-              enumerable: true,
-              writable: true,
-              configurable: true,
-            });
+            setOwn(picked, col, r[col]);
           }
           return picked as TRecord;
         };
@@ -1012,11 +1067,15 @@ export function createRepository<TRecord extends Record<string, unknown>>(
         groupBy?: Array<keyof TRecord & string>;
         alias?: string;
       }): Array<Record<string, unknown>> {
+        assertPlainRecord(aggOpts, 'Aggregate options', true);
+        const fn = assertAggregateOp(aggOpts.fn, true);
         const alias = assertSafeIdentifier(aggOpts.alias ?? 'value', 'alias');
         if (aggOpts.field !== undefined) {
           assertSafeIdentifier(aggOpts.field, 'aggregate column');
         }
-        const groupCols = (aggOpts.groupBy ?? []).map((col) => assertSafeIdentifier(col, 'groupBy column'));
+        const groupCols = (Array.isArray(aggOpts.groupBy) ? aggOpts.groupBy : []).map((col) =>
+          assertSafeIdentifier(col, 'groupBy column')
+        );
         const activeWhere = effectiveWhere();
         const matched = Array.from(rows.values()).filter((r) => matchesWhere(r, activeWhere));
         const groups = new Map<string, { keys: Record<string, unknown>; items: TRecord[] }>();
@@ -1025,12 +1084,7 @@ export function createRepository<TRecord extends Record<string, unknown>>(
           const keyObj: Record<string, unknown> = {};
           const keyParts: unknown[] = [];
           for (const col of groupCols) {
-            Object.defineProperty(keyObj, col, {
-              value: row[col],
-              enumerable: true,
-              writable: true,
-              configurable: true,
-            });
+            setOwn(keyObj, col, row[col]);
             keyParts.push(row[col]);
           }
           const groupKey = JSON.stringify(keyParts, (_k, v) =>
@@ -1045,7 +1099,7 @@ export function createRepository<TRecord extends Record<string, unknown>>(
         }
 
         if (groups.size === 0 && groupCols.length === 0) {
-          return [{ [alias]: aggOpts.fn === 'count' ? 0 : null }];
+          return [{ [alias]: fn === 'count' ? 0 : null }];
         }
 
         const results: Array<Record<string, unknown>> = [];
@@ -1083,12 +1137,7 @@ export function createRepository<TRecord extends Record<string, unknown>>(
             }
           }
           const rowOut: Record<string, unknown> = { ...keys };
-          Object.defineProperty(rowOut, alias, {
-            value: val,
-            enumerable: true,
-            writable: true,
-            configurable: true,
-          });
+          setOwn(rowOut, alias, val);
           results.push(rowOut);
         }
         return results;
@@ -1116,16 +1165,14 @@ export function createRepository<TRecord extends Record<string, unknown>>(
         return { rows: res.rows, sql: compiled.sql, params: compiled.params };
       },
       paginate(paginateOpts: CursorPaginateOptions<TRecord>): CursorPageResult<TRecord> {
+        assertPlainRecord(paginateOpts, 'Pagination options', true);
         const start = performance.now();
         const cursorField = assertSafeIdentifier(
           (paginateOpts.field ?? tableDef.primaryKey) as string,
           'cursor column'
         ) as keyof TRecord & string;
         const direction = paginateOpts.direction ?? 'asc';
-        if (!Number.isFinite(paginateOpts.limit)) {
-          throw new ValdevraRepositoryError('INVALID_QUERY', 'Pagination limit must be a finite number');
-        }
-        const pageLimit = Math.max(1, Math.floor(paginateOpts.limit));
+        const pageLimit = safeSqlBound(paginateOpts.limit, 'Pagination limit', 1, Number.MAX_SAFE_INTEGER - 1, true);
         const baseWhere = effectiveWhere();
         const cursorWhere = mergeCursorWhere(baseWhere, cursorField, paginateOpts.cursor, direction);
 
@@ -1153,12 +1200,7 @@ export function createRepository<TRecord extends Record<string, unknown>>(
           if (!state.select || state.select.length === 0) return { ...r };
           const picked: Record<string, unknown> = {};
           for (const col of state.select) {
-            Object.defineProperty(picked, col, {
-              value: r[col],
-              enumerable: true,
-              writable: true,
-              configurable: true,
-            });
+            setOwn(picked, col, r[col]);
           }
           return picked as TRecord;
         });
@@ -1176,6 +1218,7 @@ export function createRepository<TRecord extends Record<string, unknown>>(
         driver: DatabaseDriverAdapter,
         paginateOpts: CursorPaginateOptions<TRecord>
       ): Promise<CursorPageResult<TRecord>> => {
+        assertPlainRecord(paginateOpts, 'Pagination options', true);
         const start = performance.now();
         const d: SqlDialect = driver.dialect === 'sqlite' ? 'sqlite' : 'postgres';
         const cursorField = assertSafeIdentifier(
@@ -1183,10 +1226,7 @@ export function createRepository<TRecord extends Record<string, unknown>>(
           'cursor column'
         ) as keyof TRecord & string;
         const direction = paginateOpts.direction ?? 'asc';
-        if (!Number.isFinite(paginateOpts.limit)) {
-          throw new ValdevraRepositoryError('INVALID_QUERY', 'Pagination limit must be a finite number');
-        }
-        const pageLimit = Math.max(1, Math.floor(paginateOpts.limit));
+        const pageLimit = safeSqlBound(paginateOpts.limit, 'Pagination limit', 1, Number.MAX_SAFE_INTEGER - 1, true);
         const baseWhere = effectiveWhere();
         const cursorWhere = mergeCursorWhere(baseWhere, cursorField, paginateOpts.cursor, direction);
 
@@ -1247,6 +1287,9 @@ export function createRepository<TRecord extends Record<string, unknown>>(
   }
 
   async function insertManyOn(driver: DatabaseDriverAdapter, inputs: unknown[]): Promise<TRecord[]> {
+    if (!Array.isArray(inputs)) {
+      throw new ValdevraRepositoryError('VALIDATION_ERROR', `insertManyOn for "${tableDef.name}" requires an array`);
+    }
     if (inputs.length === 0) return [];
     const validatedList = inputs.map((item) => validateRecord(item));
     const d: SqlDialect = driver.dialect === 'sqlite' ? 'sqlite' : 'postgres';
@@ -1417,6 +1460,9 @@ export interface AppliedMigrationRecord {
 export function createMigrationRunner<TContext = unknown>(
   migrations: Array<MigrationDefinition<TContext>>
 ) {
+  if (!Array.isArray(migrations)) {
+    throw new ValdevraRepositoryError('INVALID_QUERY', 'createMigrationRunner requires an array of migrations');
+  }
   const ordered = [...migrations].sort((a, b) => a.version - b.version);
   const applied = new Map<number, AppliedMigrationRecord>();
 
@@ -1574,20 +1620,25 @@ export interface AppliedSeedRecord {
 }
 
 export function createSeedRunner<TContext = unknown>(seeds: Array<SeedDefinition<TContext>>) {
+  if (!Array.isArray(seeds)) {
+    throw new ValdevraRepositoryError('INVALID_QUERY', 'createSeedRunner requires an array of seeds');
+  }
   const executed = new Map<string, AppliedSeedRecord>();
 
   async function run(
     ctx: TContext,
     options: { only?: string[]; force?: boolean } = {}
   ): Promise<AppliedSeedRecord[]> {
-    const filterSet = options.only && options.only.length > 0 ? new Set(options.only) : null;
+    const safeOptions = isPlainRecord(options) ? options : {};
+    const filterSet =
+      Array.isArray(safeOptions.only) && safeOptions.only.length > 0 ? new Set(safeOptions.only) : null;
     const results: AppliedSeedRecord[] = [];
 
     for (const seed of seeds) {
       if (filterSet && !filterSet.has(seed.id)) continue;
 
       const start = performance.now();
-      const alreadyApplied = !options.force && (executed.has(seed.id) || (seed.check ? await seed.check(ctx) : false));
+      const alreadyApplied = !safeOptions.force && (executed.has(seed.id) || (seed.check ? await seed.check(ctx) : false));
       if (alreadyApplied) {
         const skippedRec: AppliedSeedRecord = {
           id: seed.id,
@@ -3038,7 +3089,8 @@ export function createDatabaseRegistry(): DatabaseRegistry {
 
   const api: DatabaseRegistry = {
     register(name, driver, opts = {}) {
-      const trimmed = name.trim();
+      const safeOpts = isPlainRecord(opts) ? opts : {};
+      const trimmed = typeof name === 'string' ? name.trim() : '';
       if (!trimmed || UNSAFE_IDENTIFIER_NAMES.has(trimmed)) {
         throw new ValdevraDatabaseError(
           'CONNECTION_FAILED',
@@ -3047,30 +3099,33 @@ export function createDatabaseRegistry(): DatabaseRegistry {
             : 'Database connection name cannot be empty'
         );
       }
-      if (registry.has(trimmed) && !opts.overwrite) {
+      if (registry.has(trimmed) && !safeOpts.overwrite) {
         throw new ValdevraDatabaseError(
           'CONNECTION_FAILED',
           `Database connection "${trimmed}" is already registered`
         );
       }
-      registry.set(trimmed, { driver, role: opts.role });
+      registry.set(trimmed, {
+        driver,
+        role: typeof safeOpts.role === 'string' ? safeOpts.role : undefined,
+      });
       return api;
     },
     get(name) {
-      return registry.get(name)?.driver ?? null;
+      return typeof name === 'string' ? registry.get(name)?.driver ?? null : null;
     },
     require(name) {
-      const entry = registry.get(name);
+      const entry = typeof name === 'string' ? registry.get(name) : undefined;
       if (!entry) {
         throw new ValdevraDatabaseError(
           'CONNECTION_NOT_FOUND',
-          `Database connection "${name}" is not registered`
+          `Database connection "${String(name)}" is not registered`
         );
       }
       return entry.driver;
     },
     has(name) {
-      return registry.has(name);
+      return typeof name === 'string' && registry.has(name);
     },
     list() {
       return Array.from(registry.entries()).map(([name, entry]) => ({
@@ -3102,12 +3157,7 @@ export function createDatabaseRegistry(): DatabaseRegistry {
       let overall: DatabaseHealthStatus = 'healthy';
       for (const [name, report] of reports) {
         if (!UNSAFE_IDENTIFIER_NAMES.has(name)) {
-          Object.defineProperty(connections, name, {
-            value: report,
-            enumerable: true,
-            writable: true,
-            configurable: true,
-          });
+          setOwn(connections, name, report);
         }
         if (report.status === 'unhealthy') {
           overall = 'unhealthy';

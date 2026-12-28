@@ -1,3 +1,4 @@
+import { isPlainObject } from '../../runtimeInternals.ts';
 import type {
   AiModelAdapter,
   AiModelCapabilities,
@@ -19,6 +20,7 @@ import {
   readHttpErrorDetail,
   readSafeModelJson,
   sanitizeModelHeaders,
+  toFiniteTokenCount,
   type FetchLike,
 } from './resilience.ts';
 import { parseNdjsonStream } from './sse.ts';
@@ -34,17 +36,26 @@ export interface OllamaModelOptions {
 
 function mapOllamaMessages(request: AiModelRequest): Array<Record<string, unknown>> {
   const out: Array<Record<string, unknown>> = [];
-  if (request.systemInstruction?.trim()) {
+  if (typeof request.systemInstruction === 'string' && request.systemInstruction.trim()) {
     out.push({ role: 'system', content: request.systemInstruction });
   }
-  for (const msg of request.messages) {
+  const rawMessages = Array.isArray(request.messages) ? request.messages : [];
+  for (const msg of rawMessages) {
+    if (!isPlainObject(msg)) continue;
+    const rawParts = Array.isArray(msg.parts) ? msg.parts : [];
     const texts: string[] = [];
     const images: string[] = [];
     const toolCalls: Array<Record<string, unknown>> = [];
 
-    for (const part of msg.parts) {
-      if (part.type === 'text') texts.push(part.text);
-      else if (part.type === 'inlineData' && part.mimeType.startsWith('image/')) {
+    for (const part of rawParts) {
+      if (!isPlainObject(part)) continue;
+      if (part.type === 'text' && typeof part.text === 'string') texts.push(part.text);
+      else if (
+        part.type === 'inlineData' &&
+        typeof part.mimeType === 'string' &&
+        part.mimeType.startsWith('image/') &&
+        typeof part.dataBase64 === 'string'
+      ) {
         images.push(part.dataBase64);
       } else if (part.type === 'toolCall') {
         toolCalls.push({
@@ -78,44 +89,45 @@ function buildPayload(
     messages: mapOllamaMessages(request),
     stream,
   };
-  if (request.tools && request.tools.length > 0) {
-    payload.tools = request.tools.map((t) => ({
-      type: 'function',
-      function: {
-        name: t.name,
-        description: t.description,
-        parameters: t.parametersJsonSchema,
-      },
-    }));
+  if (Array.isArray(request.tools) && request.tools.length > 0) {
+    payload.tools = request.tools
+      .filter((t) => isPlainObject(t))
+      .map((t) => ({
+        type: 'function',
+        function: {
+          name: t.name,
+          description: t.description,
+          parameters: t.parametersJsonSchema,
+        },
+      }));
   }
-  const cfg = request.config;
+  const cfg = isPlainObject(request.config) ? request.config : undefined;
   if (cfg) {
     const opts: Record<string, unknown> = {};
     if (cfg.temperature !== undefined) opts.temperature = cfg.temperature;
     if (cfg.topP !== undefined) opts.top_p = cfg.topP;
     if (cfg.topK !== undefined) opts.top_k = cfg.topK;
     if (cfg.maxOutputTokens !== undefined) opts.num_predict = cfg.maxOutputTokens;
-    if (cfg.stopSequences !== undefined) opts.stop = cfg.stopSequences;
+    if (Array.isArray(cfg.stopSequences) || typeof cfg.stopSequences === 'string') {
+      opts.stop = cfg.stopSequences;
+    }
     if (cfg.seed !== undefined) opts.seed = cfg.seed;
     if (Object.keys(opts).length > 0) payload.options = opts;
 
-    if (cfg.responseFormat?.type === 'json_object') {
+    const responseFormat = isPlainObject(cfg.responseFormat) ? cfg.responseFormat : undefined;
+    if (responseFormat?.type === 'json_object') {
       payload.format = 'json';
-    } else if (cfg.responseFormat?.type === 'json_schema') {
-      payload.format = cfg.responseFormat.schema;
+    } else if (responseFormat?.type === 'json_schema') {
+      payload.format = responseFormat.schema;
     }
   }
   return payload;
 }
 
-function toFiniteTokenCount(val: unknown): number {
-  const n = Number(val ?? 0);
-  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
-}
-
 function mapUsage(raw: { prompt_eval_count?: unknown; eval_count?: unknown }): AiUsage {
-  const inputTokens = toFiniteTokenCount(raw.prompt_eval_count);
-  const outputTokens = toFiniteTokenCount(raw.eval_count);
+  const safeRaw = isPlainObject(raw) ? raw : {};
+  const inputTokens = toFiniteTokenCount(safeRaw.prompt_eval_count);
+  const outputTokens = toFiniteTokenCount(safeRaw.eval_count);
   return {
     inputTokens,
     outputTokens,
@@ -127,14 +139,25 @@ function mapUsage(raw: { prompt_eval_count?: unknown; eval_count?: unknown }): A
 }
 
 export function createOllamaModel(options: OllamaModelOptions): AiModelAdapter {
+  if (!isPlainObject(options)) {
+    throw new ValdevraAiError('INVALID_CONFIG', 'createOllamaModel options must be a plain object');
+  }
+  if (typeof options.model !== 'string' || !options.model.trim()) {
+    throw new ValdevraAiError('INVALID_CONFIG', 'createOllamaModel requires a non-empty model string');
+  }
+  if (options.fetch !== undefined && typeof options.fetch !== 'function') {
+    throw new ValdevraAiError('INVALID_CONFIG', 'createOllamaModel fetch option must be a function');
+  }
   const provider = 'ollama';
-  const id = options.id ?? `ollama:${options.model}`;
+  const model = options.model;
+  const id = typeof options.id === 'string' && options.id.trim() ? options.id.trim() : `ollama:${model}`;
   const baseUrl = normalizeModelBaseUrl(
     options.baseUrl,
     'http://localhost:11434',
     provider
   );
   const fetchFn: FetchLike = options.fetch ?? globalThis.fetch;
+  const extraCaps = isPlainObject(options.capabilities) ? options.capabilities : {};
 
   async function postChat(request: AiModelRequest, stream: boolean): Promise<Response> {
     const res = await fetchFn(`${baseUrl}/api/chat`, {
@@ -144,7 +167,7 @@ export function createOllamaModel(options: OllamaModelOptions): AiModelAdapter {
         options.headers,
         provider
       ),
-      body: JSON.stringify(buildPayload(options.model, request, stream)),
+      body: JSON.stringify(buildPayload(model, request, stream)),
       signal: request.signal,
       redirect: 'manual',
     });
@@ -168,10 +191,13 @@ export function createOllamaModel(options: OllamaModelOptions): AiModelAdapter {
       toolCalling: true,
       structuredOutput: true,
       vision: true,
-      ...options.capabilities,
+      ...extraCaps,
     },
 
     async generate(request: AiModelRequest): Promise<AiModelResponse> {
+      if (!isPlainObject(request)) {
+        throw new ValdevraAiError('INVALID_CONFIG', `${provider} request must be a plain object`);
+      }
       const res = await postChat(request, false);
       const json = await readSafeModelJson<{
         model?: string;
@@ -185,25 +211,30 @@ export function createOllamaModel(options: OllamaModelOptions): AiModelAdapter {
       }>(res, provider);
 
       const parts: AiPart[] = [];
-      if (json.message?.content) parts.push({ type: 'text', text: json.message.content });
-      for (const tc of json.message?.tool_calls ?? []) {
+      const msg = isPlainObject(json.message) ? json.message : undefined;
+      if (typeof msg?.content === 'string' && msg.content.length > 0) {
+        parts.push({ type: 'text', text: msg.content });
+      }
+      const toolCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
+      for (const tc of toolCalls) {
+        if (!isPlainObject(tc)) continue;
+        const fn = isPlainObject(tc.function) ? tc.function : undefined;
         parts.push({
           type: 'toolCall',
           callId: `call_${parts.length + 1}`,
-          name: tc.function?.name ?? 'unknown_tool',
-          args: tc.function?.arguments ?? {},
+          name: typeof fn?.name === 'string' && fn.name ? fn.name : 'unknown_tool',
+          args: isPlainObject(fn?.arguments) ? fn.arguments : {},
         });
       }
-      const finishReason: AiFinishReason =
-        (json.message?.tool_calls?.length ?? 0) > 0
-          ? 'tool_calls'
-          : json.done_reason === 'length'
-            ? 'length'
-            : 'stop';
+      const finishReason: AiFinishReason = parts.some((p) => p.type === 'toolCall')
+        ? 'tool_calls'
+        : json.done_reason === 'length'
+          ? 'length'
+          : 'stop';
 
       const message: AiMessage = { role: 'assistant', parts };
       return {
-        model: json.model ?? options.model,
+        model: typeof json.model === 'string' && json.model ? json.model : model,
         provider,
         message,
         finishReason,
@@ -213,8 +244,11 @@ export function createOllamaModel(options: OllamaModelOptions): AiModelAdapter {
     },
 
     async *generateStream(request: AiModelRequest): AsyncIterable<AiModelStreamChunk> {
+      if (!isPlainObject(request)) {
+        throw new ValdevraAiError('INVALID_CONFIG', `${provider} request must be a plain object`);
+      }
       const res = await postChat(request, true);
-      let modelName = options.model;
+      let modelName = model;
       let textAccum = '';
       const toolParts: AiPart[] = [];
       let usage = mapUsage({});
@@ -231,30 +265,38 @@ export function createOllamaModel(options: OllamaModelOptions): AiModelAdapter {
         prompt_eval_count?: number;
         eval_count?: number;
       }>(res.body, { signal: request.signal })) {
-        if (chunk.model) modelName = chunk.model;
-        if (chunk.message?.content) {
-          textAccum += chunk.message.content;
-          yield { model: modelName, provider, deltaText: chunk.message.content };
+        if (!isPlainObject(chunk)) continue;
+        if (typeof chunk.model === 'string' && chunk.model) modelName = chunk.model;
+        const msg = isPlainObject(chunk.message) ? chunk.message : undefined;
+        if (typeof msg?.content === 'string' && msg.content.length > 0) {
+          textAccum += msg.content;
+          yield { model: modelName, provider, deltaText: msg.content };
         }
-        for (const tc of chunk.message?.tool_calls ?? []) {
-          const part: Extract<AiPart, { type: 'toolCall' }> = {
-            type: 'toolCall',
-            callId: `call_${toolParts.length + 1}`,
-            name: tc.function?.name ?? 'unknown_tool',
-            args: tc.function?.arguments ?? {},
-          };
-          const idx = toolParts.length;
-          toolParts.push(part);
-          yield {
-            model: modelName,
-            provider,
-            toolCallDelta: {
-              index: idx,
-              callId: part.callId,
-              name: part.name,
-              argsChunk: JSON.stringify(part.args),
-            },
-          };
+        if (Array.isArray(msg?.tool_calls)) {
+          for (const tc of msg.tool_calls) {
+            if (!isPlainObject(tc)) continue;
+            const fn = isPlainObject(tc.function) ? tc.function : undefined;
+            const fnName = typeof fn?.name === 'string' && fn.name ? fn.name : 'unknown_tool';
+            const fnArgs = isPlainObject(fn?.arguments) ? fn.arguments : {};
+            const part: Extract<AiPart, { type: 'toolCall' }> = {
+              type: 'toolCall',
+              callId: `call_${toolParts.length + 1}`,
+              name: fnName,
+              args: fnArgs,
+            };
+            const idx = toolParts.length;
+            toolParts.push(part);
+            yield {
+              model: modelName,
+              provider,
+              toolCallDelta: {
+                index: idx,
+                callId: part.callId,
+                name: part.name,
+                argsChunk: JSON.stringify(part.args),
+              },
+            };
+          }
         }
         if (chunk.done) {
           usage = mapUsage(chunk);
@@ -265,7 +307,7 @@ export function createOllamaModel(options: OllamaModelOptions): AiModelAdapter {
 
       const finalParts: AiPart[] = [];
       if (textAccum) finalParts.push({ type: 'text', text: textAccum });
-      finalParts.push(...toolParts);
+      for (const toolPart of toolParts) finalParts.push(toolPart);
 
       yield {
         model: modelName,
