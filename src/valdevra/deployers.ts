@@ -1,5 +1,6 @@
 import type { ResolvedValdevraConfig } from './config.ts';
 import { CONTROL_CHAR_RE, UNSAFE_KEYS } from './htmlInternals.ts';
+import { toSafeString } from './runtimeInternals.ts';
 
 export type DeployPlatform =
   | 'cloudflare-workers'
@@ -97,7 +98,7 @@ export function generateDeployBundle(options: GenerateDeployBundleOptions): Depl
       ? options.config
       : ({} as ResolvedValdevraConfig);
   if (!VALID_DEPLOY_PLATFORMS.has(platform)) {
-    throw new RangeError(`Unsupported deploy platform "${String(platform)}"`);
+    throw new RangeError(`Unsupported deploy platform "${toSafeString(platform)}"`);
   }
   const appSlug = sanitizeDeploySlug(config.appName, 'valdevra-app');
   const routingSafe = sanitizeDeploySlug(config.routing, 'file-based');
@@ -136,7 +137,7 @@ VALDEVRA_APP = "${appSlug}"
 VALDEVRA_ROUTING = "${routingSafe}"
 VALDEVRA_HEALTH_PATH = "${healthPath}"
 
-# Optional R2 / KV bindings for tenant sessions and @valdevra/valdevra/server artifacts:
+# Optional R2 / KV bindings for tenant sessions and valdevra/server artifacts:
 # [[r2_buckets]]
 # binding = "ARTIFACTS_BUCKET"
 # bucket_name = "${appSlug}-artifacts"
@@ -342,7 +343,7 @@ export function createDeploymentPlan(options: GenerateDeployBundleOptions): Depl
     {
       check: 'Zero External Runtime Dependencies',
       status: 'pass',
-      detail: '@valdevra/valdevra Web Fetch bundles require zero runtime npm packages',
+      detail: 'valdevra Web Fetch bundles require zero runtime npm packages',
     },
     {
       check: 'Health Endpoint Readiness',

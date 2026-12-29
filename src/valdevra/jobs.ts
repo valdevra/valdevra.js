@@ -1,4 +1,4 @@
-import { isPlainObject as isPlainRecord, MAX_SAFE_TIMER_MS, own } from './runtimeInternals.ts';
+import { formatErrorMessage, isPlainObject as isPlainRecord, MAX_SAFE_TIMER_MS, own, toSafeString } from './runtimeInternals.ts';
 
 export type EventListenerFn<T> = (payload: T) => void | Promise<void>;
 
@@ -414,7 +414,7 @@ export function createJobQueue(options: JobQueueOptions = {}) {
         return;
       }
 
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = formatErrorMessage(err);
       job.lastError = msg;
       job.updatedAt = Date.now();
       if (job.attempts <= job.maxRetries) {
@@ -732,7 +732,7 @@ function validateCronFieldSyntax(field: string, expr: string, min: number, max: 
 
 export function matchesCronExpression(expr: string, date: Date): boolean {
   if (typeof expr !== 'string') {
-    throw new Error(`Invalid 5-field cron expression "${String(expr)}"`);
+    throw new Error(`Invalid 5-field cron expression "${toSafeString(expr)}"`);
   }
   const trimmed = expr.trim();
   const normalized = own.call(CRON_ALIASES, trimmed) ? CRON_ALIASES[trimmed] : trimmed;
@@ -815,7 +815,7 @@ export function createScheduler(options: SchedulerOptions = {}) {
     if (isCron) {
       matchesCronExpression(cronOrMs, new Date());
     } else if (typeof cronOrMs !== 'number' || !Number.isFinite(cronOrMs) || cronOrMs <= 0) {
-      throw new Error(`Invalid scheduler intervalMs: ${String(cronOrMs)}`);
+      throw new Error(`Invalid scheduler intervalMs: ${toSafeString(cronOrMs)}`);
     }
     const intervalMs = isCron ? null : Math.max(10, Math.floor(cronOrMs));
     tasks.set(cleanName, {
@@ -865,7 +865,7 @@ export function createScheduler(options: SchedulerOptions = {}) {
     } catch (err) {
       task.lastRunAt = nowMs;
       task.lastStatus = 'error';
-      task.lastError = err instanceof Error ? err.message : String(err);
+      task.lastError = formatErrorMessage(err);
       try {
         if (typeof safeOptions.onError === 'function') {
           safeOptions.onError(task.name, err);

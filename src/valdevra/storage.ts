@@ -10,12 +10,14 @@ import {
   UNSAFE_KEYS as UNSAFE_STORAGE_META_KEYS,
 } from './htmlInternals.ts';
 import {
+  formatErrorMessage,
   isContentLengthExceeded,
   isIsoExpired,
   isPlainObject as isPlainRecord,
   MAX_SAFE_TIMER_MS,
   setOwn as defineSafeProp,
   toSafeIso,
+  toSafeString,
   utf8,
   utf8Dec,
 } from './runtimeInternals.ts';
@@ -1016,7 +1018,7 @@ async function resolveNodeFsRuntime(): Promise<{
     throw new ValdevraStorageError(
       'INVALID_CONFIG',
       `Local disk storage requires a Node.js filesystem runtime or an explicit fs adapter: ${
-        err instanceof Error ? err.message : String(err)
+        formatErrorMessage(err)
       }`,
       500
     );
@@ -3474,7 +3476,7 @@ export async function checkStorageHealth(
       disk: disk.name,
       kind: disk.kind,
       latencyMs: Number((performance.now() - startedAt).toFixed(2)),
-      message: err instanceof Error ? err.message : String(err),
+      message: formatErrorMessage(err),
       checkedAt: new Date().toISOString(),
     };
   } finally {
@@ -3546,7 +3548,7 @@ export function createStorageRegistry(): StorageRegistry {
     setDefault(name) {
       const cleanName = typeof name === 'string' ? name.trim() : '';
       if (!cleanName || !disks.has(cleanName)) {
-        throw new ValdevraStorageError('DISK_NOT_FOUND', `Storage disk "${String(name)}" is not registered`, 404);
+        throw new ValdevraStorageError('DISK_NOT_FOUND', `Storage disk "${toSafeString(name)}" is not registered`, 404);
       }
       defaultName = cleanName;
       return registry;

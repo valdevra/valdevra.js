@@ -109,9 +109,9 @@ export function parseCacheControlDirectives(header: string | undefined): Map<str
 
 export const MAX_SAFE_TIMER_MS = 2_147_483_647;
 
-export function sanitizeFiniteInt(value: unknown, fallback: number, min = 0): number {
+export function sanitizeFiniteInt(value: unknown, fallback: number, min = 0, max = Infinity): number {
   return typeof value === 'number' && Number.isFinite(value)
-    ? Math.max(min, Math.floor(value))
+    ? Math.min(max, Math.max(min, Math.floor(value)))
     : fallback;
 }
 
@@ -206,4 +206,16 @@ export function sanitizeJsonTree<T>(value: T, depth = 0): T {
     if (!UNSAFE_KEYS.has(k)) setOwn(clean, k, sanitizeJsonTree(v, depth + 1));
   }
   return clean as T;
+}
+
+export function toSafeString(value: unknown, fallback = ''): string {
+  try {
+    return String(value);
+  } catch {
+    return fallback;
+  }
+}
+
+export function formatErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : toSafeString(error, 'Unknown error');
 }
